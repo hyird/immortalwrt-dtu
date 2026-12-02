@@ -227,7 +227,6 @@ static void finish_job(edge_ws_vpn_worker *worker, uint64_t now) {
             if (reply->success) {
                 session->vpn_capability = reply->capability;
                 session->vpn_capability_ready = true;
-                session->vpn_capability_pending = true;
                 edge_ws_vpn_capability_ready(session);
             }
         } else {

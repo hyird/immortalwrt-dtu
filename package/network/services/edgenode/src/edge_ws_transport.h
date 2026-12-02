@@ -18,6 +18,8 @@ bool edge_ws_transport_connect(edge_ws_transport *transport, struct ev_loop *loo
                                void (*opened)(void *),
                                void (*received)(void *, void *, size_t, bool),
                                void (*closed)(void *, int, const char *));
+/* Notify the caller loop after the worker releases outbound queue credit. */
+void edge_ws_transport_set_writable_callback(edge_ws_transport *transport, void (*callback)(void *));
 bool edge_ws_transport_send(edge_ws_transport *transport, const void *data, size_t size);
 /* Accepted bytes stay outstanding across IPC until LWS accepts the write. */
 size_t edge_ws_transport_queued_bytes(const edge_ws_transport *transport);

@@ -1,5 +1,6 @@
 #include "edge_interface.h"
 
+#include <ctype.h>
 #include <string.h>
 
 bool edge_interface_is_managed_vpn(const char *candidate) {
@@ -10,6 +11,26 @@ bool edge_interface_is_modem_device(const char *candidate) {
     return candidate != NULL &&
            (strcmp(candidate, "usb0") == 0 ||
             (strncmp(candidate, "usb0.", 5U) == 0 && candidate[5] != '\0'));
+}
+
+bool edge_interface_is_ap_device(const char *candidate) {
+    if (candidate == NULL || strncmp(candidate, "phy", 3U) != 0)
+        return false;
+    candidate += 3;
+    if (!isdigit((unsigned char)*candidate))
+        return false;
+    do {
+        ++candidate;
+    } while (isdigit((unsigned char)*candidate));
+    if (strncmp(candidate, "-ap", 3U) != 0)
+        return false;
+    candidate += 3;
+    if (!isdigit((unsigned char)*candidate))
+        return false;
+    do {
+        ++candidate;
+    } while (isdigit((unsigned char)*candidate));
+    return *candidate == '\0';
 }
 
 bool edge_interface_has_subinterface(

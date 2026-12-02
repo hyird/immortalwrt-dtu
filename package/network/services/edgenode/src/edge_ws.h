@@ -25,7 +25,6 @@ typedef struct {
     edge_vpn_session vpn;
     iot_edge_v1_VpnCapabilities vpn_capability;
     bool vpn_capability_ready;
-    bool vpn_capability_pending;
     edge_ws_transport transport;
     struct ev_timer reconnect_timer;
     struct ev_timer liveness_timer;
@@ -55,6 +54,7 @@ typedef struct {
     edge_report_snapshot device_snapshot;
     edge_report_snapshot dtu_snapshots[8];
     bool capability_config_retry_done;
+    bool capability_pending, capability_force, capability_blocked;
     uint64_t network_probe_nonce;
     uint8_t network_probe_request_id[16];
     uint8_t firmware_request_id[16];
@@ -112,6 +112,7 @@ struct edge_ws_app {
     edge_app_config config_storage;
     struct ev_timer acquisition_timer;
     struct ev_timer status_timer;
+    struct ev_timer capability_timer;
     struct ev_io acquisition_io;
     struct ev_io traffic_io;
     edge_traffic traffic;
@@ -119,7 +120,7 @@ struct edge_ws_app {
     edge_ws_vpn_worker *vpn_worker;
     edge_modbus_gateway *gateway;
     edge_modbus_gateway_server *gateway_server;
-    edge_network_watch *gateway_network_watch;
+    edge_network_watch *network_watch;
     bool gateway_network_available;
     char gateway_device[33], gateway_error[257];
     edge_ws_gateway_command gateway_commands[8];

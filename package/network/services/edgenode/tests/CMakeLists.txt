@@ -299,13 +299,17 @@ if(UNIX)
         find_library(GATEWAY_UCI_LIBRARY uci REQUIRED)
         find_library(GATEWAY_UBUS_LIBRARY ubus REQUIRED)
         find_library(GATEWAY_UBOX_LIBRARY ubox REQUIRED)
+        find_package(json-c CONFIG REQUIRED)
         add_executable(edge_modbus_gateway_config_test edge_modbus_gateway_config_test.c
             "${EDGENODE_ROOT}/src/edge_config.c" "${EDGENODE_ROOT}/src/edge_network.c"
             "${EDGENODE_ROOT}/src/edge_interface.c" "${EDGENODE_ROOT}/src/edge_process.c"
+            "${EDGENODE_ROOT}/src/edge_capability.c"
             "${EDGENODE_ROOT}/src/edge_protocol.c" "${EDGENODE_ROOT}/src/edge_url.c")
         target_compile_options(edge_modbus_gateway_config_test PRIVATE -UNDEBUG)
         target_link_options(edge_modbus_gateway_config_test PRIVATE
             -Wl,--wrap=uci_alloc_context -Wl,--wrap=open -Wl,--wrap=fopen
+            -Wl,--wrap=if_nametoindex -Wl,--wrap=opendir
+            -Wl,--wrap=inotify_add_watch
             -Wl,--wrap=access -Wl,--wrap=unlink -Wl,--wrap=edge_process_run
             -Wl,--wrap=edge_process_detach -Wl,--wrap=edge_process_close_inherited_fds
             -Wl,--wrap=sleep -Wl,--wrap=clock_gettime)
@@ -313,7 +317,8 @@ if(UNIX)
             "${EDGENODE_ROOT}/src" "${GATEWAY_UCI_INCLUDE_DIR}"
             "${GATEWAY_UBUS_INCLUDE_DIR}" "${GATEWAY_LIBEV_INCLUDE_DIR}")
         target_link_libraries(edge_modbus_gateway_config_test PRIVATE edgenode_nanopb
-            "${GATEWAY_UCI_LIBRARY}" "${GATEWAY_UBUS_LIBRARY}" "${GATEWAY_UBOX_LIBRARY}" "${GATEWAY_LIBEV_LIBRARY}" m)
+            "${GATEWAY_UCI_LIBRARY}" "${GATEWAY_UBUS_LIBRARY}" "${GATEWAY_UBOX_LIBRARY}"
+            "${GATEWAY_LIBEV_LIBRARY}" json-c::json-c m)
         add_test(NAME edge_modbus_gateway_config COMMAND edge_modbus_gateway_config_test)
         add_executable(edge_modbus_gateway_fixture edge_modbus_gateway_fixture.c
             "${EDGENODE_ROOT}/src/edge_modbus_gateway.c"

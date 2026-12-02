@@ -1,49 +1,97 @@
 . /lib/functions.sh
 
-migrate_ports() {
-	local config="$1"
-	local type ports ifname
+# ifname is a space-separated device list, not a pathname pattern.
+set -f
 
-	config_get type "$config" type
-	[ "$type" != "bridge" ] && return
+add_bridge_ports() {
+	local device="$1" ifnames="$2" port
 
-	config_get ports "$config" ports
-	[ -n "$ports" ] && return
-
-	config_get ifname "$config" ifname
-	[ -z "$ifname" ] && return
-
-	for port in $ifname; do
-		uci add_list network.$config.ports="$port"
+	for port in $ifnames; do
+		uci add_list "$device.ports=$port" || exit 1
 	done
-	uci delete network.$config.ifname
+}
+
+migrate_ports() {
+	local device="network.$1" type ifname
+
+	config_get type "$1" type
+	[ "$type" = "bridge" ] || return 0
+	config_get ifname "$1" ifname
+	[ -n "$ifname" ] || return 0
+	uci -q get "$device.ifname" >/dev/null || return 0
+	# Even an explicitly empty ports option takes precedence over legacy ifname.
+	uci -q get "$device.ports" >/dev/null && return 0
+
+	add_bridge_ports "$device" "$ifname"
+	uci delete "$device.ifname" || exit 1
+}
+
+find_bridge_device() {
+	local candidate="$1" name
+
+	config_get name "$candidate" name
+	[ "$name" = "$bridge_name" ] || return 0
+	bridge_matches=$((bridge_matches + 1))
+	bridge="$candidate"
+	config_get bridge_type "$candidate" type
 }
 
 migrate_bridge() {
-	local config="$1"
-	local type ifname
+	local interface="network.$1" type device ifname has_ifname=0
+	local bridge_name="br-$1" bridge_matches=0 bridge bridge_type
 
-	config_get type "$config" type
-	[ "$type" != "bridge" ] && return
+	config_get type "$1" type
+	[ "$type" = "bridge" ] || return 0
+	config_get device "$1" device
+	config_get ifname "$1" ifname
+	if [ -n "$ifname" ] || uci -q get "$interface.ifname" >/dev/null; then
+		has_ifname=1
+	elif [ -n "$device" ]; then
+		# No legacy membership to migrate; leave the existing binding alone.
+		return 0
+	fi
 
-	config_get ifname "$config" ifname
+	if [ -n "$device" ] && [ "$device" != "$bridge_name" ]; then
+		logger -t network-migrate-bridges "Leaving $1 unchanged: explicit device $device differs from $bridge_name"
+		return 0
+	fi
 
-	uci -q batch <<-EOF
-		add network device
-		set network.@device[-1].name='br-$config'
-		set network.@device[-1].type='bridge'
-	EOF
-	for port in $ifname; do
-		uci add_list network.@device[-1].ports="$port"
-	done
+	config_foreach find_bridge_device device
+	case "$bridge_matches:$bridge_type" in
+		0:*)
+			bridge="$(uci add network device)" || exit 1
+			uci set "network.$bridge.name=$bridge_name" || exit 1
+			uci set "network.$bridge.type=bridge" || exit 1
+			;;
+		1:bridge)
+			;;
+		*)
+			# There is no unambiguous bridge to update. Do not guess which
+			# definition is in use, or union ports that may have been removed.
+			logger -t network-migrate-bridges "Leaving $1 unchanged: conflicting device definitions for $bridge_name"
+			return 0
+			;;
+	esac
 
-	uci -q batch <<-EOF
-		delete network.$config.type
-		delete network.$config.ifname
-		set network.$config.device='br-$config'
-	EOF
+	if [ "$has_ifname" = 1 ]; then
+		# Legacy interface membership replaces, rather than extends, the bridge list.
+		if uci -q get "network.$bridge.ports" >/dev/null; then
+			uci delete "network.$bridge.ports" || exit 1
+		fi
+		add_bridge_ports "network.$bridge" "$ifname"
+		if uci -q get "network.$bridge.ifname" >/dev/null; then
+			uci delete "network.$bridge.ifname" || exit 1
+		fi
+	fi
+
+	uci set "$interface.device=$bridge_name" || exit 1
+	if [ "$has_ifname" = 1 ]; then
+		uci delete "$interface.ifname" || exit 1
+	fi
+	uci delete "$interface.type" || exit 1
 }
 
 config_load network
-config_foreach migrate_ports device
 config_foreach migrate_bridge interface
+config_foreach migrate_ports device
+exit 0

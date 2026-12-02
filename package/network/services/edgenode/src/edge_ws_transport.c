@@ -334,6 +334,7 @@ struct edge_ws_bridge {
     char close_reason[124];
     void *user;
     void (*opened)(void *);
+    void (*writable)(void *);
     void (*received)(void *, void *, size_t, bool);
     void (*closed)(void *, int, const char *);
 };
@@ -555,6 +556,7 @@ static void bridge_service(edge_ws_bridge *bridge) {
     if (bridge->retired || bridge->notified) return;
     bridge->polling = true;
     unsigned received_count = 0, received_events = 0;
+    bool credit_released = false;
     if (!bridge->cooldown) {
         /* Credit/progress messages are not application work. Charging them to
          * the four-envelope budget halves receive capacity during bidirectional
@@ -579,6 +581,7 @@ static void bridge_service(edge_ws_bridge *bridge) {
                        message.code <= bridge->bytes && bridge->packets) {
                 bridge->bytes -= message.code;
                 --bridge->packets;
+                credit_released = true;
             } else if ((message.type == IPC_BINARY || message.type == IPC_TEXT) &&
                        bridge->connected && message.size <= bridge->limit) {
                 ++received_count;
@@ -598,6 +601,9 @@ static void bridge_service(edge_ws_bridge *bridge) {
             if (bridge->retired) break;
         }
     }
+    if (credit_released && bridge->writable &&
+        !bridge->retired && !bridge->notified && !bridge->closing)
+        bridge->writable(bridge->user);
     bool send_blocked = false;
     unsigned sent_count = 0;
     if (!bridge->retired && !bridge->notified) {
@@ -721,6 +727,11 @@ bool edge_ws_transport_connect(edge_ws_transport *transport, struct ev_loop *loo
     ev_io_start(loop, &bridge->io);
     ev_timer_start(loop, &bridge->watchdog);
     return true;
+}
+
+void edge_ws_transport_set_writable_callback(edge_ws_transport *transport, void (*callback)(void *)) {
+    if (transport->worker)
+        transport->worker->writable = callback;
 }
 
 bool edge_ws_transport_send(edge_ws_transport *transport, const void *data, size_t size) {

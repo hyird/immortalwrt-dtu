@@ -1,6 +1,6 @@
 #include "edge_ws_internal.h"
 
-static bool send_capability_report(edge_ws_session *session, bool force);
+static void queue_capability_report(edge_ws_session *session, bool force);
 static bool send_io_status(edge_ws_session *session);
 
 static void invalidate_command_clock(edge_ws_session *session) {
@@ -173,6 +173,7 @@ static void clear_report_snapshots(edge_ws_session *session) {
     edge_report_free(&session->device_snapshot);
     for (size_t i = 0; i < 8; ++i) edge_report_free(&session->dtu_snapshots[i]);
     session->capability_config_retry_done = false;
+    session->capability_pending = session->capability_force = session->capability_blocked = false;
 }
 
 static void send_dtu_status(edge_ws_session *session) {
@@ -213,7 +214,7 @@ static void acquisition_io_capability(void *context, const edge_external_io_snap
     for (size_t i = 0; i < app->config->platform_count; ++i) {
         edge_ws_session *session = &app->sessions[i];
         if (session->websocket_open && session->enrolled) {
-            (void)send_capability_report(session, false);
+            queue_capability_report(session, false);
             (void)send_io_status(session);
         }
     }
@@ -502,7 +503,8 @@ static bool send_io_status(edge_ws_session *session) {
     return sent;
 }
 
-static bool send_capability_report(edge_ws_session *session, bool force) {
+static bool send_capability_report(edge_ws_session *session,
+    const iot_edge_v1_CapabilityReport *network, bool force) {
     iot_edge_v1_Envelope *envelope = &session->app->envelope;
     if (!init_envelope(session, envelope))
         return false;
@@ -535,7 +537,12 @@ static bool send_capability_report(edge_ws_session *session, bool force) {
                    "capability protocol array is too small");
     report->supported_protocols_count = sizeof(protocols) / sizeof(protocols[0]);
     memcpy(report->supported_protocols, protocols, sizeof(protocols));
-    (void)edge_capability_collect_network(report, session->app->config->wan_interface);
+    report->interfaces_count = network->interfaces_count;
+    memcpy(report->interfaces, network->interfaces,
+           network->interfaces_count * sizeof(network->interfaces[0]));
+    report->networks_count = network->networks_count;
+    memcpy(report->networks, network->networks,
+           network->networks_count * sizeof(network->networks[0]));
     report->has_vpn = session->vpn_capability_ready;
     if (report->has_vpn)
         report->vpn = session->vpn_capability;
@@ -548,10 +555,71 @@ static bool send_capability_report(edge_ws_session *session, bool force) {
         serial->available = access(session->app->config->serial_port, R_OK | W_OK) == 0;
         serial->rs485 = session->app->config->serial_rs485;
     }
-    const bool sent = send_report(session, envelope, &session->capability_snapshot, force);
-    if (sent && session->vpn_capability_ready)
-        session->vpn_capability_pending = false;
-    return sent;
+    return send_report(session, envelope, &session->capability_snapshot, force);
+}
+
+static void arm_capability_report(edge_ws_app *app, bool reset) {
+    if (ev_is_active(&app->capability_timer)) {
+        if (!reset)
+            return;
+        ev_timer_stop(app->loop, &app->capability_timer);
+    }
+    /* One quiet window for boot and for a netifd reload's link/address burst. */
+    ev_timer_set(&app->capability_timer, 0.25, 0.0);
+    ev_timer_start(app->loop, &app->capability_timer);
+}
+
+static void queue_capability_report(edge_ws_session *session, bool force) {
+    if (!session->websocket_open || !session->enrolled)
+        return;
+    session->capability_pending = true;
+    session->capability_force |= force;
+    arm_capability_report(session->app, false);
+}
+
+static void network_inventory_changed(void *context) {
+    edge_ws_app *app = context;
+    bool pending = false;
+    for (size_t index = 0; index < app->config->platform_count; ++index) {
+        edge_ws_session *session = &app->sessions[index];
+        if (session->websocket_open && session->enrolled)
+            pending = session->capability_pending = true;
+    }
+    if (pending)
+        arm_capability_report(app, true);
+}
+
+static void capability_report_timer(struct ev_loop *loop, struct ev_timer *timer, int events) {
+    (void)loop;
+    (void)events;
+    edge_ws_app *app = timer->data;
+    if (edge_network_pending())
+        return;
+    bool pending = false;
+    for (size_t index = 0; index < app->config->platform_count; ++index)
+        pending |= app->sessions[index].capability_pending;
+    if (!pending)
+        return;
+    iot_edge_v1_CapabilityReport network = iot_edge_v1_CapabilityReport_init_zero;
+    if (!edge_capability_collect_network(&network, app->config->wan_interface))
+        return;
+    for (size_t index = 0; index < app->config->platform_count; ++index) {
+        edge_ws_session *session = &app->sessions[index];
+        if (!session->capability_pending || !session->websocket_open || !session->enrolled)
+            continue;
+        if (send_capability_report(session, &network, session->capability_force))
+            session->capability_pending = session->capability_force = session->capability_blocked = false;
+        else
+            session->capability_blocked = true;
+    }
+}
+
+static void capability_transport_writable(void *context) {
+    edge_ws_session *session = context;
+    if (session->capability_blocked) {
+        session->capability_blocked = false;
+        queue_capability_report(session, false);
+    }
 }
 
 static void handle_log_request(edge_ws_session *session,
@@ -936,12 +1004,9 @@ static void handle_config(edge_ws_session *session, iot_edge_v1_Envelope *envelo
     session->active_revision = commit->revision;
     sync_acquisition_io(session->app);
     send_config_result(session, commit->revision, commit->sha256.bytes, true, NULL, NULL);
-    /* Keep one initial-config retry for older gateways/session promotion.
-     * Later configuration changes only send changed capabilities. */
-    if (send_capability_report(session, !session->capability_config_retry_done))
-        session->capability_config_retry_done = true;
-    else
-        edge_log_write("warn", "ws", "capability report after config sync failed", "");
+    /* Keep one initial-config retry for older gateways/session promotion. */
+    queue_capability_report(session, !session->capability_config_retry_done);
+    session->capability_config_retry_done = true;
     for (size_t index = 0U; index < session->app->config->platform_count; ++index)
         send_device_status(&session->app->sessions[index], false);
 }
@@ -1119,8 +1184,7 @@ void edge_ws_vpn_completed(edge_ws_session *session,
 }
 
 void edge_ws_vpn_capability_ready(edge_ws_session *session) {
-    if (session->websocket_open && session->enrolled)
-        (void)send_capability_report(session, false);
+    queue_capability_report(session, false);
 }
 
 static void handle_vpn_config(edge_ws_session *session,
@@ -1142,14 +1206,6 @@ static void broadcast_network_result(edge_ws_app *app,
     }
 }
 
-static void broadcast_network_state(edge_ws_app *app) {
-    for (size_t index = 0U; index < app->config->platform_count; ++index) {
-        edge_ws_session *session = &app->sessions[index];
-        if (session->websocket_open && session->enrolled)
-            send_capability_report(session, false);
-    }
-}
-
 static void arm_network_probe(edge_ws_session *session) {
     session->network_probe_nonce = 0U;
     ev_timer_stop(session->app->loop, &session->network_timer);
@@ -1165,7 +1221,7 @@ static void confirm_network_for_session(edge_ws_session *session) {
     ev_timer_stop(session->app->loop, &session->network_timer);
     broadcast_network_result(session->app, request_id, true, false,
                              "network configuration confirmed");
-    broadcast_network_state(session->app);
+    network_inventory_changed(session->app);
 }
 
 static bool report_network_rollback(edge_ws_app *app, const uint8_t *expected_id) {
@@ -1178,7 +1234,7 @@ static bool report_network_rollback(edge_ws_app *app, const uint8_t *expected_id
     broadcast_network_result(app, request_id, false, restored,
         restored ? "network configuration rolled back"
                  : "network rollback failed; backup retained for recovery");
-    broadcast_network_state(app);
+    network_inventory_changed(app);
     return expected_id != NULL && memcmp(expected_id, request_id, sizeof(request_id)) == 0;
 }
 
@@ -1397,7 +1453,7 @@ static void dispatch_platform_message(edge_ws_session *session,
         ev_timer_set(&session->status_report_timer, (ev_tstamp)heartbeat, (ev_tstamp)heartbeat);
         ev_timer_start(session->app->loop, &session->status_report_timer);
         clear_report_snapshots(session);
-        send_capability_report(session, true);
+        queue_capability_report(session, true);
         (void)send_io_status(session);
         send_device_status(session, true);
         if (edge_network_pending())
@@ -1430,7 +1486,7 @@ static void dispatch_platform_message(edge_ws_session *session,
         const bool request_device_status =
             envelope->payload.heartbeat_ack.request_device_status;
         if (session->enrolled && request_capability)
-            send_capability_report(session, true);
+            queue_capability_report(session, true);
         if (session->enrolled && request_device_status)
             send_device_status(session, true);
         if (session->firmware_traffic_flush_pending) {
@@ -1617,8 +1673,6 @@ static void status_timer(struct ev_loop *loop, struct ev_timer *timer, int event
     edge_terminal_reap();
     edge_status_platform platforms[EDGE_MAX_PLATFORMS];
     for (size_t index = 0U; index < app->config->platform_count; ++index) {
-        if (app->sessions[index].vpn_capability_pending)
-            edge_ws_vpn_capability_ready(&app->sessions[index]);
         const edge_ws_session *session = &app->sessions[index];
         platforms[index] = (edge_status_platform){
             .config = session->config,
@@ -1779,6 +1833,7 @@ static void start_connection(edge_ws_session *session) {
         schedule_reconnect(session);
         return;
     }
+    edge_ws_transport_set_writable_callback(&session->transport, capability_transport_writable);
     session->client_active = true;
     arm_reconnect_timer(session);
 }
@@ -1858,6 +1913,8 @@ bool edge_ws_app_init(edge_ws_app *app, struct ev_loop *loop,
     config = &app->config_storage;
     app->config = config;
     app->traffic.event_fd = app->traffic.query_fd = -1;
+    ev_timer_init(&app->capability_timer, capability_report_timer, 0.0, 0.0);
+    app->capability_timer.data = app;
     for (size_t index = 0; index < config->platform_count; ++index) {
         edge_ws_session *session = &app->sessions[index];
         session->app = app;
@@ -1959,10 +2016,10 @@ bool edge_ws_app_init(edge_ws_app *app, struct ev_loop *loop,
             else safe_copy(app->gateway_error, sizeof(app->gateway_error), "cannot atomically persist legacy gateway interface migration");
         }
     }
-    app->gateway_network_watch = edge_network_watch_open(loop, gateway_network_changed, app);
-    app->gateway_network_available = app->gateway_network_watch != NULL;
+    app->network_watch = edge_network_watch_open(loop, gateway_network_changed,
+        network_inventory_changed, app, &app->gateway_network_available);
     if (!app->gateway_error[0])
-        gateway_network_changed(app, app->gateway_network_watch != NULL);
+        gateway_network_changed(app, app->gateway_network_available);
     if (app->gateway_error[0])
         syslog(LOG_ERR, "Modbus gateway stopped: %s", app->gateway_error);
     export_gateway(app);
@@ -2001,8 +2058,9 @@ void edge_ws_app_stop(edge_ws_app *app) {
         return;
     edge_ws_vpn_stop(app);
     if (app->traffic.event_fd >= 0) ev_io_stop(app->loop, &app->traffic_io);
-    edge_network_watch_close(app->gateway_network_watch);
-    app->gateway_network_watch = NULL;
+    edge_network_watch_close(app->network_watch);
+    app->network_watch = NULL;
+    ev_timer_stop(app->loop, &app->capability_timer);
     edge_traffic_close(&app->traffic);
     ev_timer_stop(app->loop, &app->acquisition_timer);
     ev_timer_stop(app->loop, &app->status_timer);

@@ -9,6 +9,7 @@ typedef struct {
     struct ev_loop *loop;
     unsigned char payload[4096];
     unsigned received;
+    bool drained;
     bool failed;
     bool close_test;
     bool local_close;
@@ -31,6 +32,19 @@ static void opened(void *user) {
     }
 }
 
+static void finish_echo(fixture *state) {
+    if (state->received == 3 && state->drained)
+        edge_ws_transport_close(&state->transport, 1000, "verified");
+}
+
+static void writable(void *user) {
+    fixture *state = user;
+    if (!edge_ws_transport_queued_bytes(&state->transport)) {
+        state->drained = true;
+        finish_echo(state);
+    }
+}
+
 static void received(void *user, void *data, size_t size, bool binary) {
     fixture *state = user;
     const void *expected = state->received ? (const void *)state->payload : (const void *)"ack";
@@ -42,8 +56,8 @@ static void received(void *user, void *data, size_t size, bool binary) {
         ev_break(state->loop, EVBREAK_ALL);
         return;
     }
-    if (++state->received == 3)
-        edge_ws_transport_close(&state->transport, 1000, "verified");
+    ++state->received;
+    finish_echo(state);
 }
 
 static void closed(void *user, int code, const char *reason) {
@@ -95,11 +109,14 @@ int main(int argc, char **argv) {
     ev_timer_start(state.loop, &deadline);
     if (!edge_ws_transport_connect(&state.transport, state.loop, argv[1], 16384,
                                    &state, opened, received, closed)) state.failed = true;
-    else ev_run(state.loop, 0);
+    else {
+        edge_ws_transport_set_writable_callback(&state.transport, writable);
+        ev_run(state.loop, 0);
+    }
     edge_ws_transport_destroy(&state.transport);
     /* LWS 必须不销毁调用方持有的 loop。 */
     ev_timer_stop(state.loop, &deadline);
     ev_run(state.loop, EVRUN_NOWAIT);
     ev_loop_destroy(state.loop);
-    return state.failed || (!state.close_test && state.received != 3) ? 1 : 0;
+    return state.failed || (!state.close_test && (state.received != 3 || !state.drained)) ? 1 : 0;
 }

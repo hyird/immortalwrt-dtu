@@ -7,6 +7,7 @@
 #include "edge.pb.h"
 
 struct uci_context;
+struct uci_package;
 struct uci_section;
 struct ev_loop;
 typedef struct edge_network_watch edge_network_watch;
@@ -14,6 +15,12 @@ typedef struct edge_network_watch edge_network_watch;
 /* Shared UCI identity/device parsing for capability reporting and gateway use. */
 bool edge_network_interface_device(struct uci_context *context, struct uci_section *section,
                                     char device[33]);
+/* Returns the named device only if it is defined unambiguously as a bridge. */
+struct uci_section *edge_network_bridge_section(struct uci_context *context,
+    struct uci_package *package, const char *device);
+/* Number of switch VLAN names written, including VLANs not instantiated yet. */
+size_t edge_network_configured_vlans(struct uci_context *context,
+    struct uci_package *package, char names[][33], size_t capacity);
 bool edge_network_gateway_resolve(const char *logical_name, bool runtime,
                                    char device[33], char *error, size_t error_size);
 /* Startup only: keep an existing logical identity, otherwise require exactly
@@ -21,7 +28,8 @@ bool edge_network_gateway_resolve(const char *logical_name, bool runtime,
 bool edge_network_gateway_migrate(const char *previous, char logical_name[33],
                                    char *error, size_t error_size);
 edge_network_watch *edge_network_watch_open(struct ev_loop *loop,
-    void (*changed)(void *context, bool available), void *context);
+    void (*logical_changed)(void *context, bool available),
+    void (*inventory_changed)(void *context), void *context, bool *ubus_available);
 void edge_network_watch_close(edge_network_watch *watch);
 
 bool edge_network_validate_static(const char *ip, uint32_t prefix_length,

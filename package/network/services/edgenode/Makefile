@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=edgenode
-PKG_VERSION:=0.3.92
+PKG_VERSION:=0.3.93
 PKG_RELEASE:=1
 
 NANOPB_VERSION:=0.4.9.1
@@ -20,7 +20,7 @@ define Package/edgenode
   CATEGORY:=Network
   TITLE:=Small multi-platform IoT edge node
   URL:=https://github.com/hyird/iot-engine
-  DEPENDS:=+libev +libuci +libubus +libubox +libwebsockets-mbedtls +libmbedtls +libustream-mbedtls +ca-bundle \
+  DEPENDS:=+libev +libuci +libubus +libubox +libjson-c +libwebsockets-mbedtls +libmbedtls +libustream-mbedtls +ca-bundle \
     +kmod-wireguard +wireguard-tools +kmod-veth +ip-full +kmod-nf-conntrack-netlink
 endef
 
@@ -100,7 +100,7 @@ define Build/Compile
 		$(PKG_BUILD_DIR)/edge/src/edge_modem.c \
 		$(PKG_BUILD_DIR)/edge/src/main.c \
 		$(TARGET_LDFLAGS) -Wl,--gc-sections -flto \
-		-lev -lwebsockets -luci -lubus -lubox -lmbedcrypto -lm \
+		-lev -lwebsockets -luci -lubus -lubox -ljson-c -lmbedcrypto -lm \
 		-o $(PKG_BUILD_DIR)/edgenode
 endef
 

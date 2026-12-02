@@ -46,6 +46,12 @@ int main(void) {
                 "USB modem subinterface must be hidden");
     expect_false(edge_interface_is_modem_device("usb1"),
                  "other USB interface must remain visible");
+    expect_true(edge_interface_is_ap_device("phy0-ap0"),
+                "netifd AP must be managed only by wireless configuration");
+    expect_true(edge_interface_is_ap_device("phy10-ap12"), "multiple AP indices are supported");
+    expect_false(edge_interface_is_ap_device("phy0-sta0"), "wireless client is not an AP");
+    expect_false(edge_interface_is_ap_device("eth0.2"), "wired WAN VLAN is not an AP");
+    expect_false(edge_interface_is_ap_device("phy0-ap"), "partial AP names must not match");
 
     if (failures != 0)
         return 1;
