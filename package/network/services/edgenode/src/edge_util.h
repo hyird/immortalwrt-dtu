@@ -132,7 +132,7 @@ static inline bool edge_random_bytes(uint8_t *output, size_t size) {
     size_t offset = 0U;
 #ifdef __linux__
     while (offset < size) {
-        const ssize_t count = getrandom(output + offset, size - offset, 0);
+        const ssize_t count = getrandom(output + offset, size - offset, GRND_NONBLOCK);
         if (count > 0) {
             offset += (size_t)count;
             continue;
@@ -143,8 +143,12 @@ static inline bool edge_random_bytes(uint8_t *output, size_t size) {
     }
     if (offset == size)
         return true;
+    /* In particular, EAGAIN means the CRNG is not ready. Do not block the
+     * caller or silently generate VPN keys from an uninitialized fallback. */
+    if (errno != ENOSYS)
+        return false;
 #endif
-    const int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    const int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0)
         return false;
     while (offset < size) {

@@ -2,6 +2,27 @@
 
 #include "edge_acquisition_internal.h"
 
+void record_id(uint64_t now_ms, uint8_t output[16]) {
+    uint8_t random[10];
+    if (!random_bytes(random, sizeof(random))) {
+        /* The acquisition scheduler is single-threaded. Keep one sequence
+         * across all its source files; forked workers are separated by PID.
+         * Pack 32 PID bits and 42 sequence bits around the UUID's reserved
+         * version/variant bits, which edge_protocol_uuid_v7 overwrites. */
+        static uint64_t sequence;
+        const uint64_t next = ++sequence;
+        const uint32_t pid = (uint32_t)getpid();
+        random[0] = (uint8_t)(pid >> 28U);
+        random[1] = (uint8_t)(pid >> 20U);
+        random[2] = (uint8_t)((pid >> 14U) & 0x3fU);
+        random[3] = (uint8_t)(pid >> 6U);
+        random[4] = (uint8_t)((pid << 2U) | ((next >> 40U) & 0x03U));
+        for (size_t index = 5U; index < sizeof(random); ++index)
+            random[index] = (uint8_t)(next >> ((9U - index) * 8U));
+    }
+    edge_protocol_uuid_v7(now_ms, random, output);
+}
+
 void edge_acquisition_set_sample_callback(edge_acquisition *acquisition,
                                           edge_acquisition_sample_callback callback) {
     if (acquisition) {
@@ -1307,6 +1328,21 @@ static size_t count_pending_writes(const edge_acquisition *acquisition) {
     return total;
 }
 
+void edge_acq_worker_progress(edge_acquisition *acquisition) {
+    if (acquisition == NULL || !acquisition->worker_child)
+        return;
+    const uint64_t now = monotonic_milliseconds();
+    if (now - acquisition->worker_progress_sent_ms < EDGE_ACQUISITION_PROGRESS_MS)
+        return;
+    edge_acquisition_message message;
+    acquisition_init_message(&message, EDGE_ACQUISITION_EVENT_PROGRESS, 0U);
+    message.report_token = now;
+    const size_t size = acquisition_message_size(0U);
+    if (send(acquisition->worker_fd, &message, size,
+             MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)size)
+        acquisition->worker_progress_sent_ms = now;
+}
+
 static void acquisition_worker(edge_acquisition *acquisition, int worker_fd) {
     (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
     if (getppid() == 1)
@@ -1364,6 +1400,7 @@ static void acquisition_worker(edge_acquisition *acquisition, int worker_fd) {
         if (stop)
             break;
         const uint64_t schedule_ms = monotonic_milliseconds();
+        edge_acq_worker_progress(acquisition);
         dtu_supervise(acquisition, schedule_ms);
         serial_tick(acquisition, schedule_ms);
         external_io_tick(acquisition, schedule_ms);
@@ -1374,6 +1411,7 @@ static void acquisition_worker(edge_acquisition *acquisition, int worker_fd) {
         size_t written_count = 0U;
         size_t pending_writes = count_pending_writes(acquisition);
         for (size_t index = 0U; index < acquisition->device_count && !stop; ++index) {
+            edge_acq_worker_progress(acquisition);
             /* Commands are accepted only between synchronous protocol exchanges: an
              * already-sent request is allowed to finish or time out before any write. */
             bool control_received = false;
@@ -1446,6 +1484,7 @@ static void acquisition_worker(edge_acquisition *acquisition, int worker_fd) {
             }
         }
         const uint64_t status_now = monotonic_milliseconds();
+        edge_acq_worker_progress(acquisition);
         for (size_t index = 0U; index < acquisition->platform_count; ++index) {
             iot_edge_v1_DeviceStatusReport status;
             acquisition_status_local(acquisition, acquisition->platform_ids[index],
@@ -1510,7 +1549,8 @@ static bool start_worker(edge_acquisition *acquisition,
     }
     acquisition->worker_pid = child;
     acquisition->worker_fd = sockets[0];
-    acquisition->worker_last_event_ms = monotonic_milliseconds();
+    acquisition->worker_last_progress_ms = monotonic_milliseconds();
+    acquisition->worker_progress_sent_ms = 0U;
     acquisition->worker_restart_at_ms = 0U;
     return true;
 }
@@ -1555,7 +1595,7 @@ static void worker_reaped(edge_acquisition *acquisition, uint64_t now_ms) {
 void drain_worker(edge_acquisition *acquisition, uint64_t now_ms) {
     if (acquisition->worker_pid <= 0 || acquisition->worker_fd < 0)
         return;
-    for (;;) {
+    for (size_t received = 0U; received < EDGE_ACQUISITION_DRAIN_EVENTS; ++received) {
         edge_acquisition_message message;
         const ssize_t size = recv(acquisition->worker_fd, &message, sizeof(message), 0);
         if (size < 0 && errno == EINTR)
@@ -1577,8 +1617,13 @@ void drain_worker(edge_acquisition *acquisition, uint64_t now_ms) {
             message.payload_size > sizeof(message.payload) ||
             acquisition_message_size(message.payload_size) != (size_t)size)
             continue;
-        acquisition->worker_last_event_ms = now_ms;
-        if (message.type == EDGE_ACQUISITION_EVENT_SAMPLE && message.payload_size == sizeof(message.payload.sample)) {
+        if (message.type == EDGE_ACQUISITION_EVENT_PROGRESS && message.payload_size == 0U) {
+            /* Use production time, not drain time: queued events cannot renew a
+             * stopped worker, and DTU children never emit progress events. */
+            if (message.report_token <= now_ms &&
+                message.report_token > acquisition->worker_last_progress_ms)
+                acquisition->worker_last_progress_ms = message.report_token;
+        } else if (message.type == EDGE_ACQUISITION_EVENT_SAMPLE && message.payload_size == sizeof(message.payload.sample)) {
             if (acquisition->sample_callback)
                 acquisition->sample_callback(acquisition->callback_context, message.platform_id, &message.payload.sample);
         } else if (message.type == EDGE_ACQUISITION_EVENT_IO_QUIESCED && message.payload_size == 1U && message.report_token == acquisition->io_quiesce_token) {
@@ -1678,7 +1723,8 @@ void edge_acquisition_tick(edge_acquisition *acquisition, uint64_t now_ms) {
         return;
     drain_worker(acquisition, now_ms);
     if (acquisition->worker_pid > 0 && acquisition->worker_fd >= 0 &&
-        now_ms - acquisition->worker_last_event_ms >= EDGE_ACQUISITION_WATCHDOG_MS) {
+        now_ms >= acquisition->worker_last_progress_ms &&
+        now_ms - acquisition->worker_last_progress_ms >= EDGE_ACQUISITION_WATCHDOG_MS) {
         edge_log_write("error", "acquisition", "acquisition worker stalled",
                        "watchdog=120s action=restart");
         edge_log_local_fault(NULL, NULL, 0U, EDGE_LOCAL_FAULT_NETWORK, 6U);

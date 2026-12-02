@@ -17,6 +17,8 @@
 #include "edge_util.h"
 
 #define EDGE_GATEWAY_CLIENTS 8
+#define EDGE_GATEWAY_RETRY_MIN 0.1
+#define EDGE_GATEWAY_RETRY_MAX 5.0
 
 typedef struct {
     ev_io io;
@@ -31,6 +33,10 @@ typedef struct {
 
 struct edge_modbus_gateway_server {
     ev_io listener;
+    ev_timer retry;
+    ev_tstamp retry_delay;
+    char interface_name[IFNAMSIZ];
+    uint16_t port;
     struct ev_loop *loop;
     edge_modbus_gateway *gateway;
     edge_modbus_gateway_write_callback writer;
@@ -269,27 +275,90 @@ static void client_ready(struct ev_loop *loop, ev_io *watcher, int events) {
     }
 }
 
+static void close_listener(edge_modbus_gateway_server *server) {
+    ev_io_stop(server->loop, &server->listener);
+    if (server->listener.fd >= 0) {
+        close(server->listener.fd);
+        server->listener.fd = -1;
+    }
+}
+
+static bool open_listener(edge_modbus_gateway_server *server) {
+    const int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return false;
+    const int one = 1;
+    const struct sockaddr_in address = {
+        .sin_family = AF_INET, .sin_port = htons(server->port),
+        .sin_addr = {.s_addr = INADDR_ANY}};
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) ||
+        setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, server->interface_name,
+                   (socklen_t)strlen(server->interface_name) + 1) ||
+        bind(fd, (const struct sockaddr *)&address, sizeof(address)) ||
+        listen(fd, EDGE_GATEWAY_CLIENTS)) {
+        const int error = errno;
+        close(fd);
+        errno = error;
+        return false;
+    }
+    ev_io_set(&server->listener, fd, EV_READ);
+    return true;
+}
+
+static void retry_listener(edge_modbus_gateway_server *server, bool damaged) {
+    ev_io_stop(server->loop, &server->listener);
+    if (damaged)
+        close_listener(server);
+    ev_timer_stop(server->loop, &server->retry);
+    ev_timer_set(&server->retry, server->retry_delay, 0);
+    ev_timer_start(server->loop, &server->retry);
+    if (server->retry_delay < EDGE_GATEWAY_RETRY_MAX) {
+        server->retry_delay *= 2;
+        if (server->retry_delay > EDGE_GATEWAY_RETRY_MAX)
+            server->retry_delay = EDGE_GATEWAY_RETRY_MAX;
+    }
+}
+
+static void listener_retry(struct ev_loop *loop, ev_timer *watcher, int events) {
+    (void)events;
+    edge_modbus_gateway_server *server = watcher->data;
+    if (server->listener.fd < 0 && !open_listener(server)) {
+        syslog(LOG_ERR, "Modbus gateway listener retry failed: %s", strerror(errno));
+        retry_listener(server, false);
+        return;
+    }
+    ev_io_start(loop, &server->listener);
+}
+
 static void accept_client(struct ev_loop *loop, ev_io *watcher, int events) {
     edge_modbus_gateway_server *server = watcher->data;
     if (events & EV_ERROR) {
         syslog(LOG_ERR, "Modbus gateway listener failed");
-        ev_io_stop(loop, watcher);
-        close(watcher->fd);
-        watcher->fd = -1;
+        retry_listener(server, true);
         return;
     }
     /* Bound work per callback even when the accept queue stays full. */
     for (size_t accepted = 0; accepted < EDGE_GATEWAY_CLIENTS; ++accepted) {
         const int fd = accept4(watcher->fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (fd < 0) {
-            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                syslog(LOG_ERR, "Modbus gateway accept failed: %s", strerror(errno));
-                ev_io_stop(loop, watcher);
-                close(watcher->fd);
-                watcher->fd = -1;
-            }
+            const int error = errno;
+            if (error == EAGAIN || error == EWOULDBLOCK)
+                return;
+            if (error == EINTR)
+                continue;
+            syslog(LOG_ERR, "Modbus gateway accept failed: %s", strerror(error));
+            /* Resource pressure and aborted/network-failed incoming connections
+             * do not damage the listening socket. Pause rather than spinning on
+             * its still-readable backlog; recreate only an unusable listener. */
+            const bool damaged = error != EMFILE && error != ENFILE &&
+                error != ENOBUFS && error != ENOMEM && error != ECONNABORTED &&
+                error != EPROTO && error != ENETDOWN && error != ENOPROTOOPT &&
+                error != EHOSTDOWN && error != ENONET && error != EHOSTUNREACH &&
+                error != EOPNOTSUPP && error != ENETUNREACH;
+            retry_listener(server, damaged);
             return;
         }
+        server->retry_delay = EDGE_GATEWAY_RETRY_MIN;
         edge_gateway_client *client = NULL;
         for (size_t i = 0; i < EDGE_GATEWAY_CLIENTS; ++i)
             if (server->clients[i].io.fd < 0 && !server->clients[i].pending) {
@@ -320,6 +389,13 @@ edge_modbus_gateway_server *edge_modbus_gateway_listen(struct ev_loop *loop,
         return NULL;
     server->loop = loop;
     server->gateway = gateway;
+    server->port = port;
+    memcpy(server->interface_name, interface_name, strlen(interface_name) + 1);
+    server->retry_delay = EDGE_GATEWAY_RETRY_MIN;
+    ev_io_init(&server->listener, accept_client, -1, EV_READ);
+    server->listener.data = server;
+    ev_timer_init(&server->retry, listener_retry, 0, 0);
+    server->retry.data = server;
     for (size_t i = 0; i < EDGE_GATEWAY_CLIENTS; ++i) {
         edge_gateway_client *client = &server->clients[i];
         client->server = server;
@@ -328,25 +404,10 @@ edge_modbus_gateway_server *edge_modbus_gateway_listen(struct ev_loop *loop,
         ev_timer_init(&client->deadline, client_timeout, 0, 30);
         client->deadline.data = client;
     }
-    const int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0) {
+    if (!open_listener(server)) {
         free(server);
         return NULL;
     }
-    const int one = 1;
-    const struct sockaddr_in address = {
-        .sin_family = AF_INET, .sin_port = htons(port), .sin_addr = {.s_addr = INADDR_ANY}};
-    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) ||
-        setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, interface_name,
-                   (socklen_t)strlen(interface_name) + 1) ||
-        bind(fd, (const struct sockaddr *)&address, sizeof(address)) ||
-        listen(fd, EDGE_GATEWAY_CLIENTS)) {
-        close(fd);
-        free(server);
-        return NULL;
-    }
-    ev_io_init(&server->listener, accept_client, fd, EV_READ);
-    server->listener.data = server;
     ev_io_start(loop, &server->listener);
     return server;
 }
@@ -365,12 +426,13 @@ void edge_modbus_gateway_close(edge_modbus_gateway_server *server) {
         return;
     for (size_t i = 0; i < EDGE_GATEWAY_CLIENTS; ++i)
         close_client(&server->clients[i]);
-    ev_io_stop(server->loop, &server->listener);
-    if (server->listener.fd >= 0)
-        close(server->listener.fd);
+    ev_timer_stop(server->loop, &server->retry);
+    close_listener(server);
     free(server);
 }
 
 bool edge_modbus_gateway_listening(const edge_modbus_gateway_server *server) {
-    return server && server->listener.fd >= 0 && ev_is_active(&server->listener);
+    /* A resource-paused socket still listens and must be reused by settings
+     * updates, rather than attempting a second bind to its occupied port. */
+    return server && server->listener.fd >= 0;
 }

@@ -536,7 +536,9 @@ static bool send_capability_report(edge_ws_session *session, bool force) {
     report->supported_protocols_count = sizeof(protocols) / sizeof(protocols[0]);
     memcpy(report->supported_protocols, protocols, sizeof(protocols));
     (void)edge_capability_collect_network(report, session->app->config->wan_interface);
-    report->has_vpn = edge_vpn_collect_capability(&session->vpn, &report->vpn);
+    report->has_vpn = session->vpn_capability_ready;
+    if (report->has_vpn)
+        report->vpn = session->vpn_capability;
     if (session->app->config->serial_port[0] != '\0') {
         report->serial_ports_count = 1U;
         iot_edge_v1_SerialCapability *serial = &report->serial_ports[0];
@@ -546,7 +548,10 @@ static bool send_capability_report(edge_ws_session *session, bool force) {
         serial->available = access(session->app->config->serial_port, R_OK | W_OK) == 0;
         serial->rs485 = session->app->config->serial_rs485;
     }
-    return send_report(session, envelope, &session->capability_snapshot, force);
+    const bool sent = send_report(session, envelope, &session->capability_snapshot, force);
+    if (sent && session->vpn_capability_ready)
+        session->vpn_capability_pending = false;
+    return sent;
 }
 
 static void handle_log_request(edge_ws_session *session,
@@ -621,7 +626,7 @@ static void arm_reconnect_timer(edge_ws_session *session) {
 }
 
 static void schedule_reconnect(edge_ws_session *session) {
-    edge_vpn_shutdown(&session->vpn);
+    edge_ws_vpn_disconnect(session);
     clear_report_snapshots(session);
     close_serial_debug(session, "platform connection closed");
     edge_spool_outbox_reset(&session->spool);
@@ -1096,24 +1101,32 @@ static void send_vpn_result(edge_ws_session *session,
         edge_log_write("warn", "vpn", "VPN configuration result send failed", "");
 }
 
-static void handle_vpn_config(edge_ws_session *session,
-                              const iot_edge_v1_VpnConfigRequest *request) {
-    char error[257] = {0};
+void edge_ws_vpn_completed(edge_ws_session *session,
+                           const iot_edge_v1_VpnConfigRequest *request,
+                           bool applied, const char *error) {
     uint8_t request_id[16] = {0};
-    uint64_t config_version = 0U;
-    if (request != NULL) {
-        config_version = request->config_version;
-        if (request->request_id.size == sizeof(request_id))
-            memcpy(request_id, request->request_id.bytes, sizeof(request_id));
-    }
-    const bool applied = edge_vpn_apply(&session->vpn, request, error, sizeof(error));
-    send_vpn_result(session, request_id, config_version, applied,
+    if (request->request_id.size == sizeof(request_id))
+        memcpy(request_id, request->request_id.bytes, sizeof(request_id));
+    send_vpn_result(session, request_id, request->config_version, applied,
                     applied ? "" : error);
     char detail[320];
     snprintf(detail, sizeof(detail), "version=%" PRIu64 " applied=%u message=%s",
-             config_version, applied ? 1U : 0U,
-             applied ? "" : error);
+             request->config_version, applied ? 1U : 0U, applied ? "" : error);
     edge_log_write(applied ? "info" : "warn", "vpn", "VPN configuration", detail);
+}
+
+void edge_ws_vpn_capability_ready(edge_ws_session *session) {
+    if (session->websocket_open && session->enrolled)
+        (void)send_capability_report(session, false);
+}
+
+static void handle_vpn_config(edge_ws_session *session,
+                              const iot_edge_v1_VpnConfigRequest *request) {
+    if (request->request_id.size != 16U || !request->config_version)
+        edge_ws_vpn_completed(session, request, false,
+                               "invalid VPN request identity or version");
+    else if (!edge_ws_vpn_submit(session, request))
+        edge_ws_vpn_completed(session, request, false, "VPN operation queue is busy");
 }
 
 static void broadcast_network_result(edge_ws_app *app,
@@ -1165,6 +1178,8 @@ static void handle_network_config(edge_ws_session *session,
     if (edge_firmware_active())
         safe_copy(message, sizeof(message),
                   "firmware update is in progress");
+    else if (edge_ws_vpn_mutating(session->app))
+        safe_copy(message, sizeof(message), "VPN network changes are in progress");
     else
         success = edge_network_prepare(request, session->app->config->wan_interface,
                                        message, sizeof(message));
@@ -1259,12 +1274,16 @@ static void handle_firmware_update(edge_ws_session *session,
     if (request->request_id.size == 16U)
         memcpy(request_id, request->request_id.bytes, sizeof(request_id));
     char message[257] = {0};
+    const bool network_pending = edge_network_pending();
+    const bool vpn_mutating = edge_ws_vpn_mutating(session->app);
     const bool accepted =
-        !edge_network_pending() &&
+        !network_pending && !vpn_mutating &&
         edge_firmware_start(session->config->id, request, message, sizeof(message));
-    if (!accepted && edge_network_pending())
+    if (!accepted && network_pending)
         safe_copy(message, sizeof(message),
                   "network configuration is waiting for confirmation");
+    else if (!accepted && vpn_mutating)
+        safe_copy(message, sizeof(message), "VPN network changes are in progress");
     send_firmware_result(
         session, request_id,
         accepted ? iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_ACCEPTED
@@ -1579,9 +1598,12 @@ static void status_timer(struct ev_loop *loop, struct ev_timer *timer, int event
     (void)loop;
     (void)events;
     edge_ws_app *app = app_from_status(timer);
+    edge_ws_vpn_start(app);
     edge_terminal_reap();
     edge_status_platform platforms[EDGE_MAX_PLATFORMS];
     for (size_t index = 0U; index < app->config->platform_count; ++index) {
+        if (app->sessions[index].vpn_capability_pending)
+            edge_ws_vpn_capability_ready(&app->sessions[index]);
         const edge_ws_session *session = &app->sessions[index];
         platforms[index] = (edge_status_platform){
             .config = session->config,
@@ -1610,9 +1632,10 @@ static void firmware_timer(struct ev_loop *loop, struct ev_timer *timer, int eve
     (void)loop;
     (void)events;
     edge_ws_session *session = session_from_firmware(timer);
+    const bool receiving = edge_firmware_receiving(session->config->id);
     if (!session->enrolled)
         return;
-    if (edge_firmware_receiving(session->config->id))
+    if (receiving)
         (void)send_firmware_chunk_request(session, false);
     iot_edge_v1_FirmwareUpdateResult result = iot_edge_v1_FirmwareUpdateResult_init_zero;
     if (!edge_firmware_read_status(session->config->id, &result)) {
@@ -1806,7 +1829,6 @@ bool edge_ws_app_init(edge_ws_app *app, struct ev_loop *loop,
     config = &app->config_storage;
     app->config = config;
     app->traffic.event_fd = app->traffic.query_fd = -1;
-    if (!edge_vpn_recover_resources()) return false;
     for (size_t index = 0; index < config->platform_count; ++index) {
         edge_ws_session *session = &app->sessions[index];
         session->app = app;
@@ -1921,6 +1943,7 @@ bool edge_ws_app_init(edge_ws_app *app, struct ev_loop *loop,
 void edge_ws_app_start(edge_ws_app *app) {
     if (app == NULL)
         return;
+    edge_ws_vpn_start(app);
     _Static_assert(EDGE_MAX_PLATFORMS <= EDGE_TRAFFIC_MAX_PLATFORMS, "traffic platform capacity");
     if (edge_traffic_open(&app->traffic, app->config->platform_count, monotonic_ms())) {
         ev_io_init(&app->traffic_io, traffic_ready, app->traffic.event_fd, EV_READ);
@@ -1947,6 +1970,7 @@ void edge_ws_app_start(edge_ws_app *app) {
 void edge_ws_app_stop(edge_ws_app *app) {
     if (app == NULL)
         return;
+    edge_ws_vpn_stop(app);
     if (app->traffic.event_fd >= 0) ev_io_stop(app->loop, &app->traffic_io);
     edge_network_watch_close(app->gateway_network_watch);
     app->gateway_network_watch = NULL;
@@ -1966,7 +1990,6 @@ void edge_ws_app_stop(edge_ws_app *app) {
     for (size_t index = 0; index < app->config->platform_count; ++index) {
         edge_ws_session *session = &app->sessions[index];
         clear_report_snapshots(session);
-        edge_vpn_shutdown(&session->vpn);
         ev_timer_stop(app->loop, &session->reconnect_timer);
         ev_timer_stop(app->loop, &session->liveness_timer);
         ev_timer_stop(app->loop, &session->status_report_timer);

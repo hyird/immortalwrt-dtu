@@ -25,6 +25,11 @@ typedef struct {
     unsigned received;
     unsigned bad_received;
     unsigned ticks;
+    unsigned paused_tick;
+    unsigned queued;
+    bool resumed;
+    bool recovery_sent;
+    bool recovered;
     bool fault_injected;
     bool bad_closed;
     bool done;
@@ -66,12 +71,16 @@ static void bad_opened(void *user) {
     } else if (!strcmp(state->mode, "freeze") || !strcmp(state->mode, "watchdog")) {
         assert(kill(state->bad.worker->pid, SIGSTOP) == 0);
         state->fault_injected = true;
-    } else if (!strcmp(state->mode, "queue")) {
+    } else if (!strcmp(state->mode, "queue") || !strcmp(state->mode, "queue-bytes")) {
         assert(kill(state->bad.worker->pid, SIGSTOP) == 0);
-        /* Tiny packets must hit the packet bound, not allocate 256K nodes. */
-        unsigned count = 0;
-        while (edge_ws_transport_send(&state->bad, "x", 1)) ++count;
-        assert(count == EDGE_WS_QUEUE_PACKETS);
+        static const unsigned char payload[EDGE_WS_IPC_MESSAGE_LIMIT] = {0};
+        const size_t size = !strcmp(state->mode, "queue") ? 1U : sizeof(payload);
+        while (edge_ws_transport_send(&state->bad, payload, size)) ++state->queued;
+        assert(state->queued == (!strcmp(state->mode, "queue")
+                                     ? EDGE_WS_QUEUE_PACKETS
+                                     : EDGE_WS_QUEUE_LIMIT / sizeof(payload)));
+        assert(edge_ws_transport_queued_bytes(&state->bad) == state->queued * size);
+        state->paused_tick = state->ticks;
         state->fault_injected = true;
     } else if (!strcmp(state->mode, "destroy")) {
         /* Exercise reentrant teardown from inside an application callback. */
@@ -81,7 +90,18 @@ static void bad_opened(void *user) {
 }
 static void bad_received(void *user, void *data, size_t size, bool binary) {
     fixture *state = user;
-    (void)data; (void)size; (void)binary;
+    if (!strcmp(state->mode, "queue") || !strcmp(state->mode, "queue-bytes")) {
+        assert(binary);
+        if (size == 9U && !memcmp(data, "recovered", 9U)) {
+            assert(state->recovery_sent && state->bad_received == state->queued);
+            state->recovered = true;
+            return;
+        }
+        assert(size == (!strcmp(state->mode, "queue") ? 1U : EDGE_WS_IPC_MESSAGE_LIMIT));
+        const unsigned char *bytes = data;
+        for (size_t index = 0; index < size; ++index) assert(bytes[index] == 0);
+        assert(!state->recovered && state->bad_received < state->queued);
+    }
     ++state->bad_received;
 }
 static void bad_closed(void *user, int code, const char *reason) {
@@ -101,6 +121,22 @@ static void tick(struct ev_loop *loop, struct ev_timer *timer, int events) {
         assert(edge_ws_transport_send(&state->good, &state->sent, sizeof(state->sent)));
         ++state->sent;
     }
+    if ((!strcmp(state->mode, "queue") || !strcmp(state->mode, "queue-bytes")) &&
+        state->fault_injected) {
+        assert(!state->bad_closed);
+        if (!state->resumed && state->ticks >= state->paused_tick + 5U) {
+            /* Capacity stays charged until the paused worker really writes. */
+            assert(!edge_ws_transport_send(&state->bad, "recovered", 9U));
+            assert(kill(state->bad.worker->pid, SIGCONT) == 0);
+            state->resumed = true;
+        }
+        if (state->resumed && !state->recovery_sent &&
+            edge_ws_transport_queued_bytes(&state->bad) == 0U) {
+            assert(edge_ws_transport_send(&state->bad, "recovered", 9U));
+            state->recovery_sent = true;
+        }
+        if (!state->recovered) return;
+    }
     if (state->received != state->target) return;
     assert(state->max_gap < 0.5);
     if (!strcmp(state->mode, "crash") || !strcmp(state->mode, "flood") ||
@@ -108,7 +144,8 @@ static void tick(struct ev_loop *loop, struct ev_timer *timer, int events) {
         assert(state->bad_closed);
     if (!strcmp(state->mode, "stall")) assert(!state->bad_closed);
     if (!strcmp(state->mode, "freeze") || !strcmp(state->mode, "queue") ||
-        !strcmp(state->mode, "destroy")) assert(state->fault_injected);
+        !strcmp(state->mode, "queue-bytes") || !strcmp(state->mode, "destroy"))
+        assert(state->fault_injected);
     state->done = true;
     ev_break(loop, EVBREAK_ALL);
 }

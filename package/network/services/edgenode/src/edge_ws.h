@@ -19,9 +19,13 @@
 #include "edge_network.h"
 
 typedef struct edge_ws_app edge_ws_app;
+typedef struct edge_ws_vpn_worker edge_ws_vpn_worker;
 
 typedef struct {
     edge_vpn_session vpn;
+    iot_edge_v1_VpnCapabilities vpn_capability;
+    bool vpn_capability_ready;
+    bool vpn_capability_pending;
     edge_ws_transport transport;
     struct ev_timer reconnect_timer;
     struct ev_timer liveness_timer;
@@ -111,6 +115,7 @@ struct edge_ws_app {
     struct ev_io traffic_io;
     edge_traffic traffic;
     edge_acquisition *acquisition;
+    edge_ws_vpn_worker *vpn_worker;
     edge_modbus_gateway *gateway;
     edge_modbus_gateway_server *gateway_server;
     edge_network_watch *gateway_network_watch;

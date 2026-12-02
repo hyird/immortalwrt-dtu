@@ -12,14 +12,59 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <signal.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
 #include <uci.h>
 #include <unistd.h>
+
+#ifndef EDGE_VPN_KEY_DIRECTORY
+#define EDGE_VPN_KEY_DIRECTORY "/etc/edgenode"
+#endif
 
 static void set_error(char *output, size_t capacity, const char *message) {
     edge_set_error(output, capacity, message != NULL ? message : "VPN operation failed");
 }
 
 #define safe_copy edge_copy_text
+/* VPN jobs have their own process group. Keep commands in that group so the
+ * supervisor can cancel a stalled job and every in-flight helper together. */
+static int vpn_run(const char *const argv[], int input, int output,
+                   unsigned timeout_ms) {
+    if (getpgrp() != getpid())
+        return -1;
+    const pid_t parent = getpid();
+    const pid_t child = fork();
+    if (child < 0)
+        return -1;
+    if (child == 0) {
+        (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (getppid() != parent)
+            _exit(126);
+        if ((input >= 0 && dup2(input, STDIN_FILENO) < 0) ||
+            (output >= 0 && dup2(output, STDOUT_FILENO) < 0))
+            _exit(126);
+        edge_process_close_inherited_fds(-1);
+        execvp(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+    const uint64_t deadline = edge_monotonic_ms() + timeout_ms;
+    for (;;) {
+        int status = 0;
+        const pid_t waited = waitpid(child, &status, WNOHANG);
+        if (waited == child)
+            return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        if (waited < 0 && errno != EINTR)
+            return -1;
+        if (edge_monotonic_ms() >= deadline) {
+            (void)kill(-getpid(), SIGKILL);
+            _exit(124);
+        }
+        struct timespec pause = {.tv_nsec = 10000000L};
+        (void)nanosleep(&pause, NULL);
+    }
+}
+
 
 static bool write_all(int fd, const void *data, size_t size) {
     const uint8_t *bytes = data;
@@ -100,7 +145,7 @@ static bool base64_encode_key(const uint8_t input[32], char output[45]) {
 }
 
 static bool load_or_create_private_key(const char *key_path, char output[65]) {
-    if (mkdir("/etc/edgenode", 0700) != 0 && errno != EEXIST)
+    if (mkdir(EDGE_VPN_KEY_DIRECTORY, 0700) != 0 && errno != EEXIST)
         return false;
     const int existing = open(key_path, O_RDONLY | O_CLOEXEC);
     if (existing >= 0) {
@@ -170,7 +215,7 @@ static bool read_public_key(const char private_key[45], char output[45]) {
     input_pipe[1] = -1;
     const char *const command[] = {"wg", "pubkey", NULL};
     if (success)
-        success = edge_process_run(command, input_pipe[0], output_pipe[1]) == 0;
+        success = vpn_run(command, input_pipe[0], output_pipe[1], 15000U) == 0;
     close(input_pipe[0]);
     close(output_pipe[1]);
     char public_line[64] = {0};
@@ -259,7 +304,7 @@ static bool write_atomic(const char *path, const char *content) {
 }
 
 
-static int run(const char *const args[]) { return edge_process_run_timeout(args, -1, -1, 15000U); }
+static int run(const char *const args[]) { return vpn_run(args, -1, -1, 15000U); }
 static int run_namespace(const edge_vpn_session *session, const char *const args[], int output) {
     const char *command[40] = {"ip", "netns", "exec", session->plan.namespace_name};
     size_t count = 4U;
@@ -268,7 +313,7 @@ static int run_namespace(const edge_vpn_session *session, const char *const args
         command[count++] = args[i];
     }
     command[count] = NULL;
-    return edge_process_run_timeout(command, -1, output, 15000U);
+    return vpn_run(command, -1, output, 15000U);
 }
 
 static bool run_ip_batch(const char *namespace_name, const char *commands) {
@@ -281,10 +326,10 @@ static bool run_ip_batch(const char *namespace_name, const char *commands) {
     if (written) {
         if (namespace_name != NULL && namespace_name[0] != '\0') {
             const char *const argv[] = {"ip", "-netns", namespace_name, "-batch", "-", NULL};
-            result = edge_process_run_timeout(argv, input_pipe[0], -1, 15000U);
+            result = vpn_run(argv, input_pipe[0], -1, 15000U);
         } else {
             const char *const argv[] = {"ip", "-batch", "-", NULL};
-            result = edge_process_run_timeout(argv, input_pipe[0], -1, 15000U);
+            result = vpn_run(argv, input_pipe[0], -1, 15000U);
         }
     }
     close(input_pipe[0]);
@@ -360,6 +405,10 @@ static bool collect_transfer(edge_vpn_session *session) {
     traffic->raw_rx = rx; traffic->raw_tx = tx; traffic->primed = true;
     return true;
 }
+bool edge_vpn_refresh(edge_vpn_session *session) {
+    return session != NULL && collect_transfer(session);
+}
+
 
 bool edge_vpn_init(edge_vpn_session *session, const uint8_t platform_id[16], size_t slot) {
     if (!session) return false;
@@ -572,7 +621,6 @@ void edge_vpn_shutdown(edge_vpn_session *session) {
 
 bool edge_vpn_sample(edge_vpn_session *session, uint64_t now_ms, iot_edge_v1_TcpTraffic *report) {
     if (!session || !report) return false;
-    (void)collect_transfer(session);
     edge_vpn_traffic *traffic = &session->traffic;
     if (!traffic->ack_ms) traffic->ack_ms = now_ms;
     if (!traffic->pending) {

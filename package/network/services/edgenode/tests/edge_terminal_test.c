@@ -131,6 +131,9 @@ int main(void) {
                 acked == 1U,
             "concurrent terminal input was blocked by another terminal");
     read_exact(other_pipes[0], "other");
+    require(edge_terminal_flush(terminal_id, &acked) == EDGE_TERMINAL_INPUT_PENDING &&
+                acked == 0U,
+            "still-full terminal did not remain independently paused");
 
     drain_exact(pipes[0], filled);
     require(edge_terminal_flush(terminal_id, &acked) == EDGE_TERMINAL_INPUT_ACKED &&

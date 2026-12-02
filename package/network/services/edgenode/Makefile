@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=edgenode
-PKG_VERSION:=0.3.91
+PKG_VERSION:=0.3.92
 PKG_RELEASE:=1
 
 NANOPB_VERSION:=0.4.9.1
@@ -79,6 +79,7 @@ define Build/Compile
 		$(PKG_BUILD_DIR)/edge/src/edge_ws_gateway.c \
 		$(PKG_BUILD_DIR)/edge/src/edge_ws_modem.c \
 		$(PKG_BUILD_DIR)/edge/src/edge_ws_terminal.c \
+		$(PKG_BUILD_DIR)/edge/src/edge_ws_vpn.c \
 		$(PKG_BUILD_DIR)/edge/src/edge_ws_transport.c \
 		$(PKG_BUILD_DIR)/edge/src/edge_derived.c \
 		$(PKG_BUILD_DIR)/edge/src/edge_dtu.c \

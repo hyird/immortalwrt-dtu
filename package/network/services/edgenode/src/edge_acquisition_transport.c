@@ -766,6 +766,9 @@ bool exchange_with_receive_timeout(edge_acquisition_device *device,
                                    uint8_t *response, size_t capacity,
                                    size_t *response_size,
                                    bool *receive_timed_out) {
+    /* Reaching another protocol-exchange boundary is real worker progress,
+     * including during a many-point scan longer than the watchdog window. */
+    edge_acq_worker_progress(device->owner);
     if (receive_timed_out != NULL)
         *receive_timed_out = false;
     if (device->endpoint->transport == iot_edge_v1_Transport_TRANSPORT_ETHERNET &&
@@ -780,21 +783,35 @@ bool exchange_with_receive_timeout(edge_acquisition_device *device,
         wait_serial_quiet(device);
     } else if (device->endpoint->mode == iot_edge_v1_LinkMode_LINK_MODE_TCP_SERVER &&
              device->config->heartbeat_payload.size != 0U) {
+        const size_t heartbeat_size = device->config->heartbeat_payload.size;
+        const uint64_t drain_started = monotonic_milliseconds();
+        size_t drained = 0U;
         for (;;) {
+            if (command_start_expired(device))
+                return false;
             int available = 0;
-            const size_t heartbeat_size = device->config->heartbeat_payload.size;
             if (ioctl(device->link->fd, FIONREAD, &available) != 0 ||
                 available < (int)heartbeat_size)
                 break;
             uint8_t heartbeat[256];
             const ssize_t peeked = recv(device->link->fd, heartbeat,
-                                        heartbeat_size, MSG_PEEK);
+                                        heartbeat_size, MSG_PEEK | MSG_DONTWAIT);
             if (peeked != (ssize_t)heartbeat_size ||
                 memcmp(heartbeat, device->config->heartbeat_payload.bytes,
                        heartbeat_size) != 0)
                 break;
+            /* Stop before sending a request while heartbeat bytes still head
+             * the stream. Leaving whole frames queued preserves framing and
+             * never reinterprets a heartbeat as a business response. */
+            if (drained >= EDGE_TCP_HEARTBEAT_DRAIN_FRAMES ||
+                monotonic_milliseconds() - drain_started >= EDGE_TCP_HEARTBEAT_DRAIN_MS) {
+                copy_text(device->last_error, sizeof(device->last_error),
+                          "TCP heartbeat drain budget exhausted");
+                return false;
+            }
             if (!read_exact(device, heartbeat, heartbeat_size))
                 break;
+            ++drained;
         }
     }
     uint8_t sanitized[EDGE_INDUSTRIAL_MAX_FRAME];

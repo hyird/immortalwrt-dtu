@@ -52,6 +52,10 @@
 #define EDGE_ACQUISITION_MAGIC 0x45414351U
 #define EDGE_ACQUISITION_RESTART_MS 5000U
 #define EDGE_ACQUISITION_WATCHDOG_MS 120000U
+#define EDGE_ACQUISITION_PROGRESS_MS 1000U
+#define EDGE_ACQUISITION_DRAIN_EVENTS 64U
+#define EDGE_TCP_HEARTBEAT_DRAIN_FRAMES 32U
+#define EDGE_TCP_HEARTBEAT_DRAIN_MS 20U
 #define EDGE_LINK_EVENT_BUFFER_SIZE 8192U
 #define EDGE_MODBUS_TCP_RESYNC_BYTES 1024U
 #define EDGE_MODBUS_TCP_MAX_DROPPED_FRAMES 4U
@@ -233,12 +237,14 @@ struct edge_acquisition {
     pid_t worker_pid;
     int worker_fd;
     uint64_t worker_restart_at_ms;
-    uint64_t worker_last_event_ms;
+    uint64_t worker_last_progress_ms;
+    uint64_t worker_progress_sent_ms;
     bool worker_required;
     bool worker_child;
 };
 
 typedef enum {
+    EDGE_ACQUISITION_EVENT_PROGRESS = 25,
     EDGE_ACQUISITION_EVENT_SAMPLE = 23,
     EDGE_ACQUISITION_CONTROL_GATEWAY = 24,
     EDGE_ACQUISITION_EVENT_EXTERNAL_IO = 14,
@@ -326,14 +332,8 @@ static inline bool same_id(const void *field, const uint8_t id[16]) {
     return size == 16U && memcmp((const uint8_t *)field + sizeof(size), id, 16U) == 0;
 }
 
-static inline void record_id(uint64_t now_ms, uint8_t output[16]) {
-    uint8_t random[10] = {0};
-    if (!random_bytes(random, sizeof(random))) {
-        for (size_t index = 0; index < sizeof(random); ++index)
-            random[index] = (uint8_t)(now_ms >> ((index % 8U) * 8U));
-    }
-    edge_protocol_uuid_v7(now_ms, random, output);
-}
+/* Shared across acquisition translation units; IDs are not cryptographic keys. */
+void record_id(uint64_t now_ms, uint8_t output[16]);
 
 static inline size_t acquisition_message_size(uint32_t payload_size) {
     return offsetof(edge_acquisition_message, payload) + payload_size;
@@ -475,6 +475,8 @@ static inline void scalar_double(iot_edge_v1_ScalarValue *value, double input) {
 bool edge_acq_worker_send(edge_acquisition *acquisition, uint32_t type,
                           const uint8_t platform_id[16],
                           const void *payload, uint32_t payload_size);
+/* Called only by the main worker at scheduler/protocol-exchange boundaries. */
+void edge_acq_worker_progress(edge_acquisition *acquisition);
 edge_acquisition_device *edge_acq_find_device(edge_acquisition *acquisition,
                                               const uint8_t platform_id[16],
                                               const uint8_t id[16]);

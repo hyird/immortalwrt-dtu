@@ -297,6 +297,7 @@ static void native_destroy(edge_native_transport *transport) {
  * The parent services at most four inbound messages per 10 ms per platform. */
 #define EDGE_WS_IPC_MESSAGE_LIMIT 16384U
 #define EDGE_WS_IPC_BATCH 4U
+#define EDGE_WS_IPC_EVENTS 64U
 #define EDGE_WS_IPC_INTERVAL 0.01
 #define EDGE_WS_QUEUE_PACKETS 256U
 
@@ -553,9 +554,13 @@ static void bridge_notify(edge_ws_bridge *bridge, int code, const char *reason) 
 static void bridge_service(edge_ws_bridge *bridge) {
     if (bridge->retired || bridge->notified) return;
     bridge->polling = true;
-    unsigned received_count = 0;
+    unsigned received_count = 0, received_events = 0;
     if (!bridge->cooldown) {
-        for (; received_count < EDGE_WS_IPC_BATCH && !bridge->notified; ++received_count) {
+        /* Credit/progress messages are not application work. Charging them to
+         * the four-envelope budget halves receive capacity during bidirectional
+         * traffic and can make a healthy recovery burst overflow its IPC pipe. */
+        for (; received_events < EDGE_WS_IPC_EVENTS &&
+               received_count < EDGE_WS_IPC_BATCH && !bridge->notified; ++received_events) {
             edge_ws_ipc message;
             int passed_fd;
             const int result = ipc_receive(bridge->fd, &message, &passed_fd);
@@ -576,6 +581,7 @@ static void bridge_service(edge_ws_bridge *bridge) {
                 --bridge->packets;
             } else if ((message.type == IPC_BINARY || message.type == IPC_TEXT) &&
                        bridge->connected && message.size <= bridge->limit) {
+                ++received_count;
                 if (!bridge->closing)
                     bridge->received(bridge->user, message.bytes, message.size,
                                      message.type == IPC_BINARY);
@@ -614,7 +620,7 @@ static void bridge_service(edge_ws_bridge *bridge) {
         }
     }
     if (!bridge->retired && !bridge->notified) {
-        if (received_count == EDGE_WS_IPC_BATCH ||
+        if (received_count == EDGE_WS_IPC_BATCH || received_events == EDGE_WS_IPC_EVENTS ||
             sent_count == EDGE_WS_IPC_BATCH || send_blocked) {
             bridge->cooldown = true;
             if (!ev_is_active(&bridge->timer)) {

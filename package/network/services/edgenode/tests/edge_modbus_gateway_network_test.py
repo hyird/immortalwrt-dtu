@@ -7,6 +7,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 
 def receive_exact(connection, count):
@@ -28,16 +29,17 @@ def request(transaction, function=4, address=0, count=10, unit=1):
 
 
 @contextlib.contextmanager
-def fixture(directory, mode):
+def fixture(directory, mode, controlled=False):
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
     process = subprocess.Popen([str(pathlib.Path(sys.argv[1]).resolve()), str(port), mode],
-                               cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                               cwd=directory, stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         assert select.select([process.stdout], [], [], 5)[0], "listener did not start"
         assert process.stdout.readline() == b"READY\n", process.communicate(timeout=2)
-        yield port
+        yield (port, process) if controlled else port
     finally:
         process.terminate()
         process.communicate(timeout=5)
@@ -73,6 +75,44 @@ def half_closed(port, packet):
         response = receive_adu(connection)
         assert connection.recv(1) == b"", "EOF must close after the final response"
         return response
+
+
+def fixture_status(process):
+    assert select.select([process.stdout], [], [], 3)[0], "fixture stopped responding"
+    line = process.stdout.readline()
+    assert line, f"fixture exited: {process.poll()}"
+    return line.strip()
+
+
+def control(process, command):
+    process.stdin.write(command)
+    process.stdin.flush()
+    return fixture_status(process)
+
+
+def recovered_exchange(connection):
+    assert read(connection, 3, 4, 1) == b"\x12\x34"
+    body = struct.pack(">BHHB", 16, 4, 3, 6) + b"\x12\x34\x56\x78\x9a\xbc"
+    connection.sendall(struct.pack(">HHHB", 210, 0, len(body) + 1, 1) + body)
+    assert receive_adu(connection) == struct.pack(">HHHB", 210, 0, 6, 1) + body[:5]
+
+
+def wait_for_write(journal, count):
+    deadline = time.monotonic() + 3
+    while len(journal.read_text().splitlines()) < count:
+        assert time.monotonic() < deadline, "write never reached the real consumer"
+        time.sleep(0.01)
+
+
+def connect_recovered(port):
+    deadline = time.monotonic() + 7
+    while True:
+        try:
+            return socket.create_connection(("127.0.0.1", port), timeout=3)
+        except ConnectionRefusedError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
 
 
 pathlib.Path("build").mkdir(exist_ok=True)
@@ -197,6 +237,89 @@ with tempfile.TemporaryDirectory(prefix="edge-gateway-", dir="build") as tempora
                 assert connection.recv(1) == b""
         assert half_closed(port, request(206, 3, 65535, 1))[9:] == b"\x00\x00"
         assert (half_close_directory / "writes.log").read_text().splitlines()[-1] == "short 42"
+    # A real per-process FD limit exercises accept's EMFILE path. Inject the
+    # system-wide exhaustion/buffer errors once in the fixture, not production.
+    # The original queued connection survives all resource-pressure retries.
+    for mode in ("recover-emfile", "recover-enfile", "recover-enobufs", "recover-einval"):
+        recovery_directory = directory / mode
+        recovery_directory.mkdir()
+        with fixture(recovery_directory, mode, controlled=True) as (port, process):
+            with socket.create_connection(("127.0.0.1", port), timeout=3) as connection:
+                connection.sendall(request(209, 3, 4, 1))
+                assert fixture_status(process) == b"ACCEPT_FAILED"
+                if mode == "recover-emfile":
+                    connection.settimeout(0.35)
+                    try:
+                        connection.recv(1)
+                    except socket.timeout:
+                        pass
+                    else:
+                        raise AssertionError("FD exhaustion must not close the queued connection")
+                    # Replacing the map during the paused listener must neither
+                    # cancel recovery nor bind a second listener to the same port.
+                    assert control(process, b"P") == b"REPLACED"
+                    released = control(process, b"R").split()
+                    assert released[0] == b"RELEASED"
+                    assert 1 <= int(released[1]) <= 6, "accept retried in a hot loop"
+                    connection.settimeout(3)
+                if mode == "recover-einval":
+                    # An unusable listener is recreated; its queued peer may
+                    # reset, but subsequent actual requests must work unaided.
+                    try:
+                        connection.recv(1)
+                    except ConnectionResetError:
+                        pass
+                else:
+                    assert receive_adu(connection) == (
+                        struct.pack(">HHHBBB", 209, 0, 5, 1, 3, 2) + b"\x12\x34")
+                    recovered_exchange(connection)
+                    if mode == "recover-emfile":
+                        # A second accept failure while an asynchronous command
+                        # owns a slot must not cancel or replay that command.
+                        assert control(process, b"I") == b"ARMED"
+                        packet = request(212, 6, 4, 99)
+                        connection.sendall(packet)
+                        wait_for_write(recovery_directory / "writes.log", 3)
+                        with socket.create_connection(("127.0.0.1", port), timeout=3) as queued:
+                            queued.sendall(request(213, 3, 4, 1))
+                            assert fixture_status(process) == b"ACCEPT_FAILED"
+                            assert receive_adu(connection) == packet
+                            assert receive_adu(queued) == (
+                                struct.pack(">HHHBBB", 213, 0, 5, 1, 3, 2) + b"\x12\x34")
+            with connect_recovered(port) as connection:
+                recovered_exchange(connection)
+            expected = ["short 4660", f"wide {0x56789abc}"]
+            expected_writes = (expected if mode == "recover-einval" else
+                               expected + ["short 99"] + expected if mode == "recover-emfile" else
+                               expected * 2)
+            assert (recovery_directory / "writes.log").read_text().splitlines() == expected_writes
+
+    # Disabling/freeing while a retry is armed must cancel it permanently.
+    # Keep the loop alive beyond its due time, then explicitly rebind and use
+    # the same port so stale watchers cannot hide behind process termination.
+    closed_directory = directory / "recover-close"
+    closed_directory.mkdir()
+    with fixture(closed_directory, "recover-emfile", controlled=True) as (port, process):
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as connection:
+            connection.sendall(request(211))
+            assert fixture_status(process) == b"ACCEPT_FAILED"
+            assert control(process, b"C") == b"CLOSED"
+            assert control(process, b"R").startswith(b"RELEASED ")
+        time.sleep(0.4)
+        assert process.poll() is None, "closing a recovering gateway crashed the loop"
+        try:
+            unexpected = socket.create_connection(("127.0.0.1", port), timeout=1)
+        except ConnectionRefusedError:
+            pass
+        else:
+            unexpected.close()
+            raise AssertionError("closed gateway silently resumed listening")
+        assert control(process, b"B") == b"BOUND"
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as connection:
+            recovered_exchange(connection)
+        assert (closed_directory / "writes.log").read_text().splitlines() == [
+            "short 4660", f"wide {0x56789abc}"]
+
 
     # A corrupt persisted table must not produce a fabricated usable mapping.
     with (directory / "network.map").open("ab") as mapping:

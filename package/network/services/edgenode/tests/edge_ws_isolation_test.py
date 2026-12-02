@@ -61,6 +61,16 @@ def serve_bad(listener, mode, tls=None):
                 opcode, payload = read_frame(sock)
                 assert opcode == 0x88
                 send_frame(sock, 0x88, payload)
+            elif mode in ("queue", "queue-bytes"):
+                count = 256 if mode == "queue" else 16
+                expected = bytes(1 if mode == "queue" else 16384)
+                for _ in range(count):
+                    opcode, payload = read_frame(sock)
+                    assert opcode == 0x82 and payload == expected
+                    send_frame(sock, 0x82, payload)
+                opcode, payload = read_frame(sock)
+                assert opcode == 0x82 and payload == b"recovered"
+                send_frame(sock, 0x82, payload)
             while sock.recv(4096):
                 pass
         except (ConnectionResetError, BrokenPipeError):
@@ -90,7 +100,7 @@ def scenario(executable, mode, tls=None):
 
 
 if __name__ == "__main__":
-    for mode in ("stall", "freeze", "crash", "queue", "destroy", "flood", "oversize", "watchdog"):
+    for mode in ("stall", "freeze", "crash", "queue", "queue-bytes", "destroy", "flood", "oversize", "watchdog"):
         scenario(sys.argv[1], mode)
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)

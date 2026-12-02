@@ -162,6 +162,17 @@ void edge_ws_modem_io(struct ev_loop *loop, struct ev_io *watcher, int events);
 void edge_ws_modem_child(struct ev_loop *loop, struct ev_child *watcher, int events);
 void edge_ws_modem_timer(struct ev_loop *loop, struct ev_timer *timer, int events);
 
+void edge_ws_vpn_start(edge_ws_app *app);
+void edge_ws_vpn_stop(edge_ws_app *app);
+void edge_ws_vpn_disconnect(edge_ws_session *session);
+bool edge_ws_vpn_mutating(const edge_ws_app *app);
+bool edge_ws_vpn_submit(edge_ws_session *session,
+                        const iot_edge_v1_VpnConfigRequest *request);
+void edge_ws_vpn_completed(edge_ws_session *session,
+                           const iot_edge_v1_VpnConfigRequest *request,
+                           bool applied, const char *error);
+void edge_ws_vpn_capability_ready(edge_ws_session *session);
+
 #define handle_modem_control edge_ws_handle_modem_control
 #define send_pending_modem_result edge_ws_send_pending_modem_result
 

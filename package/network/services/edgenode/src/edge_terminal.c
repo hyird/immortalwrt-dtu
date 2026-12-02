@@ -160,7 +160,10 @@ edge_terminal_input_result edge_terminal_flush(const uint8_t terminal_id[16],
         return EDGE_TERMINAL_INPUT_ERROR;
     if (terminal->pending_input_size == 0U)
         return EDGE_TERMINAL_INPUT_IDLE;
-    while (terminal->pending_input_offset < terminal->pending_input_size) {
+    /* Bound syscall attempts too: a signal storm must not monopolize the loop. */
+    unsigned attempts = 0U;
+    while (terminal->pending_input_offset < terminal->pending_input_size &&
+           attempts++ < 4U) {
         const ssize_t size = write(
             terminal->master, terminal->pending_input + terminal->pending_input_offset,
             terminal->pending_input_size - terminal->pending_input_offset);
@@ -174,6 +177,8 @@ edge_terminal_input_result edge_terminal_flush(const uint8_t terminal_id[16],
             return EDGE_TERMINAL_INPUT_PENDING;
         return EDGE_TERMINAL_INPUT_ERROR;
     }
+    if (terminal->pending_input_offset < terminal->pending_input_size)
+        return EDGE_TERMINAL_INPUT_PENDING;
     terminal->last_input_sequence = terminal->pending_input_sequence;
     terminal->pending_input_size = 0U;
     terminal->pending_input_offset = 0U;

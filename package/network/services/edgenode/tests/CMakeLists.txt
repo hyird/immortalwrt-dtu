@@ -94,13 +94,16 @@ if(EDGENODE_WS_TRANSPORT_TESTS)
     find_library(LWS_LIBRARY websockets REQUIRED)
     find_library(LIBEV_LIBRARY ev REQUIRED)
     find_path(MBEDTLS_INCLUDE_DIR mbedtls/sha256.h REQUIRED)
+    find_path(VPN_UCI_INCLUDE_DIR uci.h REQUIRED)
+    find_library(VPN_UCI_LIBRARY uci REQUIRED)
     # Compile the actual caller too, so transport ABI changes cannot leave the
     # firmware application broken while isolated transport fixtures still pass.
     add_library(edge_ws_application_compile OBJECT
-        "${EDGENODE_ROOT}/src/edge_ws.c" "${EDGENODE_ROOT}/src/main.c")
+        "${EDGENODE_ROOT}/src/edge_ws.c" "${EDGENODE_ROOT}/src/main.c"
+        "${EDGENODE_ROOT}/src/edge_ws_vpn.c" "${EDGENODE_ROOT}/src/edge_vpn.c")
     target_include_directories(edge_ws_application_compile PRIVATE
         "${EDGENODE_ROOT}/src" "${LWS_INCLUDE_DIR}" "${LWS_CONFIG_INCLUDE_DIR}"
-        "${LIBEV_INCLUDE_DIR}" "${MBEDTLS_INCLUDE_DIR}")
+        "${LIBEV_INCLUDE_DIR}" "${MBEDTLS_INCLUDE_DIR}" "${VPN_UCI_INCLUDE_DIR}")
     target_link_libraries(edge_ws_application_compile PRIVATE edgenode_nanopb)
     add_executable(edge_ws_transport_fixture edge_ws_transport_fixture.c
         "${EDGENODE_ROOT}/src/edge_process.c"
@@ -128,7 +131,7 @@ if(EDGENODE_WS_TRANSPORT_TESTS)
     target_link_libraries(edge_ws_isolation_fixture PRIVATE "${LWS_LIBRARY}" "${LIBEV_LIBRARY}")
     add_test(NAME edge_ws_isolation COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_LIST_DIR}/edge_ws_isolation_test.py" "$<TARGET_FILE:edge_ws_isolation_fixture>")
-    set_tests_properties(edge_ws_isolation PROPERTIES TIMEOUT 60)
+    set_tests_properties(edge_ws_isolation PROPERTIES TIMEOUT 70)
     add_executable(edge_identity_test edge_identity_test.c)
     target_include_directories(edge_identity_test PRIVATE
         "${EDGENODE_ROOT}/src" "${LWS_INCLUDE_DIR}" "${LWS_CONFIG_INCLUDE_DIR}" "${LIBEV_INCLUDE_DIR}")
@@ -136,6 +139,25 @@ if(EDGENODE_WS_TRANSPORT_TESTS)
     target_compile_options(edge_identity_test PRIVATE -UNDEBUG)
     add_test(NAME edge_identity COMMAND edge_identity_test)
     set_tests_properties(edge_identity PROPERTIES TIMEOUT 10)
+    add_executable(edge_ws_vpn_test edge_ws_vpn_test.c
+        "${EDGENODE_ROOT}/src/edge_process.c" "${EDGENODE_ROOT}/src/edge_vpn_plan.c")
+    target_include_directories(edge_ws_vpn_test PRIVATE
+        "${EDGENODE_ROOT}/src" "${LWS_INCLUDE_DIR}" "${LWS_CONFIG_INCLUDE_DIR}"
+        "${LIBEV_INCLUDE_DIR}" "${MBEDTLS_INCLUDE_DIR}" "${VPN_UCI_INCLUDE_DIR}")
+    target_link_libraries(edge_ws_vpn_test PRIVATE
+        edgenode_nanopb "${LIBEV_LIBRARY}" "${VPN_UCI_LIBRARY}")
+    add_test(NAME edge_ws_vpn COMMAND edge_ws_vpn_test)
+    set_tests_properties(edge_ws_vpn PROPERTIES TIMEOUT 15)
+    add_executable(edge_ws_vpn_report_test edge_ws_vpn_report_test.c
+        "${EDGENODE_ROOT}/src/edge_protocol.c" "${EDGENODE_ROOT}/src/edge_report.c")
+    target_include_directories(edge_ws_vpn_report_test PRIVATE
+        "${EDGENODE_ROOT}/src" "${LWS_INCLUDE_DIR}" "${LWS_CONFIG_INCLUDE_DIR}"
+        "${LIBEV_INCLUDE_DIR}" "${MBEDTLS_INCLUDE_DIR}")
+    target_compile_options(edge_ws_vpn_report_test PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(edge_ws_vpn_report_test PRIVATE -Wl,--gc-sections)
+    target_link_libraries(edge_ws_vpn_report_test PRIVATE edgenode_nanopb "${LIBEV_LIBRARY}")
+    add_test(NAME edge_ws_vpn_report COMMAND edge_ws_vpn_report_test)
+    set_tests_properties(edge_ws_vpn_report PROPERTIES TIMEOUT 5)
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -320,6 +342,12 @@ if(UNIX)
         add_test(NAME network_watchdog COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_LIST_DIR}/network_watchdog_test.py")
     endif()
+    add_executable(edge_firmware_transfer_test edge_firmware_transfer_test.c
+        "${EDGENODE_ROOT}/src/edge_process.c" "${EDGENODE_ROOT}/src/edge_firmware_stream.c")
+    target_include_directories(edge_firmware_transfer_test PRIVATE "${EDGENODE_ROOT}/src")
+    target_link_libraries(edge_firmware_transfer_test PRIVATE edgenode_nanopb edgenode_gateway_crypto)
+    add_test(NAME edge_firmware_transfer COMMAND edge_firmware_transfer_test)
+    set_tests_properties(edge_firmware_transfer PROPERTIES TIMEOUT 10)
     add_executable(edge_terminal_test
         edge_terminal_test.c
         "${EDGENODE_ROOT}/src/edge_terminal.c")

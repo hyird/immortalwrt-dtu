@@ -16,16 +16,19 @@
 #include "edge_sha256.h"
 #include "edge_util.h"
 
-#define FIRMWARE_IMAGE "/tmp/edgenode/firmware.bin"
-#define FIRMWARE_LOCK "/tmp/edgenode/firmware.lock"
+#ifndef EDGE_FIRMWARE_DIRECTORY
+#define EDGE_FIRMWARE_DIRECTORY "/tmp/edgenode"
+#endif
+#define FIRMWARE_IMAGE EDGE_FIRMWARE_DIRECTORY "/firmware.bin"
+#define FIRMWARE_LOCK EDGE_FIRMWARE_DIRECTORY "/firmware.lock"
 #define OVERLAY_BINARY "/overlay/upper/usr/sbin/edgenode"
-#define OVERLAY_BINARY_BACKUP "/tmp/edgenode/edgenode-overlay-backup"
+#define OVERLAY_BINARY_BACKUP EDGE_FIRMWARE_DIRECTORY "/edgenode-overlay-backup"
 #define FIRMWARE_STATUS_MAGIC 0x45444745U
 #define FIRMWARE_SYSUPGRADE_HANDOFF_GRACE_MS 120000U
 #define FIRMWARE_CHUNK_RETRY_MS 5000U
 #define FIRMWARE_TRANSFER_TIMEOUT_MS 1800000U
 #define FIRMWARE_MAX_SIZE (128U * 1024U * 1024U)
-#define FIRMWARE_TRAFFIC_FLUSHED "/tmp/edgenode/firmware-traffic-flushed"
+#define FIRMWARE_TRAFFIC_FLUSHED EDGE_FIRMWARE_DIRECTORY "/firmware-traffic-flushed"
 #define FIRMWARE_TRAFFIC_FLUSH_TIMEOUT_MS 10000U
 
 typedef struct {
@@ -55,6 +58,8 @@ static firmware_transfer transfer = {
     .lock_fd = -1,
 };
 
+static void expire_transfer(void);
+
 static void set_error(char *output, size_t capacity, const char *message) {
     edge_set_error(output, capacity, message != NULL ? message : "firmware error");
 }
@@ -74,7 +79,7 @@ static void wait_for_sysupgrade_handoff(void) {
 static void status_path(const uint8_t platform_id[16], char output[96]) {
     char hex_id[33];
     edge_bytes_to_hex(platform_id, 16U, hex_id, sizeof(hex_id));
-    snprintf(output, 96U, "/tmp/edgenode/firmware-%s.status", hex_id);
+    snprintf(output, 96U, EDGE_FIRMWARE_DIRECTORY "/firmware-%s.status", hex_id);
 }
 
 static bool write_status(const uint8_t platform_id[16], const uint8_t request_id[16],
@@ -280,6 +285,7 @@ static void firmware_child(const uint8_t platform_id[16],
 bool edge_firmware_start(const uint8_t platform_id[16],
                          const iot_edge_v1_FirmwareUpdateRequest *request,
                          char *error, size_t error_size) {
+    expire_transfer();
     if (platform_id == NULL || request == NULL || request->request_id.size != 16U ||
         request->sha256.size != 32U || request->size_bytes == 0U ||
         request->size_bytes > FIRMWARE_MAX_SIZE || request->download_url[0] != '\0') {
@@ -366,7 +372,19 @@ static edge_firmware_chunk_result fail_transfer(const char *message,
     return EDGE_FIRMWARE_CHUNK_FAILED;
 }
 
+/* Expiry must also run while the initiating platform is disconnected. */
+static void expire_transfer(void) {
+    if (!transfer.active)
+        return;
+    const uint64_t now = monotonic_milliseconds();
+    if (now != 0U && transfer.last_progress_ms != 0U &&
+        now >= transfer.last_progress_ms &&
+        now - transfer.last_progress_ms >= FIRMWARE_TRANSFER_TIMEOUT_MS)
+        (void)fail_transfer("firmware WS transfer timed out", NULL, 0U);
+}
+
 bool edge_firmware_receiving(const uint8_t platform_id[16]) {
+    expire_transfer();
     return platform_id != NULL && transfer.active &&
            memcmp(transfer.platform_id, platform_id, 16U) == 0;
 }
@@ -377,12 +395,6 @@ bool edge_firmware_chunk_request(const uint8_t platform_id[16],
     if (!edge_firmware_receiving(platform_id) || request == NULL)
         return false;
     const uint64_t now = monotonic_milliseconds();
-    if (now != 0U && transfer.last_progress_ms != 0U &&
-        now >= transfer.last_progress_ms &&
-        now - transfer.last_progress_ms >= FIRMWARE_TRANSFER_TIMEOUT_MS) {
-        (void)fail_transfer("firmware WS transfer timed out", NULL, 0U);
-        return false;
-    }
     if (!edge_firmware_stream_request_due(now, transfer.last_request_ms,
             FIRMWARE_CHUNK_RETRY_MS, force))
         return false;
@@ -499,6 +511,7 @@ bool edge_firmware_read_status(const uint8_t platform_id[16],
 }
 
 bool edge_firmware_active(void) {
+    expire_transfer();
     if (transfer.active)
         return true;
     const int lock = open(FIRMWARE_LOCK, O_WRONLY | O_CREAT, 0600);

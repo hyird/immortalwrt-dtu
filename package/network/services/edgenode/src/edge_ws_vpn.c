@@ -1,0 +1,450 @@
+#define _GNU_SOURCE
+#include "edge_ws_internal.h"
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+
+#ifndef EDGE_VPN_JOB_DIRECTORY
+#define EDGE_VPN_JOB_DIRECTORY "/tmp/edgenode"
+#endif
+#ifndef EDGE_VPN_CLEANUP_LOCK
+#define EDGE_VPN_CLEANUP_LOCK EDGE_VPN_JOB_DIRECTORY "/vpn-cleanup.lock"
+#endif
+#ifndef EDGE_VPN_JOB_LOCK
+#define EDGE_VPN_JOB_LOCK "/tmp/edgenode/vpn-worker.lock"
+#endif
+#define VPN_JOB_TIMEOUT_MS 60000U
+#define VPN_QUEUE_TIMEOUT_MS 120000U
+
+typedef enum { VPN_RECOVER, VPN_APPLY, VPN_SHUTDOWN, VPN_CAPABILITY, VPN_SAMPLE } vpn_job;
+typedef struct {
+    bool success, busy, enabled, primed;
+    uint64_t version, raw_rx, raw_tx, download, upload;
+    iot_edge_v1_VpnCapabilities capability;
+    char error[257];
+} vpn_reply;
+typedef struct {
+    bool apply, shutdown, restore;
+    uint64_t epoch, deadline, capability_at, sample_at;
+    iot_edge_v1_VpnConfigRequest request, desired;
+} vpn_pending;
+
+struct edge_ws_vpn_worker {
+    edge_ws_app *app;
+    struct ev_loop *loop;
+    ev_timer timer;
+    pid_t pid, cleanup_pid;
+    int fd;
+    bool recovered, received, killed;
+    uint64_t deadline, retry_at;
+    size_t slot, next_slot;
+    vpn_job job;
+    vpn_reply reply;
+    vpn_pending pending[EDGE_MAX_PLATFORMS];
+};
+
+static void job_alarm(int signal_number) {
+    (void)signal_number;
+    (void)kill(0, SIGKILL);
+    _exit(124);
+}
+
+static void prepare_job(int keep_fd, bool tied_to_parent, pid_t parent) {
+    if (setpgid(0, 0) != 0 && getpgrp() != getpid())
+        _exit(125);
+    (void)signal(SIGCHLD, SIG_DFL);
+    (void)signal(SIGTERM, SIG_DFL);
+    (void)signal(SIGHUP, SIG_DFL);
+    (void)signal(SIGINT, SIG_DFL);
+    (void)signal(SIGALRM, job_alarm);
+    if (tied_to_parent) {
+        (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (getppid() != parent)
+            _exit(125);
+    }
+    edge_process_close_inherited_fds(keep_fd);
+    alarm(VPN_JOB_TIMEOUT_MS / 1000U);
+}
+
+static int job_lock(void) {
+    if (mkdir(EDGE_VPN_JOB_DIRECTORY, 0700) != 0 && errno != EEXIST)
+        return -1;
+    int fd = open(EDGE_VPN_JOB_LOCK, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* OFD read locks survive fork and disappear on the last close. Only retiring
+ * parents acquire them; jobs query without locking, so reservation never waits
+ * for a normal job. A delayed old cleanup must finish before new work starts. */
+static int reserve_cleanup(void) {
+    int fd = open(EDGE_VPN_CLEANUP_LOCK,
+                  O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    struct flock lock = {.l_type = F_RDLCK, .l_whence = SEEK_SET};
+    if (fd >= 0 && fcntl(fd, F_OFD_SETLK, &lock) == 0)
+        return fd;
+    if (fd >= 0)
+        close(fd);
+    return -1;
+}
+
+static bool cleanup_pending(void) {
+    int fd = open(EDGE_VPN_CLEANUP_LOCK,
+                  O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0)
+        return true;
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    const bool pending = fcntl(fd, F_OFD_GETLK, &lock) != 0 || lock.l_type != F_UNLCK;
+    close(fd);
+    return pending;
+}
+
+bool edge_ws_vpn_mutating(const edge_ws_app *app) {
+    const edge_ws_vpn_worker *worker = app->vpn_worker;
+    return (worker && worker->pid > 0 && worker->job <= VPN_SHUTDOWN) ||
+           cleanup_pending();
+}
+
+static void run_job(edge_ws_vpn_worker *worker, int fd, pid_t parent) {
+    prepare_job(fd, true, parent);
+    vpn_reply reply = {0};
+    int lock = job_lock();
+    if (lock >= 0 && cleanup_pending()) {
+        close(lock);
+        lock = -1;
+    }
+    if (lock < 0) {
+        reply.busy = true;
+    } else if (worker->job == VPN_RECOVER) {
+        reply.success = edge_vpn_recover_resources();
+    } else {
+        edge_vpn_session *session = &worker->app->sessions[worker->slot].vpn;
+        const uint64_t before_rx = session->traffic.download;
+        const uint64_t before_tx = session->traffic.upload;
+        switch (worker->job) {
+        case VPN_APPLY:
+            reply.success = edge_vpn_apply(session, &worker->pending[worker->slot].request,
+                                            reply.error, sizeof(reply.error));
+            break;
+        case VPN_SHUTDOWN:
+            edge_vpn_shutdown(session);
+            reply.success = true;
+            break;
+        case VPN_CAPABILITY:
+            reply.success = edge_vpn_collect_capability(session, &reply.capability);
+            break;
+        case VPN_SAMPLE:
+            reply.success = edge_vpn_refresh(session);
+            break;
+        case VPN_RECOVER:
+            break;
+        }
+        reply.enabled = session->enabled;
+        reply.version = session->applied_version;
+        reply.primed = session->traffic.primed;
+        reply.raw_rx = session->traffic.raw_rx;
+        reply.raw_tx = session->traffic.raw_tx;
+        reply.download = session->traffic.download - before_rx;
+        reply.upload = session->traffic.upload - before_tx;
+    }
+    if (lock >= 0)
+        close(lock);
+    ssize_t sent;
+    do {
+        sent = send(fd, &reply, sizeof(reply), MSG_NOSIGNAL);
+    } while (sent < 0 && errno == EINTR);
+    close(fd);
+    _exit(sent == (ssize_t)sizeof(reply) ? 0 : 1);
+}
+
+static bool reaped(pid_t *pid) {
+    if (*pid <= 0)
+        return true;
+    pid_t result = waitpid(*pid, NULL, WNOHANG);
+    if (result == *pid || (result < 0 && errno == ECHILD)) {
+        *pid = 0;
+        return true;
+    }
+    return false;
+}
+
+static void complete_apply(edge_ws_vpn_worker *worker, size_t slot,
+                           bool success, const char *error) {
+    vpn_pending *pending = &worker->pending[slot];
+    edge_ws_session *session = &worker->app->sessions[slot];
+    pending->apply = false;
+    if (success && !pending->shutdown && session->enrolled &&
+        session->session_epoch == pending->epoch) {
+        pending->desired = pending->request;
+        pending->restore = pending->request.enabled;
+    }
+    if (session->enrolled && session->session_epoch == pending->epoch)
+        edge_ws_vpn_completed(session, &pending->request, success, error);
+}
+
+static void finish_job(edge_ws_vpn_worker *worker, uint64_t now) {
+    vpn_reply *reply = &worker->reply;
+    if (worker->received && reply->busy) {
+        worker->retry_at = now + 500U;
+        return;
+    }
+    if (worker->job == VPN_RECOVER) {
+        worker->recovered = worker->received && reply->success;
+        worker->retry_at = now + (worker->recovered ? 0U : 5000U);
+        if (worker->recovered) {
+            for (size_t i = 0; i < worker->app->config->platform_count; ++i) {
+                edge_ws_session *session = &worker->app->sessions[i];
+                vpn_pending *pending = &worker->pending[i];
+                session->vpn.enabled = false;
+                session->vpn.traffic.primed = false;
+                pending->shutdown = false;
+                if (pending->restore && session->enrolled && !pending->apply) {
+                    pending->request = pending->desired;
+                    pending->apply = true;
+                    pending->epoch = session->session_epoch;
+                    pending->deadline = now + VPN_QUEUE_TIMEOUT_MS;
+                }
+            }
+        }
+        return;
+    }
+    size_t slot = worker->slot;
+    vpn_pending *pending = &worker->pending[slot];
+    edge_ws_session *session = &worker->app->sessions[slot];
+    if (worker->received) {
+        if (worker->job == VPN_CAPABILITY) {
+            pending->capability_at = now + 5000U;
+            if (reply->success) {
+                session->vpn_capability = reply->capability;
+                session->vpn_capability_ready = true;
+                session->vpn_capability_pending = true;
+                edge_ws_vpn_capability_ready(session);
+            }
+        } else {
+            /* ACK/report state belongs to the parent and may have advanced while
+             * the job ran. Merge only newly observed counters, never its copy. */
+            session->vpn.traffic.download += reply->download;
+            session->vpn.traffic.upload += reply->upload;
+            session->vpn.traffic.raw_rx = reply->raw_rx;
+            session->vpn.traffic.raw_tx = reply->raw_tx;
+            session->vpn.traffic.primed = reply->primed;
+            session->vpn.enabled = reply->enabled;
+            session->vpn.applied_version = reply->version;
+        }
+    } else {
+        /* A killed helper may have partially changed global firewall resources.
+         * Recover under the same lock before accepting any further VPN work. */
+        worker->recovered = false;
+        worker->retry_at = now + 1000U;
+    }
+    if (worker->job == VPN_APPLY)
+        complete_apply(worker, slot, worker->received && reply->success,
+                       worker->received ? reply->error : "VPN worker timed out or exited");
+    else if (worker->job == VPN_SHUTDOWN && worker->received)
+        pending->shutdown = false;
+    else if (worker->job == VPN_SAMPLE)
+        pending->sample_at = now + 10000U;
+}
+
+static bool start_job(edge_ws_vpn_worker *worker, vpn_job job, size_t slot,
+                       uint64_t now) {
+    int sockets[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, sockets)) {
+        worker->retry_at = now + 1000U;
+        return false;
+    }
+    worker->job = job;
+    worker->slot = slot;
+    const pid_t parent = getpid();
+    pid_t child = fork();
+    if (child == 0) {
+        close(sockets[0]);
+        run_job(worker, sockets[1], parent);
+    }
+    close(sockets[1]);
+    if (child < 0) {
+        close(sockets[0]);
+        worker->retry_at = now + 1000U;
+        return false;
+    }
+    (void)setpgid(child, child);
+    worker->pid = child;
+    worker->fd = sockets[0];
+    worker->deadline = now + VPN_JOB_TIMEOUT_MS;
+    worker->received = worker->killed = false;
+    memset(&worker->reply, 0, sizeof(worker->reply));
+    return true;
+}
+
+static void vpn_timer(struct ev_loop *loop, ev_timer *timer, int events) {
+    (void)events;
+    edge_ws_vpn_worker *worker = timer->data;
+    if (worker->app == NULL) {
+        bool done = reaped(&worker->pid);
+        done = reaped(&worker->cleanup_pid) && done;
+        if (done) {
+            ev_timer_stop(loop, timer);
+            free(worker);
+        }
+        return;
+    }
+    const uint64_t now = monotonic_ms();
+    if (worker->pid > 0) {
+        if (worker->fd >= 0 && !worker->received) {
+            ssize_t count = recv(worker->fd, &worker->reply, sizeof(worker->reply), 0);
+            if (count == (ssize_t)sizeof(worker->reply))
+                worker->received = true;
+            if (count >= 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
+                close(worker->fd);
+                worker->fd = -1;
+            }
+        }
+        if (!reaped(&worker->pid)) {
+            if (now >= worker->deadline && !worker->killed) {
+                (void)kill(-worker->pid, SIGKILL);
+                (void)kill(worker->pid, SIGKILL);
+                worker->killed = true;
+            }
+            return;
+        }
+        /* The child can finish between the first recv and waitpid. */
+        if (!worker->received && worker->fd >= 0) {
+            ssize_t count;
+            for (unsigned attempt = 0; attempt < 4; ++attempt) {
+                count = recv(worker->fd, &worker->reply, sizeof(worker->reply), 0);
+                if (count >= 0 || errno != EINTR)
+                    break;
+            }
+            worker->received = count == (ssize_t)sizeof(worker->reply);
+        }
+        if (worker->fd >= 0) {
+            close(worker->fd);
+            worker->fd = -1;
+        }
+        finish_job(worker, now);
+    }
+    for (size_t i = 0; i < worker->app->config->platform_count; ++i)
+        if (worker->pending[i].apply && now >= worker->pending[i].deadline)
+            complete_apply(worker, i, false, "VPN request queue timed out");
+    if (now < worker->retry_at)
+        return;
+    const bool mutations_blocked = edge_network_pending() || edge_firmware_active();
+    if (!worker->recovered) {
+        if (!mutations_blocked)
+            (void)start_job(worker, VPN_RECOVER, 0, now);
+        return;
+    }
+    /* Mutations precede optional sampling. Round-robin platforms prevent a
+     * stream of requests on one connection from monopolizing VPN service. */
+    for (unsigned priority = 0; priority < 4; ++priority) {
+        for (size_t n = 0; n < worker->app->config->platform_count; ++n) {
+            size_t slot = (worker->next_slot + n) % worker->app->config->platform_count;
+            vpn_pending *pending = &worker->pending[slot];
+            edge_ws_session *session = &worker->app->sessions[slot];
+            vpn_job job;
+            if (priority == 0 && pending->shutdown)
+                job = VPN_SHUTDOWN;
+            else if (priority == 1 && pending->apply)
+                job = VPN_APPLY;
+            else if (priority == 2 && !session->vpn_capability_ready && now >= pending->capability_at)
+                job = VPN_CAPABILITY;
+            else if (priority == 3 && session->vpn.enabled && now >= pending->sample_at)
+                job = VPN_SAMPLE;
+            else
+                continue;
+            if (job <= VPN_SHUTDOWN && mutations_blocked)
+                continue;
+            if (start_job(worker, job, slot, now))
+                worker->next_slot = (slot + 1U) % worker->app->config->platform_count;
+            return;
+        }
+    }
+}
+
+void edge_ws_vpn_start(edge_ws_app *app) {
+    if (app->vpn_worker)
+        return;
+    edge_ws_vpn_worker *worker = calloc(1, sizeof(*worker));
+    if (!worker)
+        return;
+    worker->app = app;
+    worker->loop = app->loop;
+    worker->fd = -1;
+    ev_timer_init(&worker->timer, vpn_timer, 0, .1);
+    worker->timer.data = worker;
+    app->vpn_worker = worker;
+    ev_timer_start(app->loop, &worker->timer);
+}
+
+bool edge_ws_vpn_submit(edge_ws_session *session,
+                        const iot_edge_v1_VpnConfigRequest *request) {
+    edge_ws_vpn_start(session->app);
+    edge_ws_vpn_worker *worker = session->app->vpn_worker;
+    if (!worker)
+        return false;
+    vpn_pending *pending = &worker->pending[session - session->app->sessions];
+    if (pending->apply)
+        return false;
+    pending->request = *request;
+    pending->epoch = session->session_epoch;
+    pending->deadline = monotonic_ms() + VPN_QUEUE_TIMEOUT_MS;
+    pending->apply = true;
+    return true;
+}
+
+void edge_ws_vpn_disconnect(edge_ws_session *session) {
+    edge_ws_vpn_worker *worker = session->app->vpn_worker;
+    if (!worker)
+        return;
+    vpn_pending *pending = &worker->pending[session - session->app->sessions];
+    pending->restore = false;
+    pending->shutdown = true;
+    /* Do not erase an in-flight request while its forked snapshot is running. */
+    if (!(worker->pid > 0 && worker->job == VPN_APPLY &&
+          &worker->pending[worker->slot] == pending))
+        pending->apply = false;
+}
+
+void edge_ws_vpn_stop(edge_ws_app *app) {
+    edge_ws_vpn_worker *worker = app->vpn_worker;
+    if (!worker)
+        return;
+    app->vpn_worker = NULL;
+    if (worker->pid > 0 && !reaped(&worker->pid)) {
+        (void)kill(-worker->pid, SIGKILL);
+        (void)kill(worker->pid, SIGKILL);
+    }
+    if (worker->fd >= 0) {
+        close(worker->fd);
+        worker->fd = -1;
+    }
+    /* Reserve the generation barrier in the parent before fork. Locking only
+     * in the cleanup child would allow a newer generation to apply first. */
+    int barrier = reserve_cleanup();
+    if (barrier >= 0) {
+        worker->cleanup_pid = fork();
+        if (worker->cleanup_pid == 0) {
+            prepare_job(barrier, false, 0);
+            /* The reservation also excludes new global changes in the parent;
+             * leave an existing network/firmware operation undisturbed. */
+            while (edge_network_pending() || edge_firmware_active())
+                usleep(100000U);
+            int lock;
+            while ((lock = job_lock()) < 0)
+                usleep(10000U);
+            (void)edge_vpn_recover_resources();
+            close(lock);
+            close(barrier);
+            _exit(0);
+        }
+        if (worker->cleanup_pid > 0)
+            (void)setpgid(worker->cleanup_pid, worker->cleanup_pid);
+        close(barrier);
+    } else {
+        syslog(LOG_ERR, "cannot reserve VPN cleanup; next startup will recover resources");
+    }
+    worker->app = NULL;
+}

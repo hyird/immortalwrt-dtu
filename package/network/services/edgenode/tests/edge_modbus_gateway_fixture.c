@@ -1,10 +1,60 @@
+#define _GNU_SOURCE
 #include "edge_modbus_gateway.h"
 #include "edge_derived.h"
 #include <ev.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
 #include <time.h>
+#include <unistd.h>
+
+static int injected_accept_error;
+static int reserved_fds[64];
+static size_t reserved_count;
+static unsigned accept_failures;
+
+/* Fixture-only interposition: production still calls the real accept4. */
+int accept4(int fd, struct sockaddr *address, socklen_t *length, int flags) {
+    int result;
+    if (injected_accept_error) {
+        errno = injected_accept_error;
+        injected_accept_error = 0;
+        result = -1;
+    } else {
+        result = (int)syscall(SYS_accept4, fd, address, length, flags);
+    }
+    if (result < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        const int error = errno;
+        if (!accept_failures++)
+            puts("ACCEPT_FAILED");
+        fflush(stdout);
+        errno = error;
+    }
+    return result;
+}
+
+static void release_fds(void) {
+    while (reserved_count)
+        close(reserved_fds[--reserved_count]);
+}
+
+static bool exhaust_fds(void) {
+    const struct rlimit limit = {.rlim_cur = 64, .rlim_max = 64};
+    if (setrlimit(RLIMIT_NOFILE, &limit))
+        return false;
+    while (reserved_count < sizeof(reserved_fds) / sizeof(reserved_fds[0])) {
+        const int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (fd < 0)
+            return errno == EMFILE;
+        reserved_fds[reserved_count++] = fd;
+    }
+    return false;
+}
 
 typedef struct {
     edge_modbus_gateway_server *server;
@@ -12,7 +62,62 @@ typedef struct {
     FILE *journal;
     uint8_t command_id[16];
     unsigned sequence;
+    ev_tstamp completion_delay;
 } write_fixture;
+
+static uint8_t submit_write(void *context, const edge_modbus_gateway_write *write,
+                            uint8_t command_id[16], uint64_t deadline_ms);
+
+typedef struct {
+    ev_io control;
+    write_fixture *writer;
+    edge_modbus_gateway *gateway;
+    uint16_t port;
+} recovery_fixture;
+
+static void recovery_control(struct ev_loop *loop, ev_io *watcher, int events) {
+    (void)events;
+    recovery_fixture *fixture = watcher->data;
+    char command;
+    if (read(watcher->fd, &command, 1) != 1) {
+        ev_io_stop(loop, watcher);
+        return;
+    }
+    switch (command) {
+    case 'R':
+        release_fds();
+        printf("RELEASED %u\n", accept_failures);
+        break;
+    case 'I':
+        injected_accept_error = ENOBUFS;
+        accept_failures = 0;
+        puts("ARMED");
+        break;
+    case 'P':
+        edge_modbus_gateway_replace(fixture->writer->server, fixture->gateway);
+        puts("REPLACED");
+        break;
+    case 'C':
+        ev_timer_stop(loop, &fixture->writer->completion);
+        edge_modbus_gateway_close(fixture->writer->server);
+        fixture->writer->server = NULL;
+        puts("CLOSED");
+        break;
+    case 'B':
+        if (fixture->writer->server)
+            abort();
+        fixture->writer->server = edge_modbus_gateway_listen(
+            loop, fixture->gateway, "lo", fixture->port);
+        if (!fixture->writer->server)
+            abort();
+        edge_modbus_gateway_set_writer(fixture->writer->server, submit_write, fixture->writer);
+        puts("BOUND");
+        break;
+    default:
+        abort();
+    }
+    fflush(stdout);
+}
 
 static void complete_write(struct ev_loop *loop, ev_timer *watcher, int events) {
     (void)loop;
@@ -31,7 +136,7 @@ static uint8_t submit_write(void *context, const edge_modbus_gateway_write *writ
     if (fprintf(writer->journal, "%s %s\n", write->element_id, write->value) < 0 ||
         fflush(writer->journal))
         return 4;
-    ev_timer_set(&writer->completion, 0.01, 0);
+    ev_timer_set(&writer->completion, writer->completion_delay, 0);
     ev_timer_start(EV_DEFAULT, &writer->completion);
     return 0;
 }
@@ -40,6 +145,8 @@ int main(int argc, char **argv) {
     if (argc < 2 || argc > 3)
         return 2;
     const char *mode = argc == 3 ? argv[2] : "normal";
+    const bool recovering = !strncmp(mode, "recover-", 8);
+    const bool writable = recovering || !strcmp(mode, "writable");
     iot_edge_v1_ConfigItem items[9] = {0};
     iot_edge_v1_DerivedPointInput inputs[2] = {0};
     items[0].which_item = iot_edge_v1_ConfigItem_endpoint_tag;
@@ -60,7 +167,7 @@ int main(int argc, char **argv) {
         point->device_id.size = 16; point->device_id.bytes[0] = 2;
         strcpy(point->element_id, elements[i]); strcpy(point->data_type, types[i]);
         point->scale = 1;
-        point->writable = !strcmp(mode, "writable");
+        point->writable = writable;
     }
     for (unsigned i = 0; i < 2; ++i) {
         items[7 + i].which_item = iot_edge_v1_ConfigItem_derived_point_tag;
@@ -138,8 +245,8 @@ int main(int argc, char **argv) {
         edge_modbus_gateway_free(gateway);
         return 4;
     }
-    write_fixture writer = {.server = server};
-    if (!strcmp(mode, "writable")) {
+    write_fixture writer = {.server = server, .completion_delay = recovering ? 0.2 : 0.01};
+    if (writable) {
         writer.journal = fopen("writes.log", "w");
         if (!writer.journal) {
             edge_modbus_gateway_close(server);
@@ -150,14 +257,36 @@ int main(int argc, char **argv) {
         writer.completion.data = &writer;
         edge_modbus_gateway_set_writer(server, submit_write, &writer);
     }
+    recovery_fixture recovery = {.writer = &writer, .gateway = gateway,
+        .port = (uint16_t)strtoul(argv[1], NULL, 10)};
+    if (recovering) {
+        ev_io_init(&recovery.control, recovery_control, STDIN_FILENO, EV_READ);
+        recovery.control.data = &recovery;
+        ev_io_start(EV_DEFAULT, &recovery.control);
+        if (!strcmp(mode, "recover-emfile")) {
+            if (!exhaust_fds())
+                return 11;
+        } else if (!strcmp(mode, "recover-enfile")) {
+            injected_accept_error = ENFILE;
+        } else if (!strcmp(mode, "recover-enobufs")) {
+            injected_accept_error = ENOBUFS;
+        } else if (!strcmp(mode, "recover-einval")) {
+            injected_accept_error = EINVAL;
+        } else {
+            return 12;
+        }
+    }
     puts("READY");
     fflush(stdout);
     ev_run(EV_DEFAULT, 0);
+    if (recovering)
+        ev_io_stop(EV_DEFAULT, &recovery.control);
+    release_fds();
     if (writer.journal) {
         ev_timer_stop(EV_DEFAULT, &writer.completion);
         fclose(writer.journal);
     }
-    edge_modbus_gateway_close(server);
+    edge_modbus_gateway_close(writer.server);
     edge_modbus_gateway_free(gateway);
     return 0;
 }
