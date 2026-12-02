@@ -144,26 +144,30 @@ static bool base64_encode_key(const uint8_t input[32], char output[45]) {
     return out == 44U;
 }
 
+static bool read_private_key(int fd, char output[65]) {
+    char buffer[96];
+    ssize_t count;
+    do {
+        count = read(fd, buffer, sizeof(buffer) - 1U);
+    } while (count < 0 && errno == EINTR);
+    close(fd);
+    if (count <= 0)
+        return false;
+    buffer[count] = '\0';
+    buffer[strcspn(buffer, "\r\n \t")] = '\0';
+    uint8_t key[32];
+    if (!hex_to_bytes(buffer, key, sizeof(key)))
+        return false;
+    safe_copy(output, 65U, buffer);
+    return true;
+}
+
 static bool load_or_create_private_key(const char *key_path, char output[65]) {
     if (mkdir(EDGE_VPN_KEY_DIRECTORY, 0700) != 0 && errno != EEXIST)
         return false;
     const int existing = open(key_path, O_RDONLY | O_CLOEXEC);
-    if (existing >= 0) {
-        char buffer[96] = {0};
-        const ssize_t count = read(existing, buffer, sizeof(buffer) - 1U);
-        close(existing);
-        if (count <= 0)
-            return false;
-        buffer[count] = '\0';
-        char *end = strpbrk(buffer, "\r\n \t");
-        if (end != NULL)
-            *end = '\0';
-        uint8_t key[32];
-        if (!hex_to_bytes(buffer, key, sizeof(key)))
-            return false;
-        safe_copy(output, 65U, buffer);
-        return true;
-    }
+    if (existing >= 0)
+        return read_private_key(existing, output);
     if (errno != ENOENT)
         return false;
 
@@ -173,23 +177,30 @@ static bool load_or_create_private_key(const char *key_path, char output[65]) {
     random_bytes[0] &= 248U;
     random_bytes[31] &= 127U;
     random_bytes[31] |= 64U;
-    char key[65] = {0};
-    bytes_to_hex(random_bytes, sizeof(random_bytes), key, sizeof(key));
-    const int created = open(key_path,
-                             O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    if (created < 0) {
-        if (errno == EEXIST)
-            return load_or_create_private_key(key_path, output);
+    bytes_to_hex(random_bytes, sizeof(random_bytes), output, 65U);
+    char temporary[256];
+    if (snprintf(temporary, sizeof(temporary), "%s.tmp.XXXXXX", key_path) >=
+        (int)sizeof(temporary))
+        return false;
+    const int created = mkostemp(temporary, O_CLOEXEC);
+    if (created < 0)
+        return false;
+    const bool written = write_all(created, output, 64U) && fsync(created) == 0;
+    if (close(created) != 0 || !written) {
+        unlink(temporary);
         return false;
     }
-    const bool written = write_all(created, key, strlen(key)) && fsync(created) == 0;
-    close(created);
-    if (!written) {
-        unlink(key_path);
+
+    /* Expose only a complete key and never replace another publisher's key. */
+    const bool published = link(temporary, key_path) == 0;
+    const int publish_error = errno;
+    unlink(temporary);
+    if (published)
+        return true;
+    if (publish_error != EEXIST)
         return false;
-    }
-    safe_copy(output, 65U, key);
-    return true;
+    const int winner = open(key_path, O_RDONLY | O_CLOEXEC);
+    return winner >= 0 && read_private_key(winner, output);
 }
 
 static bool private_key_base64(const char private_hex[65], char output[45]) {

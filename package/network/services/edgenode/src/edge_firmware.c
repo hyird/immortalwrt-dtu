@@ -82,6 +82,28 @@ static void status_path(const uint8_t platform_id[16], char output[96]) {
     snprintf(output, 96U, EDGE_FIRMWARE_DIRECTORY "/firmware-%s.status", hex_id);
 }
 
+static void claimed_status_path(const uint8_t platform_id[16], char output[104]) {
+    char path[96];
+    status_path(platform_id, path);
+    snprintf(output, 104U, "%s.send", path);
+}
+
+static bool read_status_record(int input, firmware_status *value) {
+    ssize_t size;
+    do {
+        size = read(input, value, sizeof(*value));
+    } while (size < 0 && errno == EINTR);
+    close(input);
+    return size == (ssize_t)sizeof(*value) && value->magic == FIRMWARE_STATUS_MAGIC;
+}
+
+static bool failed_status_exists(const char *path) {
+    const int input = open(path, O_RDONLY | O_CLOEXEC);
+    firmware_status value;
+    return input >= 0 && read_status_record(input, &value) &&
+           value.state == iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED;
+}
+
 static bool write_status(const uint8_t platform_id[16], const uint8_t request_id[16],
                           iot_edge_v1_FirmwareUpdateState state, const char *message,
                           uint64_t downloaded_bytes, uint64_t total_bytes) {
@@ -304,14 +326,22 @@ bool edge_firmware_start(const uint8_t platform_id[16],
         set_error(error, error_size, "another firmware update is active");
         return false;
     }
-    edge_firmware_clear_traffic_flush();
-    const int lock = open(FIRMWARE_LOCK, O_WRONLY | O_CREAT, 0600);
+    const int lock = open(FIRMWARE_LOCK, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
     if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB) != 0) {
         if (lock >= 0)
             close(lock);
         set_error(error, error_size, "another firmware update is active");
         return false;
     }
+    char path[96], claimed[104];
+    status_path(platform_id, path);
+    claimed_status_path(platform_id, claimed);
+    if (failed_status_exists(claimed) || failed_status_exists(path)) {
+        close(lock);
+        set_error(error, error_size, "previous firmware result is awaiting delivery");
+        return false;
+    }
+    edge_firmware_clear_traffic_flush();
     unlink(FIRMWARE_IMAGE);
     const int image = open(FIRMWARE_IMAGE, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (image < 0) {
@@ -340,6 +370,7 @@ bool edge_firmware_start(const uint8_t platform_id[16],
         set_error(error, error_size, "cannot persist firmware transfer state");
         return false;
     }
+    unlink(claimed);
     set_error(error, error_size, "firmware WS transfer initialized");
     return true;
 }
@@ -347,12 +378,12 @@ bool edge_firmware_start(const uint8_t platform_id[16],
 static void clear_transfer(bool remove_image) {
     if (transfer.image_fd >= 0)
         close(transfer.image_fd);
+    if (remove_image)
+        unlink(FIRMWARE_IMAGE);
     if (transfer.lock_fd >= 0) {
         (void)flock(transfer.lock_fd, LOCK_UN);
         close(transfer.lock_fd);
     }
-    if (remove_image)
-        unlink(FIRMWARE_IMAGE);
     memset(&transfer, 0, sizeof(transfer));
     transfer.image_fd = -1;
     transfer.lock_fd = -1;
@@ -488,17 +519,23 @@ bool edge_firmware_read_status(const uint8_t platform_id[16],
                                iot_edge_v1_FirmwareUpdateResult *result) {
     if (platform_id == NULL || result == NULL)
         return false;
-    char path[96];
-    status_path(platform_id, path);
-    const int input = open(path, O_RDONLY);
+    char path[96], claimed[104];
+    claimed_status_path(platform_id, claimed);
+    int input = open(claimed, O_RDONLY | O_CLOEXEC);
+    if (input < 0 && errno == ENOENT) {
+        status_path(platform_id, path);
+        /* Claim the snapshot atomically. A child can publish the next status
+         * while we send this one, without our acknowledgement deleting it. */
+        if (rename(path, claimed) == 0)
+            input = open(claimed, O_RDONLY | O_CLOEXEC);
+    }
     if (input < 0)
         return false;
     firmware_status value;
-    const ssize_t size = read(input, &value, sizeof(value));
-    close(input);
-    if (size != (ssize_t)sizeof(value) || value.magic != FIRMWARE_STATUS_MAGIC)
+    if (!read_status_record(input, &value)) {
+        unlink(claimed);
         return false;
-    unlink(path);
+    }
     memset(result, 0, sizeof(*result));
     result->request_id.size = 16U;
     memcpy(result->request_id.bytes, value.request_id, 16U);
@@ -510,16 +547,22 @@ bool edge_firmware_read_status(const uint8_t platform_id[16],
     return true;
 }
 
+void edge_firmware_ack_status(const uint8_t platform_id[16]) {
+    char claimed[104];
+    claimed_status_path(platform_id, claimed);
+    unlink(claimed);
+}
+
 bool edge_firmware_active(void) {
     expire_transfer();
-    if (transfer.active)
-        return true;
-    const int lock = open(FIRMWARE_LOCK, O_WRONLY | O_CREAT, 0600);
+    return transfer.active || edge_firmware_lock_active();
+}
+
+bool edge_firmware_lock_active(void) {
+    const int lock = open(FIRMWARE_LOCK, O_RDONLY | O_CLOEXEC);
     if (lock < 0)
-        return true;
+        return errno != ENOENT;
     const bool active = flock(lock, LOCK_EX | LOCK_NB) != 0;
-    if (!active)
-        (void)flock(lock, LOCK_UN);
     close(lock);
     return active;
 }
@@ -527,9 +570,10 @@ bool edge_firmware_active(void) {
 bool edge_firmware_has_status(const uint8_t platform_id[16]) {
     if (platform_id == NULL)
         return false;
-    char path[96];
+    char path[96], claimed[104];
     status_path(platform_id, path);
-    return access(path, F_OK) == 0;
+    claimed_status_path(platform_id, claimed);
+    return access(path, F_OK) == 0 || access(claimed, F_OK) == 0;
 }
 
 void edge_firmware_clear_traffic_flush(void) {

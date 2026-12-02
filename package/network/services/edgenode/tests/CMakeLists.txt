@@ -158,6 +158,21 @@ if(EDGENODE_WS_TRANSPORT_TESTS)
     target_link_libraries(edge_ws_vpn_report_test PRIVATE edgenode_nanopb "${LIBEV_LIBRARY}")
     add_test(NAME edge_ws_vpn_report COMMAND edge_ws_vpn_report_test)
     set_tests_properties(edge_ws_vpn_report PROPERTIES TIMEOUT 5)
+    add_executable(edge_ws_firmware_test edge_ws_firmware_test.c
+        "${EDGENODE_ROOT}/src/edge_config.c" "${EDGENODE_ROOT}/src/edge_protocol.c"
+        "${EDGENODE_ROOT}/src/edge_firmware.c" "${EDGENODE_ROOT}/src/edge_firmware_stream.c"
+        "${EDGENODE_ROOT}/src/edge_process.c"
+        "${EDGENODE_ROOT}/src/edge_report.c")
+    target_compile_definitions(edge_ws_firmware_test PRIVATE EDGE_FIRMWARE_DIRECTORY=".")
+    target_include_directories(edge_ws_firmware_test PRIVATE
+        "${EDGENODE_ROOT}/src" "${LWS_INCLUDE_DIR}" "${LWS_CONFIG_INCLUDE_DIR}"
+        "${LIBEV_INCLUDE_DIR}" "${VPN_UCI_INCLUDE_DIR}")
+    target_compile_options(edge_ws_firmware_test PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(edge_ws_firmware_test PRIVATE -Wl,--gc-sections)
+    target_link_libraries(edge_ws_firmware_test PRIVATE
+        edgenode_nanopb edgenode_gateway_crypto "${LIBEV_LIBRARY}")
+    add_test(NAME edge_ws_firmware COMMAND edge_ws_firmware_test)
+    set_tests_properties(edge_ws_firmware PROPERTIES TIMEOUT 5)
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -293,7 +308,7 @@ if(UNIX)
             -Wl,--wrap=uci_alloc_context -Wl,--wrap=open -Wl,--wrap=fopen
             -Wl,--wrap=access -Wl,--wrap=unlink -Wl,--wrap=edge_process_run
             -Wl,--wrap=edge_process_detach -Wl,--wrap=edge_process_close_inherited_fds
-            -Wl,--wrap=sleep)
+            -Wl,--wrap=sleep -Wl,--wrap=clock_gettime)
         target_include_directories(edge_modbus_gateway_config_test PRIVATE
             "${EDGENODE_ROOT}/src" "${GATEWAY_UCI_INCLUDE_DIR}"
             "${GATEWAY_UBUS_INCLUDE_DIR}" "${GATEWAY_LIBEV_INCLUDE_DIR}")
@@ -406,8 +421,13 @@ if(UNIX)
     target_include_directories(edge_acquisition_test PRIVATE "${EDGENODE_ROOT}/src")
     target_link_libraries(edge_acquisition_test PRIVATE edgenode_nanopb m)
     add_test(NAME edge_acquisition COMMAND edge_acquisition_test)
+    add_test(NAME edge_acquisition_recovery COMMAND edge_acquisition_test)
+    set_tests_properties(edge_acquisition_recovery PROPERTIES
+        ENVIRONMENT "EDGE_TEST_ACQUISITION_AUDIT_ONLY=1" TIMEOUT 20)
     add_test(NAME edge_acquisition_external_io COMMAND edge_acquisition_test)
     set_tests_properties(edge_acquisition_external_io PROPERTIES ENVIRONMENT "EDGE_TEST_EXTERNAL_IO_ONLY=1" TIMEOUT 20)
+    set_tests_properties(edge_acquisition edge_acquisition_recovery edge_acquisition_external_io
+        PROPERTIES RESOURCE_LOCK edge_acquisition_test_logs)
     if(EDGENODE_GATEWAY_NETWORK_TESTS)
         find_path(GATEWAY_LWS_INCLUDE_DIR libwebsockets.h REQUIRED)
         find_path(GATEWAY_LWS_CONFIG_INCLUDE_DIR lws_config.h REQUIRED)
@@ -420,7 +440,8 @@ if(UNIX)
             "${EDGENODE_ROOT}/src/edge_modbus_gateway_transport.c")
         target_compile_options(edge_modbus_gateway_write_test PRIVATE
             -ffunction-sections -fdata-sections -UNDEBUG)
-        target_link_options(edge_modbus_gateway_write_test PRIVATE -Wl,--gc-sections)
+        target_link_options(edge_modbus_gateway_write_test PRIVATE
+            -Wl,--gc-sections -Wl,--wrap=accept4 -Wl,--wrap=bind)
         target_compile_definitions(edge_modbus_gateway_write_test PRIVATE
             EDGE_LOG_ROOT=\"gateway-write-log\" EDGE_LOG_SPACE_PATH=\".\")
         target_include_directories(edge_modbus_gateway_write_test PRIVATE

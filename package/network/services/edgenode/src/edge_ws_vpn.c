@@ -16,7 +16,7 @@
 #define VPN_JOB_TIMEOUT_MS 60000U
 #define VPN_QUEUE_TIMEOUT_MS 120000U
 
-typedef enum { VPN_RECOVER, VPN_APPLY, VPN_SHUTDOWN, VPN_CAPABILITY, VPN_SAMPLE } vpn_job;
+typedef enum { VPN_RECOVER, VPN_APPLY, VPN_RESTORE, VPN_SHUTDOWN, VPN_CAPABILITY, VPN_SAMPLE } vpn_job;
 typedef struct {
     bool success, busy, enabled, primed;
     uint64_t version, raw_rx, raw_tx, download, upload;
@@ -24,8 +24,8 @@ typedef struct {
     char error[257];
 } vpn_reply;
 typedef struct {
-    bool apply, shutdown, restore;
-    uint64_t epoch, deadline, capability_at, sample_at;
+    bool apply, shutdown;
+    uint64_t epoch, deadline, restore_deadline, capability_at, sample_at;
     iot_edge_v1_VpnConfigRequest request, desired;
 } vpn_pending;
 
@@ -126,9 +126,13 @@ static void run_job(edge_ws_vpn_worker *worker, int fd, pid_t parent) {
         const uint64_t before_tx = session->traffic.upload;
         switch (worker->job) {
         case VPN_APPLY:
-            reply.success = edge_vpn_apply(session, &worker->pending[worker->slot].request,
-                                            reply.error, sizeof(reply.error));
+        case VPN_RESTORE: {
+            const vpn_pending *pending = &worker->pending[worker->slot];
+            const iot_edge_v1_VpnConfigRequest *request = worker->job == VPN_APPLY
+                ? &pending->request : &pending->desired;
+            reply.success = edge_vpn_apply(session, request, reply.error, sizeof(reply.error));
             break;
+        }
         case VPN_SHUTDOWN:
             edge_vpn_shutdown(session);
             reply.success = true;
@@ -178,8 +182,11 @@ static void complete_apply(edge_ws_vpn_worker *worker, size_t slot,
     pending->apply = false;
     if (success && !pending->shutdown && session->enrolled &&
         session->session_epoch == pending->epoch) {
-        pending->desired = pending->request;
-        pending->restore = pending->request.enabled;
+        if (pending->request.enabled)
+            pending->desired = pending->request;
+        else
+            pending->desired.enabled = false;
+        pending->restore_deadline = 0;
     }
     if (session->enrolled && session->session_epoch == pending->epoch)
         edge_ws_vpn_completed(session, &pending->request, success, error);
@@ -198,15 +205,15 @@ static void finish_job(edge_ws_vpn_worker *worker, uint64_t now) {
             for (size_t i = 0; i < worker->app->config->platform_count; ++i) {
                 edge_ws_session *session = &worker->app->sessions[i];
                 vpn_pending *pending = &worker->pending[i];
+                /* Cleanup removes working tunnels even when a replacement is
+                 * queued. Keep restoration independent of that request. */
+                if (!pending->desired.enabled || !session->enrolled)
+                    pending->restore_deadline = 0;
+                else if (session->vpn.enabled)
+                    pending->restore_deadline = now + VPN_QUEUE_TIMEOUT_MS;
                 session->vpn.enabled = false;
                 session->vpn.traffic.primed = false;
                 pending->shutdown = false;
-                if (pending->restore && session->enrolled && !pending->apply) {
-                    pending->request = pending->desired;
-                    pending->apply = true;
-                    pending->epoch = session->session_epoch;
-                    pending->deadline = now + VPN_QUEUE_TIMEOUT_MS;
-                }
             }
         }
         return;
@@ -240,10 +247,20 @@ static void finish_job(edge_ws_vpn_worker *worker, uint64_t now) {
         worker->recovered = false;
         worker->retry_at = now + 1000U;
     }
-    if (worker->job == VPN_APPLY)
+    if (worker->job == VPN_APPLY) {
+        /* A rejected replacement must not strand a tunnel removed by global
+         * recovery or by a partially applied replacement. */
+        if (worker->received && !reply->success && !session->vpn.enabled &&
+            pending->desired.enabled && session->enrolled && !pending->restore_deadline)
+            pending->restore_deadline = now + VPN_QUEUE_TIMEOUT_MS;
         complete_apply(worker, slot, worker->received && reply->success,
                        worker->received ? reply->error : "VPN worker timed out or exited");
-    else if (worker->job == VPN_SHUTDOWN && worker->received)
+    } else if (worker->job == VPN_RESTORE) {
+        if (pending->restore_deadline && !(worker->received && reply->success))
+            syslog(LOG_WARNING, "cannot restore VPN for platform slot %zu: %s", slot,
+                   worker->received ? reply->error : "VPN worker timed out or exited");
+        pending->restore_deadline = 0;
+    } else if (worker->job == VPN_SHUTDOWN && worker->received)
         pending->shutdown = false;
     else if (worker->job == VPN_SAMPLE)
         pending->sample_at = now + 10000U;
@@ -326,9 +343,13 @@ static void vpn_timer(struct ev_loop *loop, ev_timer *timer, int events) {
         }
         finish_job(worker, now);
     }
-    for (size_t i = 0; i < worker->app->config->platform_count; ++i)
-        if (worker->pending[i].apply && now >= worker->pending[i].deadline)
+    for (size_t i = 0; i < worker->app->config->platform_count; ++i) {
+        vpn_pending *pending = &worker->pending[i];
+        if (pending->restore_deadline && now >= pending->restore_deadline)
+            pending->restore_deadline = 0;
+        if (pending->apply && now >= pending->deadline)
             complete_apply(worker, i, false, "VPN request queue timed out");
+    }
     if (now < worker->retry_at)
         return;
     const bool mutations_blocked = edge_network_pending() || edge_firmware_active();
@@ -349,6 +370,8 @@ static void vpn_timer(struct ev_loop *loop, ev_timer *timer, int events) {
                 job = VPN_SHUTDOWN;
             else if (priority == 1 && pending->apply)
                 job = VPN_APPLY;
+            else if (priority == 1 && pending->restore_deadline)
+                job = VPN_RESTORE;
             else if (priority == 2 && !session->vpn_capability_ready && now >= pending->capability_at)
                 job = VPN_CAPABILITY;
             else if (priority == 3 && session->vpn.enabled && now >= pending->sample_at)
@@ -400,7 +423,8 @@ void edge_ws_vpn_disconnect(edge_ws_session *session) {
     if (!worker)
         return;
     vpn_pending *pending = &worker->pending[session - session->app->sessions];
-    pending->restore = false;
+    pending->desired.enabled = false;
+    pending->restore_deadline = 0;
     pending->shutdown = true;
     /* Do not erase an in-flight request while its forked snapshot is running. */
     if (!(worker->pid > 0 && worker->job == VPN_APPLY &&
@@ -430,7 +454,7 @@ void edge_ws_vpn_stop(edge_ws_app *app) {
             prepare_job(barrier, false, 0);
             /* The reservation also excludes new global changes in the parent;
              * leave an existing network/firmware operation undisturbed. */
-            while (edge_network_pending() || edge_firmware_active())
+            while (edge_network_pending() || edge_firmware_lock_active())
                 usleep(100000U);
             int lock;
             while ((lock = job_lock()) < 0)

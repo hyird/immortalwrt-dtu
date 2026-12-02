@@ -2,12 +2,15 @@
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <net/if.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -23,15 +26,24 @@
 
 #define NETWORK_BACKUP "/tmp/edgenode/network.backup"
 #define NETWORK_PENDING "/tmp/edgenode/network.pending"
-#define NETWORK_CONFIRMED "/tmp/edgenode/network.confirmed"
+#define NETWORK_CONFIRMED UINT64_MAX
 #define NETWORK_ROLLED_BACK "/tmp/edgenode/network.rolled-back"
+#define NETWORK_ROLLBACK_FAILED "/tmp/edgenode/network.rollback-failed"
+
+#define NETWORK_RESTORE_ATTEMPTS 3U
 
 typedef struct {
     uint8_t platform_id[16];
     uint8_t request_id[16];
 } edge_network_marker;
 
-static bool restore_network(void);
+typedef struct {
+    edge_network_marker ids;
+    uint64_t deadline_ms;
+} edge_network_transaction;
+
+static bool reload_network(void);
+static bool restore_network_once(void);
 
 static void set_error(char *output, size_t capacity, const char *message) {
     edge_set_error(output, capacity, message != NULL ? message : "network error");
@@ -519,7 +531,7 @@ static bool backup_network(void) {
             uci_free_context(context);
         return false;
     }
-    const int fd = open(NETWORK_BACKUP, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    const int fd = open(NETWORK_BACKUP, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     FILE *output = fd >= 0 ? fdopen(fd, "w") : NULL;
     if (output == NULL) {
         if (fd >= 0) {
@@ -685,7 +697,7 @@ bool edge_network_prepare(const iot_edge_v1_NetworkConfigRequest *request,
     if (context != NULL)
         uci_free_context(context);
     if (!applied) {
-        if (restore_network()) {
+        if (restore_network_once()) {
             unlink(NETWORK_BACKUP);
             set_error(error, error_size, "UCI rejected the network configuration");
         } else {
@@ -697,7 +709,7 @@ bool edge_network_prepare(const iot_edge_v1_NetworkConfigRequest *request,
     return true;
 }
 
-static bool restore_network(void) {
+static bool restore_network_once(void) {
     FILE *input = fopen(NETWORK_BACKUP, "r");
     if (input == NULL)
         return false;
@@ -730,12 +742,26 @@ static bool restore_network(void) {
         uci_free_context(context);
     if (!restored)
         return false;
+    return reload_network();
+}
+
+static bool reload_network(void) {
     const char *reload[] = {"/etc/init.d/network", "reload", NULL};
     return edge_process_run(reload, -1, -1) == 0;
 }
 
+static bool restore_network(void) {
+    for (unsigned attempt = 0U; attempt < NETWORK_RESTORE_ATTEMPTS; ++attempt) {
+        if (attempt != 0U)
+            sleep(1U);
+        if (restore_network_once())
+            return true;
+    }
+    return false;
+}
+
 static bool write_marker(const char *path, const edge_network_marker *marker) {
-    const int output = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    const int output = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (output < 0)
         return false;
     const bool written = write(output, marker, sizeof(*marker)) ==
@@ -745,7 +771,7 @@ static bool write_marker(const char *path, const edge_network_marker *marker) {
 }
 
 static bool read_marker(const char *path, edge_network_marker *marker) {
-    const int input = open(path, O_RDONLY);
+    const int input = open(path, O_RDONLY | O_CLOEXEC);
     if (input < 0)
         return false;
     const bool read_ok = read(input, marker, sizeof(*marker)) ==
@@ -754,87 +780,150 @@ static bool read_marker(const char *path, edge_network_marker *marker) {
     return read_ok;
 }
 
+static bool pending_lock(int fd, int operation) {
+    int result;
+    do {
+        result = flock(fd, operation);
+    } while (result < 0 && errno == EINTR);
+    return result == 0;
+}
+
+static bool set_deadline(int fd, uint64_t deadline) {
+    return pwrite(fd, &deadline, sizeof(deadline),
+                  offsetof(edge_network_transaction, deadline_ms)) ==
+           (ssize_t)sizeof(deadline);
+}
+
+/* The detached worker keeps the pending inode across daemon reloads/stops.
+ * Its exclusive lock is released only while accepting confirmation. */
+static bool wait_for_confirmation(int fd, uint32_t timeout_sec) {
+    const uint64_t started_ms = edge_monotonic_ms();
+    const uint64_t deadline = started_ms + (uint64_t)timeout_sec * 1000U;
+    if (!started_ms || !set_deadline(fd, deadline))
+        return false;
+    for (;;) {
+        (void)pending_lock(fd, LOCK_UN);
+        sleep(1U);
+        if (!pending_lock(fd, LOCK_EX))
+            return false;
+
+        uint64_t state;
+        if (pread(fd, &state, sizeof(state),
+                  offsetof(edge_network_transaction, deadline_ms)) ==
+                (ssize_t)sizeof(state) && state == NETWORK_CONFIRMED)
+            return true;
+        const uint64_t now_ms = edge_monotonic_ms();
+        if (!now_ms || now_ms >= deadline)
+            return false;
+    }
+}
+
+static bool finish_rollback(const edge_network_marker *marker, bool restored) {
+    if (restored)
+        unlink(NETWORK_BACKUP);
+    const bool reported = write_marker(
+        restored ? NETWORK_ROLLED_BACK : NETWORK_ROLLBACK_FAILED, marker);
+    /* Failed recovery must not gate other mutations forever. The retained
+     * backup independently prevents another network apply from replacing it. */
+    unlink(NETWORK_PENDING);
+    return restored && reported;
+}
+
 bool edge_network_activate(uint32_t rollback_timeout_sec,
                            const uint8_t platform_id[16],
                            const uint8_t request_id[16]) {
     if (rollback_timeout_sec < 30U || rollback_timeout_sec > 300U ||
         platform_id == NULL || request_id == NULL)
         return false;
-    edge_network_marker marker;
-    memcpy(marker.platform_id, platform_id, sizeof(marker.platform_id));
-    memcpy(marker.request_id, request_id, sizeof(marker.request_id));
-    unlink(NETWORK_CONFIRMED);
-    if (!write_marker(NETWORK_PENDING, &marker)) {
-        if (restore_network()) {
-            unlink(NETWORK_PENDING);
-            unlink(NETWORK_BACKUP);
-        }
+    edge_network_transaction transaction = {0};
+    memcpy(transaction.ids.platform_id, platform_id, 16U);
+    memcpy(transaction.ids.request_id, request_id, 16U);
+    const int fd = open(NETWORK_PENDING, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        if (errno != EEXIST)
+            (void)finish_rollback(&transaction.ids, restore_network_once());
+        return false;
+    }
+    if (!pending_lock(fd, LOCK_EX) ||
+        write(fd, &transaction, sizeof(transaction)) != (ssize_t)sizeof(transaction)) {
+        (void)finish_rollback(&transaction.ids, restore_network_once());
+        close(fd);
         return false;
     }
     const int worker = edge_process_detach();
-    if (worker < 0) {
-        if (restore_network()) {
-            unlink(NETWORK_PENDING);
-            unlink(NETWORK_BACKUP);
-        }
-        return false;
-    }
+    if (worker < 0)
+        (void)finish_rollback(&transaction.ids, restore_network_once());
     if (worker == 0) {
-        edge_process_close_inherited_fds(-1);
+        edge_process_close_inherited_fds(fd);
         sleep(1U);
-        const char *reload[] = {"/etc/init.d/network", "reload", NULL};
-        (void)edge_process_run(reload, -1, -1);
-        bool confirmed = false;
-        for (uint32_t elapsed = 0U; elapsed < rollback_timeout_sec; ++elapsed) {
-            sleep(1U);
-            if (access(NETWORK_CONFIRMED, F_OK) == 0) {
-                confirmed = true;
-                break;
-            }
-        }
-        if (!confirmed) {
-            if (!restore_network())
-                _exit(1);
-            unlink(NETWORK_PENDING);
-            if (!write_marker(NETWORK_ROLLED_BACK, &marker))
-                _exit(1);
+        if (reload_network() && wait_for_confirmation(fd, rollback_timeout_sec)) {
             unlink(NETWORK_BACKUP);
-        } else {
             unlink(NETWORK_PENDING);
-            unlink(NETWORK_BACKUP);
+            _exit(0);
         }
-        unlink(NETWORK_CONFIRMED);
-        _exit(0);
+        _exit(finish_rollback(&transaction.ids, restore_network()) ? 0 : 1);
     }
+    close(fd);
+    return worker > 0;
+}
+
+static int open_confirmation(const uint8_t platform_id[16],
+                             edge_network_transaction *transaction) {
+    const int fd = open(NETWORK_PENDING, O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    struct stat status;
+    if (pending_lock(fd, LOCK_EX | LOCK_NB) &&
+        read(fd, transaction, sizeof(*transaction)) == (ssize_t)sizeof(*transaction) &&
+        transaction->deadline_ms != NETWORK_CONFIRMED &&
+        memcmp(transaction->ids.platform_id, platform_id, 16U) == 0 &&
+        fstat(fd, &status) == 0 && status.st_nlink != 0) {
+        const uint64_t now_ms = edge_monotonic_ms();
+        if (now_ms && now_ms < transaction->deadline_ms)
+            return fd;
+    }
+    close(fd);
+    return -1;
+}
+
+bool edge_network_probe_ready(const uint8_t platform_id[16], uint8_t request_id[16]) {
+    if (platform_id == NULL || request_id == NULL)
+        return false;
+    edge_network_transaction transaction;
+    const int fd = open_confirmation(platform_id, &transaction);
+    if (fd < 0)
+        return false;
+    memcpy(request_id, transaction.ids.request_id, 16U);
+    close(fd);
     return true;
 }
 
-bool edge_network_confirm(const uint8_t platform_id[16],
-                          uint8_t request_id[16]) {
+bool edge_network_confirm(const uint8_t platform_id[16], const uint8_t request_id[16]) {
     if (platform_id == NULL || request_id == NULL)
         return false;
-    edge_network_marker pending;
-    if (!read_marker(NETWORK_PENDING, &pending) ||
-        memcmp(pending.platform_id, platform_id, 16U) != 0)
+    edge_network_transaction transaction;
+    const int fd = open_confirmation(platform_id, &transaction);
+    if (fd < 0)
         return false;
-    const int marker =
-        open(NETWORK_CONFIRMED, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (marker < 0)
-        return false;
-    close(marker);
-    memcpy(request_id, pending.request_id, 16U);
-    return true;
+    const bool confirmed = memcmp(transaction.ids.request_id, request_id, 16U) == 0 &&
+                           set_deadline(fd, NETWORK_CONFIRMED);
+    close(fd);
+    return confirmed;
 }
 
 bool edge_network_take_rollback(uint8_t platform_id[16],
-                                uint8_t request_id[16]) {
-    if (platform_id == NULL || request_id == NULL)
+                                uint8_t request_id[16], bool *restored) {
+    if (platform_id == NULL || request_id == NULL || restored == NULL ||
+        edge_network_pending())
         return false;
     edge_network_marker marker;
-    if (!read_marker(NETWORK_ROLLED_BACK, &marker))
+    const bool succeeded = read_marker(NETWORK_ROLLED_BACK, &marker);
+    if (!succeeded && !read_marker(NETWORK_ROLLBACK_FAILED, &marker))
+        return false;
+    if (unlink(succeeded ? NETWORK_ROLLED_BACK : NETWORK_ROLLBACK_FAILED) != 0)
         return false;
     memcpy(platform_id, marker.platform_id, 16U);
     memcpy(request_id, marker.request_id, 16U);
-    unlink(NETWORK_ROLLED_BACK);
+    *restored = succeeded;
     return true;
 }

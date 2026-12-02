@@ -64,8 +64,9 @@ typedef struct edge_acquisition_device edge_acquisition_device;
 typedef struct edge_acquisition_link edge_acquisition_link;
 
 typedef struct {
-    _Alignas(_Atomic uint32_t) _Atomic uint32_t generation;
-} edge_command_clock_generation;
+    _Atomic uint32_t command_clock_generations[4];
+    _Atomic uint32_t worker_progress_ms;
+} edge_acquisition_shared;
 
 typedef struct edge_acquisition_response {
     size_t references;
@@ -144,6 +145,7 @@ struct edge_acquisition_device {
     uint8_t southbound_command_id[16];
     uint8_t sl651_command_id[16];
     uint64_t command_start_before_monotonic_ms;
+    uint64_t write_link_generation;
 
     uint8_t *sl651_request;
     size_t sl651_request_size;
@@ -231,7 +233,7 @@ struct edge_acquisition {
     edge_acquisition_link *links;
     size_t link_count;
     uint8_t platform_ids[4][16];
-    edge_command_clock_generation *command_clock_generations;
+    edge_acquisition_shared *shared;
     iot_edge_v1_DeviceStatusReport cached_status[4];
     size_t platform_count;
     pid_t worker_pid;
@@ -244,7 +246,6 @@ struct edge_acquisition {
 };
 
 typedef enum {
-    EDGE_ACQUISITION_EVENT_PROGRESS = 25,
     EDGE_ACQUISITION_EVENT_SAMPLE = 23,
     EDGE_ACQUISITION_CONTROL_GATEWAY = 24,
     EDGE_ACQUISITION_EVENT_EXTERNAL_IO = 14,
@@ -361,11 +362,10 @@ static inline size_t command_clock_platform_index(const edge_acquisition *acquis
 static inline uint32_t command_clock_current_generation(const edge_acquisition *acquisition,
                                                         const uint8_t platform_id[16]) {
     const size_t index = command_clock_platform_index(acquisition, platform_id);
-    if (index == SIZE_MAX || acquisition->command_clock_generations == NULL)
+    if (index == SIZE_MAX || acquisition->shared == NULL)
         return 0U;
-    const edge_command_clock_generation *generation =
-        &acquisition->command_clock_generations[index];
-    return atomic_load_explicit(&generation->generation, memory_order_seq_cst);
+    return atomic_load_explicit(&acquisition->shared->command_clock_generations[index],
+                                memory_order_seq_cst);
 }
 
 static inline bool command_clock_generation_is_current(const edge_acquisition *acquisition,
@@ -520,19 +520,14 @@ int edge_acq_open_serial(const iot_edge_v1_SerialSettings *settings);
 bool edge_acq_prepare_serial_task(edge_acquisition_device *device);
 edge_io_result edge_acq_device_connect(void *context);
 void edge_acq_device_disconnect(void *context);
-bool edge_acq_exchange_with_receive_timeout(edge_acquisition_device *device,
-                                            const uint8_t *request, size_t request_size,
-                                            uint8_t *response, size_t capacity,
-                                            size_t *response_size,
-                                            bool *receive_timed_out);
-bool edge_acq_exchange(edge_acquisition_device *device, const uint8_t *request,
-                       size_t request_size, uint8_t *response, size_t capacity,
-                       size_t *response_size);
-bool edge_acq_write_command_exchange(edge_acquisition_device *device,
-                                     const uint8_t *request, size_t request_size,
-                                     uint8_t *response, size_t capacity,
-                                     size_t *response_size);
-edge_io_result edge_acq_failed_command_exchange(const edge_acquisition_device *device);
+edge_io_result edge_acq_exchange(edge_acquisition_device *device,
+                                 const uint8_t *request, size_t request_size,
+                                 uint8_t *response, size_t capacity,
+                                 size_t *response_size);
+edge_io_result edge_acq_write_command_exchange(edge_acquisition_device *device,
+                                               const uint8_t *request, size_t request_size,
+                                               uint8_t *response, size_t capacity,
+                                               size_t *response_size);
 edge_io_result edge_acq_device_handshake(void *context);
 
 /* Codec & Protocol Read/Write functions (edge_acquisition_codec.c) */
@@ -626,10 +621,8 @@ void edge_acq_external_io_tick(edge_acquisition *acquisition, uint64_t now);
 #define prepare_serial_task edge_acq_prepare_serial_task
 #define device_connect edge_acq_device_connect
 #define device_disconnect edge_acq_device_disconnect
-#define exchange_with_receive_timeout edge_acq_exchange_with_receive_timeout
 #define exchange edge_acq_exchange
 #define write_command_exchange edge_acq_write_command_exchange
-#define failed_command_exchange edge_acq_failed_command_exchange
 #define device_handshake edge_acq_device_handshake
 
 #define modbus_function edge_acq_modbus_function

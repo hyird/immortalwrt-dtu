@@ -345,7 +345,7 @@ static edge_io_result ensure_ready(edge_device_runtime *runtime) {
     if ((runtime->protocol == EDGE_DEVICE_S7 || runtime->protocol == EDGE_DEVICE_FINS) && !runtime->handshaken) {
         const edge_io_result handshaken = runtime->driver.handshake(runtime->driver_context);
         if (handshaken != EDGE_IO_OK) {
-            if (runtime->protocol == EDGE_DEVICE_S7)
+            if (runtime->protocol == EDGE_DEVICE_S7 && handshaken != EDGE_IO_DEFERRED)
                 close_connection(runtime);
             return handshaken;
         }
@@ -361,6 +361,7 @@ static void complete_write(edge_device_runtime *runtime, edge_command_result res
                                      runtime->device_id, command->command_id, result, actual);
     runtime->write_head = (uint8_t)((runtime->write_head + 1U) % EDGE_DEVICE_WRITE_QUEUE);
     --runtime->write_count;
+    runtime->write_readback_pending = false;
 }
 
 static bool same_value(const edge_write_command *command, const edge_device_sample *actual) {
@@ -387,7 +388,7 @@ static void handle_offline(edge_device_runtime *runtime) {
 }
 
 void edge_device_runtime_reject_write(edge_device_runtime *runtime) {
-    if (runtime == NULL || runtime->write_count == 0U)
+    if (runtime == NULL || runtime->write_count == 0U || runtime->write_readback_pending)
         return;
     runtime->southbound_write_started = false;
     runtime->write_ack_received = false;
@@ -395,7 +396,7 @@ void edge_device_runtime_reject_write(edge_device_runtime *runtime) {
 }
 
 static bool reject_expired_write(edge_device_runtime *runtime, uint64_t now_ms) {
-    if (runtime->write_count == 0U)
+    if (runtime->write_count == 0U || runtime->write_readback_pending)
         return false;
     const edge_write_command *command = &runtime->writes[runtime->write_head];
     const bool start_is_future = runtime->driver.monotonic_ms == NULL
@@ -414,10 +415,10 @@ void edge_device_runtime_expire_write(edge_device_runtime *runtime, uint64_t now
         (void)reject_expired_write(runtime, runtime_now(runtime, now_ms));
 }
 
-void edge_device_runtime_tick(edge_device_runtime *runtime, uint64_t schedule_ms,
-                              int64_t observed_at_ms) {
+edge_io_result edge_device_runtime_tick(edge_device_runtime *runtime, uint64_t schedule_ms,
+                                       int64_t observed_at_ms) {
     if (runtime == NULL)
-        return;
+        return EDGE_IO_OK;
 
     const bool expired_before_io =
         reject_expired_write(runtime, runtime_now(runtime, schedule_ms));
@@ -444,52 +445,51 @@ void edge_device_runtime_tick(edge_device_runtime *runtime, uint64_t schedule_ms
     const bool ordinary_io_due = schedule_ms >= runtime->next_io_at_ms;
     /* Fast reads collect a fresh sample even when the ordinary period is slow;
      * they do not move the ordinary acquisition deadline. */
-    const bool io_due = ordinary_io_due || fast_report_due;
+    const bool io_due = ordinary_io_due || fast_report_due || runtime->read_deferred;
+    edge_io_result result = EDGE_IO_OK;
     if (io_due || runtime->write_count != 0U) {
-        if (ordinary_io_due)
-            runtime->next_io_at_ms = advance_deadline(runtime->next_io_at_ms,
-                                                      runtime->io_interval_ms, schedule_ms);
         runtime->silent_background_read = !runtime->debug_read && runtime->write_count == 0U;
         const bool command_cycle = runtime->write_count != 0U || expired_before_io;
-        edge_io_result result = ensure_ready(runtime);
+        result = runtime->write_readback_pending
+            ? (runtime->connected ? EDGE_IO_OK : EDGE_IO_OFFLINE)
+            : ensure_ready(runtime);
         const bool expired_after_ready = runtime->write_count != 0U &&
             reject_expired_write(runtime, runtime_now(runtime, schedule_ms));
         if (expired_after_ready)
             result = EDGE_IO_OK;
-        if (result == EDGE_IO_OK && runtime->write_count != 0U &&
-            !expired_before_io && !expired_after_ready) {
+        if ((result == EDGE_IO_OK || runtime->write_readback_pending) &&
+            runtime->write_count != 0U && !expired_before_io && !expired_after_ready) {
             edge_device_sample actual = {0};
             const edge_write_command *command = &runtime->writes[runtime->write_head];
-            runtime->southbound_write_started = false;
-            runtime->write_ack_received = false;
-            if (runtime->driver.write_readback == NULL) {
-                complete_write(runtime, EDGE_COMMAND_FAILED, NULL);
+            if (!runtime->write_readback_pending) {
+                runtime->southbound_write_started = false;
+                runtime->write_ack_received = false;
+            }
+            if (result == EDGE_IO_OK)
+                result = runtime->driver.write_readback != NULL
+                    ? runtime->driver.write_readback(runtime->driver_context, command, &actual)
+                    : EDGE_IO_PROTOCOL_ERROR;
+            if (result == EDGE_IO_DEFERRED) {
+                /* Acknowledged writes continue with readback only. Unsent
+                 * writes remain subject to the original start deadline. */
+                runtime->write_readback_pending = runtime->write_ack_received;
+            } else if (result == EDGE_IO_COMMAND_START_EXPIRED &&
+                       !runtime->southbound_write_started) {
+                complete_write(runtime, EDGE_COMMAND_REJECTED_START_EXPIRED, NULL);
+                result = EDGE_IO_OK;
+            } else if (result == EDGE_IO_OK) {
+                const bool verified = same_value(command, &actual);
+                actual.sampled_at_ms = observed_at_ms;
+                if (verified)
+                    configure_fast_reporting(runtime, command, schedule_ms);
+                complete_write(runtime, verified ? EDGE_COMMAND_SUCCEEDED
+                                                 : EDGE_COMMAND_READBACK_MISMATCH, &actual);
+            } else if (result == EDGE_IO_NO_RESPONSE) {
+                complete_write(runtime, EDGE_COMMAND_TIMED_OUT, NULL);
+            } else if (result == EDGE_IO_OFFLINE) {
+                complete_write(runtime, EDGE_COMMAND_DEVICE_OFFLINE, NULL);
             } else {
-                result = runtime->driver.write_readback(runtime->driver_context, command, &actual);
-                if (result == EDGE_IO_COMMAND_START_EXPIRED &&
-                    !runtime->southbound_write_started) {
-                    complete_write(runtime, EDGE_COMMAND_REJECTED_START_EXPIRED, NULL);
-                    result = EDGE_IO_OK;
-                } else if (result == EDGE_IO_OK) {
-                    const bool verified = same_value(command, &actual);
-                    actual.sampled_at_ms = observed_at_ms;
-                    if (verified)
-                        configure_fast_reporting(runtime, command, schedule_ms);
-                    complete_write(runtime,
-                                   verified ? EDGE_COMMAND_SUCCEEDED
-                                            : EDGE_COMMAND_READBACK_MISMATCH,
-                                   &actual);
-                } else if (result == EDGE_IO_NO_RESPONSE) {
-                    complete_write(runtime, EDGE_COMMAND_TIMED_OUT, NULL);
-                    handle_no_response(runtime);
-                } else if (result == EDGE_IO_OFFLINE) {
-                    complete_write(runtime, EDGE_COMMAND_DEVICE_OFFLINE, NULL);
-                    handle_offline(runtime);
-                } else {
-                    complete_write(runtime, EDGE_COMMAND_FAILED, NULL);
-                    if (runtime->protocol == EDGE_DEVICE_S7)
-                        close_connection(runtime);
-                }
+                complete_write(runtime, EDGE_COMMAND_FAILED, NULL);
             }
         }
 
@@ -506,7 +506,7 @@ void edge_device_runtime_tick(edge_device_runtime *runtime, uint64_t schedule_ms
                 if (result == EDGE_IO_OK) {
                     memset(&sample, 0, sizeof(sample));
                     result = runtime->driver.read(runtime->driver_context, &sample);
-                } else {
+                } else if (result != EDGE_IO_DEFERRED) {
                     close_connection(runtime);
                 }
             }
@@ -515,14 +515,15 @@ void edge_device_runtime_tick(edge_device_runtime *runtime, uint64_t schedule_ms
                 runtime->latest = sample;
                 runtime->has_sample = true;
                 sampled_this_cycle = true;
-            } else if (result == EDGE_IO_NO_RESPONSE) {
-                handle_no_response(runtime);
-            } else if (result == EDGE_IO_OFFLINE) {
-                handle_offline(runtime);
-            } else if (result == EDGE_IO_PROTOCOL_ERROR && runtime->protocol == EDGE_DEVICE_S7) {
-                close_connection(runtime);
             }
-        } else if (result == EDGE_IO_NO_RESPONSE) {
+        }
+
+        if (!command_cycle)
+            runtime->read_deferred = result == EDGE_IO_DEFERRED;
+        if (ordinary_io_due && result != EDGE_IO_DEFERRED)
+            runtime->next_io_at_ms = advance_deadline(runtime->next_io_at_ms,
+                                                      runtime->io_interval_ms, schedule_ms);
+        if (result == EDGE_IO_NO_RESPONSE) {
             handle_no_response(runtime);
         } else if (result == EDGE_IO_OFFLINE) {
             handle_offline(runtime);
@@ -551,6 +552,7 @@ void edge_device_runtime_tick(edge_device_runtime *runtime, uint64_t schedule_ms
                 reported_at_ms, runtime->fast_report_interval_sec);
         runtime->initial_report_pending = false;
     }
+    return result;
 }
 
 void edge_device_runtime_close(edge_device_runtime *runtime) {

@@ -158,8 +158,8 @@ void edge_ws_gateway_network_changed(void *context, bool available) {
     if (!available)
         safe_copy(app->gateway_error, sizeof(app->gateway_error),
                   "network event subscription unavailable; restart required");
-    if (resolved && app->config->modbus_gateway &&
-        edge_modbus_gateway_listening(app->gateway_server) &&
+    /* A recovering server still owns this binding even without a listener FD. */
+    if (resolved && app->config->modbus_gateway && app->gateway_server &&
         !strcmp(device, app->gateway_device)) {
         app->gateway_error[0] = '\0';
         return;
@@ -225,7 +225,7 @@ static bool apply_gateway_settings(edge_ws_app *app,
     safe_copy(candidate.modbus_gateway_interface,
               sizeof(candidate.modbus_gateway_interface), settings->interface_name);
     const bool reuse = settings->enabled &&
-                       edge_modbus_gateway_listening(app->gateway_server) &&
+                       app->gateway_server &&
                        app->config->modbus_gateway_port == settings->port &&
                        !strcmp(app->gateway_device, device);
     edge_modbus_gateway *map = NULL;

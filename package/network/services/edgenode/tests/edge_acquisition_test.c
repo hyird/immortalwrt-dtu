@@ -2771,13 +2771,15 @@ static void verify_stopped_worker_not_renewed_by_dtu(void) {
     edge_acquisition_set_dtu_callback(acquisition, flood_dtu_event);
     const size_t size = acquisition_message_size(fixture.message.payload_size);
     assert(send(fixture.fd, &fixture.message, size, 0) == (ssize_t)size);
+    edge_acquisition_tick(acquisition, monotonic_ms());
+    assert(fixture.events == EDGE_ACQUISITION_DRAIN_EVENTS);
     const uint64_t progress = acquisition->worker_last_progress_ms;
     edge_acquisition_tick(acquisition, progress + EDGE_ACQUISITION_WATCHDOG_MS - 1U);
-    assert(fixture.events == EDGE_ACQUISITION_DRAIN_EVENTS);
+    assert(fixture.events == 2U * EDGE_ACQUISITION_DRAIN_EVENTS);
     assert(acquisition->worker_pid == stopped);
     assert(acquisition->worker_last_progress_ms == progress);
     edge_acquisition_tick(acquisition, progress + EDGE_ACQUISITION_WATCHDOG_MS);
-    assert(fixture.events == 2U * EDGE_ACQUISITION_DRAIN_EVENTS);
+    assert(fixture.events == 3U * EDGE_ACQUISITION_DRAIN_EVENTS);
     assert(acquisition->worker_fd == -1);
     close(fixture.fd);
     /* Reaping and restart use injected scheduler time, not a 120-second sleep. */
@@ -2792,6 +2794,113 @@ static void verify_stopped_worker_not_renewed_by_dtu(void) {
     wait_for_status(acquisition);
     edge_acquisition_destroy(acquisition);
     assert(acquisition_child_pid() == -1);
+}
+
+typedef struct {
+    int data_fd;
+    unsigned events;
+    edge_acquisition_message message;
+    int publish_request;
+    int publish_done;
+    uint64_t publish_after;
+    bool publish_while_draining;
+} progress_fixture;
+
+static void publish_test_progress(progress_fixture *fixture) {
+    while (monotonic_ms() <= fixture->publish_after)
+        usleep(1000U);
+    assert(write(fixture->publish_request, "1", 1U) == 1);
+    char byte;
+    assert(read(fixture->publish_done, &byte, 1U) == 1);
+}
+
+static void flood_sample_with_progress(void *context, const uint8_t platform[16],
+                                       const edge_acquisition_sample *sample) {
+    progress_fixture *fixture = context;
+    (void)platform;
+    assert(sample != NULL && sample->valid);
+    ++fixture->events;
+    const size_t size = acquisition_message_size(fixture->message.payload_size);
+    assert(send(fixture->data_fd, &fixture->message, size, MSG_DONTWAIT | MSG_NOSIGNAL) ==
+           (ssize_t)size);
+    if (fixture->publish_while_draining) {
+        fixture->publish_while_draining = false;
+        publish_test_progress(fixture);
+    }
+}
+
+static void verify_worker_progress_with_saturated_ipc(void) {
+    progress_fixture fixture = {0};
+    edge_acquisition *acquisition = edge_acquisition_create(telemetry, command, &fixture);
+    assert(acquisition != NULL);
+    int ipc[2], request[2], done[2];
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, ipc) == 0);
+    assert(pipe(request) == 0);
+    assert(pipe(done) == 0);
+    fixture.data_fd = ipc[1];
+    fixture.publish_request = request[1];
+    fixture.publish_done = done[0];
+    acquisition_init_message(&fixture.message, EDGE_ACQUISITION_EVENT_SAMPLE,
+                             sizeof(fixture.message.payload.sample));
+    fixture.message.payload.sample.valid = true;
+    const size_t size = acquisition_message_size(fixture.message.payload_size);
+    size_t queued = 0U;
+    while (send(ipc[1], &fixture.message, size, MSG_DONTWAIT | MSG_NOSIGNAL) ==
+           (ssize_t)size)
+        ++queued;
+    assert(errno == EAGAIN || errno == EWOULDBLOCK);
+    assert(queued > EDGE_ACQUISITION_DRAIN_EVENTS);
+    const uint64_t baseline = monotonic_ms();
+    acquisition->worker_last_progress_ms = baseline;
+    atomic_store(&acquisition->shared->worker_progress_ms, (uint32_t)baseline);
+
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        close(ipc[0]);
+        close(request[1]);
+        close(done[0]);
+        acquisition->worker_child = true;
+        acquisition->worker_fd = ipc[1];
+        char byte;
+        while (read(request[0], &byte, 1U) == 1) {
+            /* Advance past the publisher's rate limit without sleeping. */
+            acquisition->worker_progress_sent_ms = monotonic_ms() - EDGE_ACQUISITION_PROGRESS_MS;
+            edge_acq_worker_progress(acquisition);
+            assert(write(done[1], "1", 1U) == 1);
+        }
+        _exit(0);
+    }
+    close(request[0]);
+    close(done[1]);
+    acquisition->worker_pid = child;
+    acquisition->worker_fd = ipc[0];
+    edge_acquisition_set_sample_callback(acquisition, flood_sample_with_progress);
+
+    /* The child publishes through the real progress path while the data
+     * FIFO is full and the previous timestamp reaches the watchdog cutoff. */
+    fixture.publish_after = baseline;
+    publish_test_progress(&fixture);
+    edge_acquisition_tick(acquisition, baseline + EDGE_ACQUISITION_WATCHDOG_MS);
+    assert(fixture.events == EDGE_ACQUISITION_DRAIN_EVENTS);
+    assert(acquisition->worker_pid == child && acquisition->worker_fd == ipc[0]);
+    assert(acquisition->worker_last_progress_ms > baseline);
+
+    /* The first drain callback waits for progress newer than the tick's time.
+     * It must already be recorded when that same tick returns. */
+    fixture.publish_while_draining = true;
+    fixture.publish_after = monotonic_ms();
+    edge_acquisition_tick(acquisition, fixture.publish_after);
+    assert(acquisition->worker_last_progress_ms > fixture.publish_after);
+
+    close(request[1]);
+    close(done[0]);
+    close(ipc[1]);
+    int status;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    acquisition->worker_pid = 0;
+    close_fd(&acquisition->worker_fd);
+    edge_acquisition_destroy(acquisition);
 }
 
 static void verify_dtu_only_worker_progress_and_forwarding(void) {
@@ -2882,10 +2991,9 @@ static void verify_heartbeat_budget_preserves_shared_io(void) {
      * The old unbounded cleanup would send the request and report success. */
     send_modbus_read_response(a[1], request, 42U);
     const uint64_t started = monotonic_ms();
-    assert(!edge_acq_exchange(&acquisition->devices[0], request, sizeof(request),
-                              response, sizeof(response), &response_size));
+    assert(edge_acq_exchange(&acquisition->devices[0], request, sizeof(request),
+                             response, sizeof(response), &response_size) == EDGE_IO_DEFERRED);
     assert(monotonic_ms() - started < 200U);
-    assert(strstr(acquisition->devices[0].last_error, "heartbeat drain budget") != NULL);
     assert(recv(a[1], wire_request, sizeof(wire_request), MSG_DONTWAIT) < 0 &&
            (errno == EAGAIN || errno == EWOULDBLOCK));
 
@@ -2893,7 +3001,7 @@ static void verify_heartbeat_budget_preserves_shared_io(void) {
      * immediately, with no heartbeat traffic interpreted as its response. */
     send_modbus_read_response(b[1], request, 43U);
     assert(edge_acq_exchange(&acquisition->devices[1], request, sizeof(request),
-                             response, sizeof(response), &response_size));
+                             response, sizeof(response), &response_size) == EDGE_IO_OK);
     receive_modbus_request(b[1], wire_request);
     assert(response_size == 11U && response[10] == 43U);
     uint8_t write_request[12];
@@ -2907,14 +3015,14 @@ static void verify_heartbeat_budget_preserves_shared_io(void) {
         command_clock_current_generation(acquisition, device->platform_id);
     assert(send(b[1], write_request, sizeof(write_request), 0) == (ssize_t)sizeof(write_request));
     assert(edge_acq_write_command_exchange(device, write_request, sizeof(write_request),
-                                           response, sizeof(response), &response_size));
+                                          response, sizeof(response), &response_size) == EDGE_IO_OK);
     receive_modbus_request(b[1], wire_request);
     assert(memcmp(wire_request, write_request, sizeof(write_request)) == 0);
 
     /* The next turn drains the remaining complete heartbeat and still parses
      * the original business frame without losing protocol synchronization. */
     assert(edge_acq_exchange(&acquisition->devices[0], request, sizeof(request),
-                             response, sizeof(response), &response_size));
+                             response, sizeof(response), &response_size) == EDGE_IO_OK);
     receive_modbus_request(a[1], wire_request);
     assert(response_size == 11U && response[10] == 42U);
     /* Keep a real peer producing heartbeats while the same consumer thread
@@ -2953,12 +3061,11 @@ static void verify_heartbeat_budget_preserves_shared_io(void) {
             usleep(1000U);
         } while (monotonic_ms() < fill_deadline);
         assert(available >= (int)sizeof(heartbeats));
-        assert(!edge_acq_exchange(&acquisition->devices[0], request, sizeof(request),
-                                  response, sizeof(response), &response_size));
-        assert(strstr(acquisition->devices[0].last_error, "heartbeat drain budget") != NULL);
+        assert(edge_acq_exchange(&acquisition->devices[0], request, sizeof(request),
+                                 response, sizeof(response), &response_size) == EDGE_IO_DEFERRED);
         send_modbus_read_response(b[1], request, 45U);
         assert(edge_acq_exchange(&acquisition->devices[1], request, sizeof(request),
-                                 response, sizeof(response), &response_size));
+                                 response, sizeof(response), &response_size) == EDGE_IO_OK);
         receive_modbus_request(b[1], wire_request);
         device = &acquisition->devices[1];
         device->runtime.southbound_write_started = false;
@@ -2966,7 +3073,7 @@ static void verify_heartbeat_budget_preserves_shared_io(void) {
         device->mapping_valid_until_monotonic_ms = monotonic_ms() + 3000U;
         assert(send(b[1], write_request, sizeof(write_request), 0) == (ssize_t)sizeof(write_request));
         assert(edge_acq_write_command_exchange(device, write_request, sizeof(write_request),
-                                               response, sizeof(response), &response_size));
+                                              response, sizeof(response), &response_size) == EDGE_IO_OK);
         receive_modbus_request(b[1], wire_request);
         assert(memcmp(wire_request, write_request, sizeof(write_request)) == 0);
     }
@@ -2977,15 +3084,183 @@ static void verify_heartbeat_budget_preserves_shared_io(void) {
     device = &acquisition->devices[0];
     device->command_start_before_monotonic_ms = monotonic_ms();
     device->mapping_valid_until_monotonic_ms = monotonic_ms() + 3000U;
-    assert(!edge_acq_write_command_exchange(device, write_request, sizeof(write_request),
-                                            response, sizeof(response), &response_size));
+    assert(edge_acq_write_command_exchange(device, write_request, sizeof(write_request),
+                                          response, sizeof(response), &response_size) ==
+           EDGE_IO_COMMAND_START_EXPIRED);
     assert(device->command_start_expired && !device->runtime.southbound_write_started);
     close(a[1]);
     close(b[1]);
     edge_acquisition_destroy(acquisition);
 }
 
+static void verify_scheduled_modbus_heartbeat_deferrals(void) {
+    iot_edge_v1_ConfigItem items[3];
+    edge_runtime_config config = make_config(items);
+    items[0].item.endpoint.mode = iot_edge_v1_LinkMode_LINK_MODE_TCP_SERVER;
+    items[1].item.device.io_interval_ms = 300000U;
+    items[1].item.device.heartbeat_payload.size = 8U;
+    memset(items[1].item.device.heartbeat_payload.bytes, 0x55, 8U);
+    items[2].item.modbus_register.writable = true;
+    edge_acquisition *acquisition = edge_acquisition_create(
+        priority_telemetry, acknowledged_readback_command, NULL);
+    assert(acquisition != NULL);
+    uint64_t schedule = monotonic_ms();
+    char error[256] = {0};
+    assert(edge_acquisition_apply(acquisition, &config, schedule, error, sizeof(error)));
+    edge_device_runtime *runtime = &acquisition->devices[0].runtime;
+    int sockets[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    acquisition->devices[0].link->fd = sockets[0];
+    uint8_t heartbeats[(EDGE_TCP_HEARTBEAT_DRAIN_FRAMES + 1U) * 8U];
+    memset(heartbeats, 0x55, sizeof(heartbeats));
+    s7_send_bytes(sockets[1], heartbeats, sizeof(heartbeats));
+    priority_telemetry_records = acknowledged_readback_results = 0U;
+    assert(edge_device_runtime_tick(runtime, schedule, current_ms()) == EDGE_IO_DEFERRED);
+    uint8_t byte;
+    assert(recv(sockets[1], &byte, 1U, MSG_DONTWAIT) < 0 &&
+           (errno == EAGAIN || errno == EWOULDBLOCK));
+    assert(priority_telemetry_records == 0U);
+
+    const pid_t peer = fork();
+    assert(peer >= 0);
+    if (peer == 0) {
+        close(sockets[0]);
+        s7_set_timeout(sockets[1]);
+        uint8_t request[12];
+        receive_modbus_request(sockets[1], request);
+        assert(request[7] == 3U);
+        send_modbus_read_response(sockets[1], request, 42U);
+        uint8_t ack_and_heartbeats[sizeof(request) + sizeof(heartbeats)];
+        receive_modbus_request(sockets[1], ack_and_heartbeats);
+        assert(ack_and_heartbeats[7] == 6U && ack_and_heartbeats[11] == 43U);
+        memcpy(ack_and_heartbeats + sizeof(request), heartbeats, sizeof(heartbeats));
+        s7_send_bytes(sockets[1], ack_and_heartbeats, sizeof(ack_and_heartbeats));
+        receive_modbus_request(sockets[1], request);
+        assert(request[7] == 3U); /* The acknowledged write is not replayed. */
+        send_modbus_read_response(sockets[1], request, 43U);
+        _exit(0);
+    }
+    schedule += EDGE_ACQUISITION_TICK_MS;
+    assert(edge_device_runtime_tick(runtime, schedule, current_ms()) == EDGE_IO_OK);
+    assert(priority_telemetry_records == 1U);
+    assert(acquisition->devices[0].link->fd == sockets[0]);
+
+    edge_write_command write = {
+        .command_id = {73U}, .element_id = "holding-1", .value = {0U, 43U}, .value_size = 2U,
+        .start_before_monotonic_ms = monotonic_ms() + 5000U,
+        .mapping_valid_until_monotonic_ms = UINT64_MAX,
+        .command_clock_generation = command_clock_current_generation(acquisition, runtime->platform_id),
+    };
+    assert(edge_device_runtime_enqueue_write(runtime, &write));
+    s7_send_bytes(sockets[1], heartbeats, sizeof(heartbeats));
+    schedule += EDGE_ACQUISITION_TICK_MS;
+    assert(edge_device_runtime_tick(runtime, schedule, current_ms()) == EDGE_IO_DEFERRED);
+    assert(runtime->write_count == 1U && !runtime->southbound_write_started &&
+           acknowledged_readback_results == 0U);
+    schedule += EDGE_ACQUISITION_TICK_MS;
+    assert(edge_device_runtime_tick(runtime, schedule, current_ms()) == EDGE_IO_DEFERRED);
+    assert(runtime->write_count == 1U && runtime->write_ack_received &&
+           acknowledged_readback_results == 0U);
+    edge_acquisition_invalidate_command_clock(acquisition, runtime->platform_id);
+    schedule += EDGE_ACQUISITION_TICK_MS;
+    assert(edge_device_runtime_tick(runtime, schedule, current_ms()) == EDGE_IO_OK);
+    assert(acknowledged_readback_results == 1U && !acknowledged_readback_ack_missing);
+    assert(acknowledged_readback_state == iot_edge_v1_CommandState_COMMAND_STATE_SUCCEEDED);
+    assert(runtime->write_count == 0U && acquisition->devices[0].link->fd == sockets[0]);
+    int status;
+    assert(waitpid(peer, &status, 0) == peer && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    close(sockets[1]);
+    edge_acquisition_destroy(acquisition);
+}
+
+static void verify_scheduled_fins_heartbeat_handshake(void) {
+    iot_edge_v1_ConfigItem items[3];
+    edge_runtime_config config = make_config(items);
+    items[0].item.endpoint.mode = iot_edge_v1_LinkMode_LINK_MODE_TCP_SERVER;
+    items[0].item.endpoint.protocol = iot_edge_v1_Protocol_PROTOCOL_FINS;
+    items[1].item.device.protocol = iot_edge_v1_Protocol_PROTOCOL_FINS;
+    items[1].item.device.has_industrial = true;
+    items[1].item.device.io_interval_ms = 300000U;
+    items[1].item.device.heartbeat_payload.size = 8U;
+    memset(items[1].item.device.heartbeat_payload.bytes, 0x55, 8U);
+    items[2] = (iot_edge_v1_ConfigItem)iot_edge_v1_ConfigItem_init_zero;
+    items[2].kind = iot_edge_v1_ConfigItemKind_CONFIG_ITEM_INDUSTRIAL_POINT;
+    items[2].which_item = iot_edge_v1_ConfigItem_industrial_point_tag;
+    iot_edge_v1_IndustrialPointConfig *point = &items[2].item.industrial_point;
+    set_id(&point->device_id, items[1].item.device.device_id.bytes);
+    strcpy(point->element_id, "value");
+    strcpy(point->area, "D");
+    strcpy(point->data_type, "UINT16");
+    strcpy(point->byte_order, "BIG_ENDIAN");
+    point->length = 4U;
+    point->scale = 1.0;
+    point->decimals = -1;
+    edge_acquisition *acquisition = edge_acquisition_create(industrial_telemetry, command, NULL);
+    assert(acquisition != NULL);
+    const uint64_t schedule = monotonic_ms();
+    char error[256] = {0};
+    assert(edge_acquisition_apply(acquisition, &config, schedule, error, sizeof(error)));
+    edge_acquisition_device *device = &acquisition->devices[0];
+    int sockets[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    device->link->fd = sockets[0];
+    device->link->generation = 1U;
+    uint8_t heartbeats[(EDGE_TCP_HEARTBEAT_DRAIN_FRAMES + 1U) * 8U];
+    memset(heartbeats, 0x55, sizeof(heartbeats));
+    s7_send_bytes(sockets[1], heartbeats, sizeof(heartbeats));
+    industrial_records = 0U;
+    industrial_expected_points = 1U;
+    assert(edge_device_runtime_tick(&device->runtime, schedule, current_ms()) == EDGE_IO_DEFERRED);
+    assert(device->link->fd == sockets[0] && !device->runtime.handshaken && industrial_records == 0U);
+    uint8_t byte;
+    assert(recv(sockets[1], &byte, 1U, MSG_DONTWAIT) < 0 &&
+           (errno == EAGAIN || errno == EWOULDBLOCK));
+
+    const pid_t peer = fork();
+    assert(peer >= 0);
+    if (peer == 0) {
+        close(sockets[0]);
+        s7_set_timeout(sockets[1]);
+        uint8_t request[34], response[32] = {0};
+        receive_bytes(sockets[1], request, 20U);
+        assert(memcmp(request, "FINS", 4U) == 0 && request[11] == 0U);
+        memcpy(response, request, 16U);
+        response[7] = 16U; response[11] = 1U; response[19] = 10U; response[23] = 20U;
+        s7_send_bytes(sockets[1], response, 24U);
+        receive_bytes(sockets[1], request, sizeof(request));
+        assert(request[20] == 20U && request[23] == 10U && request[27] == 1U);
+        memcpy(response, request, 28U);
+        response[7] = 24U; response[16] = 0xc0U;
+        memcpy(response + 19, request + 22, 3U);
+        memcpy(response + 22, request + 19, 3U);
+        response[31] = 42U;
+        s7_send_bytes(sockets[1], response, sizeof(response));
+        _exit(0);
+    }
+    assert(edge_device_runtime_tick(&device->runtime, schedule + EDGE_ACQUISITION_TICK_MS,
+                                    current_ms()) == EDGE_IO_OK);
+    assert(device->link->fd == sockets[0] && industrial_records == 1U);
+    int status;
+    assert(waitpid(peer, &status, 0) == peer && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    close(sockets[1]);
+    edge_acquisition_destroy(acquisition);
+}
+
+static void verify_acquisition_audit_regressions(void) {
+    verify_record_ids_without_entropy();
+    verify_stopped_worker_not_renewed_by_dtu();
+    verify_worker_progress_with_saturated_ipc();
+    verify_dtu_only_worker_progress_and_forwarding();
+    verify_heartbeat_budget_preserves_shared_io();
+    verify_scheduled_modbus_heartbeat_deferrals();
+    verify_scheduled_fins_heartbeat_handshake();
+}
+
 int main(void) {
+    if (getenv("EDGE_TEST_ACQUISITION_AUDIT_ONLY")) {
+        verify_acquisition_audit_regressions();
+        return 0;
+    }
     if (getenv("EDGE_TEST_EXTERNAL_IO_ONLY")) {
         verify_external_io_current();
         verify_external_io_independent_of_protocol(false);
@@ -3019,10 +3294,7 @@ int main(void) {
     assert(saw_config && saw_read_failure && saw_report);
     verify_serial_debug();
     verify_worker_kill_and_old_command_not_replayed();
-    verify_record_ids_without_entropy();
-    verify_stopped_worker_not_renewed_by_dtu();
-    verify_dtu_only_worker_progress_and_forwarding();
-    verify_heartbeat_budget_preserves_shared_io();
+    verify_acquisition_audit_regressions();
     iot_edge_v1_ConfigItem values[3];
     edge_runtime_config config = make_config(values);
     edge_acquisition *acquisition = edge_acquisition_create(telemetry, command, NULL);

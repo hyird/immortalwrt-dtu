@@ -56,6 +56,7 @@ typedef struct {
     edge_report_snapshot dtu_snapshots[8];
     bool capability_config_retry_done;
     uint64_t network_probe_nonce;
+    uint8_t network_probe_request_id[16];
     uint8_t firmware_request_id[16];
     uint64_t firmware_total_bytes;
     pid_t modem_worker_pid;

@@ -460,7 +460,8 @@ static edge_io_result fake_read(void *context, edge_device_sample *sample) {
 static edge_io_result fake_write(void *context, const edge_write_command *command,
                                  edge_device_sample *actual) {
     fake_device *fake = context;
-    ++fake->writes;
+    if (fake->runtime == NULL || !fake->runtime->write_readback_pending)
+        ++fake->writes;
     if (fake->runtime != NULL && fake->runtime->silent_background_read)
         ++fake->silent_writes;
     if (fake->runtime != NULL && fake->mark_write_started)
@@ -468,9 +469,10 @@ static edge_io_result fake_write(void *context, const edge_write_command *comman
     const edge_io_result result = fake->next_write_result;
     fake->next_write_result = EDGE_IO_OK;
     fake->monotonic_now_ms += fake->write_advance_ms;
-    if (result != EDGE_IO_OK) return result;
-    if (fake->runtime != NULL && fake->mark_write_ack)
+    if (fake->runtime != NULL && fake->mark_write_ack &&
+        (result == EDGE_IO_OK || result == EDGE_IO_DEFERRED))
         fake->runtime->write_ack_received = true;
+    if (result != EDGE_IO_OK) return result;
     memcpy(actual->bytes, command->value, command->value_size);
     actual->size = command->value_size;
     return EDGE_IO_OK;
@@ -596,6 +598,64 @@ static void test_io_and_reporting(void) {
     edge_device_runtime_close(&modbus_runtime);
     require_true(modbus.disconnects == 2U,
                  "Modbus runtime did not close during explicit shutdown");
+}
+
+static void test_deferred_runtime_io(void) {
+    const uint8_t platform_id[16] = {1U}, device_id[16] = {2U};
+    edge_device_runtime runtime;
+    fake_device fake = {.runtime = &runtime, .monotonic_now_ms = 1000U,
+                        .next_handshake_result = EDGE_IO_DEFERRED};
+    const edge_device_driver driver = {.connect = fake_connect, .handshake = fake_handshake,
+        .read = fake_read, .write_readback = fake_write, .disconnect = fake_disconnect,
+        .report = fake_report, .command_complete = fake_complete, .monotonic_ms = fake_monotonic_ms};
+    require_true(edge_device_runtime_init(&runtime, EDGE_DEVICE_S7, platform_id, device_id,
+                                         60000U, 60U, 1000U, &driver, &fake),
+                 "deferred runtime initialization failed");
+    require_true(edge_device_runtime_tick(&runtime, 1000U, 1000) == EDGE_IO_DEFERRED &&
+                     fake.reads == 0U && fake.disconnects == 0U,
+                 "handshake deferral disconnected or started a read");
+    fake.monotonic_now_ms = 2000U;
+    fake.next_read_result = EDGE_IO_DEFERRED;
+    require_true(edge_device_runtime_tick(&runtime, 2000U, 2000) == EDGE_IO_DEFERRED &&
+                     fake.reads == 1U && fake.reports == 0U && fake.disconnects == 0U,
+                 "deferred read reported or entered timeout recovery");
+    fake.monotonic_now_ms = 3000U;
+    edge_device_runtime_tick(&runtime, 3000U, 3000);
+    require_true(fake.connects == 1U && fake.handshakes == 2U && fake.reports == 1U,
+                 "deferred read waited a whole scan interval or reconnected");
+
+    edge_write_command write = {.command_id = {3U}, .value = {1U}, .value_size = 1U,
+                                .start_before_monotonic_ms = 5000U};
+    require_true(edge_device_runtime_enqueue_write(&runtime, &write),
+                 "unsent command could not be queued");
+    fake.monotonic_now_ms = 4000U;
+    fake.next_write_result = EDGE_IO_DEFERRED;
+    require_true(edge_device_runtime_tick(&runtime, 4000U, 4000) == EDGE_IO_DEFERRED &&
+                     fake.completions == 0U,
+                 "unsent deferred command completed before its deadline");
+    fake.monotonic_now_ms = 5000U;
+    edge_device_runtime_tick(&runtime, 5000U, 5000);
+    require_true(fake.writes == 1U && fake.completions == 1U &&
+                     fake.last_command_result == EDGE_COMMAND_REJECTED_START_EXPIRED,
+                 "unsent deferred command started after its original deadline");
+
+    write.command_id[0] = 4U;
+    write.start_before_monotonic_ms = 7000U;
+    require_true(edge_device_runtime_enqueue_write(&runtime, &write),
+                 "acknowledged command could not be queued");
+    fake.monotonic_now_ms = 6000U;
+    fake.mark_write_started = fake.mark_write_ack = true;
+    fake.next_write_result = EDGE_IO_DEFERRED;
+    require_true(edge_device_runtime_tick(&runtime, 6000U, 6000) == EDGE_IO_DEFERRED &&
+                     fake.completions == 1U,
+                 "acknowledged write completed before deferred readback");
+    fake.monotonic_now_ms = 7000U;
+    edge_device_runtime_tick(&runtime, 7000U, 7000);
+    require_true(fake.writes == 2U && fake.completions == 2U &&
+                     fake.last_command_result == EDGE_COMMAND_SUCCEEDED &&
+                     fake.last_write_started && !fake.last_write_ack_missing,
+                 "acknowledged write was expired or replayed instead of completing readback");
+    edge_device_runtime_close(&runtime);
 }
 
 static void test_initial_report_attempts_first_complete_sample(void) {
@@ -1409,6 +1469,7 @@ static void test_command_start_deadlines_and_no_replay(void) {
 int main(void) {
     test_command_clock_mapping();
     test_command_start_deadlines_and_no_replay();
+    test_deferred_runtime_io();
     test_s7_tcp_client_scan_and_report_intervals();
     test_configured_read_interval();
     test_reporting_with_io_latency();

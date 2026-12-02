@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <sys/wait.h>
 #include <time.h>
 
 static uint64_t fixture_now_ms = 1000U;
@@ -45,6 +46,7 @@ static void failed_status(const uint8_t platform[16], uint64_t bytes) {
     assert(status.state == iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED);
     assert(status.downloaded_bytes == bytes);
     assert(strstr(status.message, "timed out"));
+    edge_firmware_ack_status(platform);
 }
 
 int main(void) {
@@ -76,14 +78,47 @@ int main(void) {
     assert(edge_firmware_chunk_request(platform_a, &pull, true) && pull.offset == 4U);
     fixture_now_ms += FIRMWARE_TRANSFER_TIMEOUT_MS - FIRMWARE_CHUNK_RETRY_MS - 1U;
     assert(edge_firmware_receiving(platform_a));
+    /* Reload's cleanup child inherits a stale transfer snapshot and discards
+     * its inherited transfer descriptors before polling the global lock. */
+    int proceed[2];
+    assert(pipe(proceed) == 0);
+    const pid_t cleanup = fork();
+    assert(cleanup >= 0);
+    if (cleanup == 0) {
+        close(proceed[1]);
+        close(transfer.image_fd);
+        close(transfer.lock_fd);
+        char ready;
+        assert(read(proceed[0], &ready, 1) == 1);
+        ++fixture_now_ms;
+        assert(edge_firmware_lock_active() && access(FIRMWARE_IMAGE, F_OK) == 0);
+        _exit(0);
+    }
+    close(proceed[0]);
     iot_edge_v1_FirmwareChunk second = chunk(1U, 4U);
     assert(edge_firmware_receive_chunk(platform_a, &second, error, sizeof(error)) ==
            EDGE_FIRMWARE_CHUNK_NEXT);
+    assert(write(proceed[1], "x", 1) == 1);
+    close(proceed[1]);
+    int status_code;
+    assert(waitpid(cleanup, &status_code, 0) == cleanup);
+    assert(WIFEXITED(status_code) && WEXITSTATUS(status_code) == 0);
+    assert(edge_firmware_receiving(platform_a) && access(FIRMWARE_IMAGE, F_OK) == 0);
+
+    iot_edge_v1_FirmwareUpdateResult progress;
+    assert(edge_firmware_read_status(platform_a, &progress));
+    assert(progress.state == iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_DOWNLOADING &&
+           progress.downloaded_bytes == 8U);
 
     /* No chunk-request call arrives while A is offline. Its lock must still expire. */
     fixture_now_ms += FIRMWARE_TRANSFER_TIMEOUT_MS;
     assert(!edge_firmware_receiving(platform_a));
     assert(!edge_firmware_active() && access(FIRMWARE_IMAGE, F_OK) != 0);
+    assert(!edge_firmware_start(platform_a, &a, error, sizeof(error)));
+    assert(edge_firmware_read_status(platform_a, &progress));
+    assert(progress.state == iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_DOWNLOADING &&
+           progress.downloaded_bytes == 8U);
+    edge_firmware_ack_status(platform_a);
     failed_status(platform_a, 8U);
     assert(edge_firmware_start(platform_b, &b, error, sizeof(error)));
     fixture_now_ms += FIRMWARE_TRANSFER_TIMEOUT_MS;
@@ -106,11 +141,13 @@ int main(void) {
     bool verified = false;
     for (unsigned tick = 0U; tick < 1000U; ++tick) {
         iot_edge_v1_FirmwareUpdateResult status = iot_edge_v1_FirmwareUpdateResult_init_zero;
-        if (edge_firmware_read_status(platform_b, &status) &&
-            status.state == iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED) {
-            assert(!strcmp(status.message, "firmware sha256 mismatch"));
-            assert(status.downloaded_bytes == 12U);
-            verified = true;
+        if (edge_firmware_read_status(platform_b, &status)) {
+            if (status.state == iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED) {
+                assert(!strcmp(status.message, "firmware sha256 mismatch"));
+                assert(status.downloaded_bytes == 12U);
+                verified = true;
+            }
+            edge_firmware_ack_status(platform_b);
         }
         if (verified && !edge_firmware_active()) break;
         usleep(5000);

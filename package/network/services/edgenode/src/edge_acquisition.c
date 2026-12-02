@@ -410,26 +410,25 @@ edge_acquisition *edge_acquisition_create(
     edge_acquisition *value = calloc(1U, sizeof(*value));
     if (value == NULL)
         return NULL;
-    value->command_clock_generations = mmap(
-        NULL, 4U * sizeof(*value->command_clock_generations),
-        PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    if (value->command_clock_generations == MAP_FAILED) {
+    value->shared = mmap(NULL, sizeof(*value->shared),
+                         PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (value->shared == MAP_FAILED) {
+        free(value);
+        return NULL;
+    }
+    atomic_init(&value->shared->worker_progress_ms, 0U);
+    if (!atomic_is_lock_free(&value->shared->worker_progress_ms)) {
+        edge_log_write("error", "acquisition",
+                       "shared 32-bit worker state is not lock-free",
+                       "acquisition worker disabled");
+        edge_log_local_fault(NULL, NULL, 0U,
+                             EDGE_LOCAL_FAULT_CONFIG, 12U);
+        (void)munmap(value->shared, sizeof(*value->shared));
         free(value);
         return NULL;
     }
     for (size_t index = 0U; index < 4U; ++index) {
-        atomic_init(&value->command_clock_generations[index].generation, 1U);
-        if (!atomic_is_lock_free(&value->command_clock_generations[index].generation)) {
-            edge_log_write("error", "acquisition",
-                           "shared 32-bit command generations are not lock-free",
-                           "acquisition worker disabled");
-            edge_log_local_fault(NULL, NULL, 0U,
-                                 EDGE_LOCAL_FAULT_CONFIG, 12U);
-            (void)munmap(value->command_clock_generations,
-                         4U * sizeof(*value->command_clock_generations));
-            free(value);
-            return NULL;
-        }
+        atomic_init(&value->shared->command_clock_generations[index], 1U);
         value->cached_status[index] =
             (iot_edge_v1_DeviceStatusReport)iot_edge_v1_DeviceStatusReport_init_zero;
     }
@@ -1304,6 +1303,9 @@ static void dtu_supervise(edge_acquisition *acquisition, uint64_t now) {
         if (channel->pid == 0) {
             (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
             if (getppid() != parent) _exit(1);
+            (void)munmap(acquisition->shared, sizeof(*acquisition->shared));
+            acquisition->shared = NULL;
+            acquisition->worker_child = false;
             edge_process_close_inherited_fds(acquisition->worker_fd);
             dtu_report_context report = {acquisition, channel->platform_id};
             edge_dtu_run(&channel->config, worker_dtu_status, &report);
@@ -1332,15 +1334,11 @@ void edge_acq_worker_progress(edge_acquisition *acquisition) {
     if (acquisition == NULL || !acquisition->worker_child)
         return;
     const uint64_t now = monotonic_milliseconds();
-    if (now - acquisition->worker_progress_sent_ms < EDGE_ACQUISITION_PROGRESS_MS)
+    if (now == 0U || now - acquisition->worker_progress_sent_ms < EDGE_ACQUISITION_PROGRESS_MS)
         return;
-    edge_acquisition_message message;
-    acquisition_init_message(&message, EDGE_ACQUISITION_EVENT_PROGRESS, 0U);
-    message.report_token = now;
-    const size_t size = acquisition_message_size(0U);
-    if (send(acquisition->worker_fd, &message, size,
-             MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)size)
-        acquisition->worker_progress_sent_ms = now;
+    atomic_store_explicit(&acquisition->shared->worker_progress_ms, (uint32_t)now,
+                          memory_order_relaxed);
+    acquisition->worker_progress_sent_ms = now;
 }
 
 static void acquisition_worker(edge_acquisition *acquisition, int worker_fd) {
@@ -1409,6 +1407,7 @@ static void acquisition_worker(edge_acquisition *acquisition, int worker_fd) {
         size_t write_budget = 4U;
         size_t written_indices[4] = {0U};
         size_t written_count = 0U;
+        size_t deferred_writes = 0U; /* Bit mask of slots in written_indices. */
         size_t pending_writes = count_pending_writes(acquisition);
         for (size_t index = 0U; index < acquisition->device_count && !stop; ++index) {
             edge_acq_worker_progress(acquisition);
@@ -1450,6 +1449,12 @@ static void acquisition_worker(edge_acquisition *acquisition, int worker_fd) {
                  * writes in that order, independent of the next background-read index. */
                 if (write_budget != 0U) {
                     for (size_t candidate = 0U; candidate < acquisition->device_count; ++candidate) {
+                        bool deferred = false;
+                        for (size_t written = 0U; written < written_count; ++written)
+                            deferred |= written_indices[written] == candidate &&
+                                (deferred_writes & (1U << written)) != 0U;
+                        if (deferred)
+                            continue;
                         edge_acquisition_device *device = &acquisition->devices[candidate];
                         if (!device->sl651 && device->runtime.write_count != 0U &&
                             !serial_paused(device)) {
@@ -1461,7 +1466,9 @@ static void acquisition_worker(edge_acquisition *acquisition, int worker_fd) {
                 if (write_index < acquisition->device_count) {
                     edge_acquisition_device *write_device = &acquisition->devices[write_index];
                     if (publish_derived_expiry(write_device)) {
-                        edge_device_runtime_tick(&write_device->runtime, schedule_ms, current_ms());
+                        if (edge_device_runtime_tick(&write_device->runtime, schedule_ms,
+                                                     current_ms()) == EDGE_IO_DEFERRED)
+                            deferred_writes |= 1U << written_count;
                         --write_budget;
                         written_indices[written_count++] = write_index;
                     }
@@ -1526,6 +1533,12 @@ static bool start_worker(edge_acquisition *acquisition,
     for (size_t index = 0U; index < acquisition->platform_count; ++index)
         acquisition_status_local(acquisition, acquisition->platform_ids[index],
                                  &acquisition->cached_status[index]);
+    /* The prior worker is reaped before this mapping is reused. Seed the
+     * new generation before fork so the parent cannot overwrite its progress. */
+    acquisition->worker_last_progress_ms = monotonic_milliseconds();
+    acquisition->worker_progress_sent_ms = 0U;
+    atomic_store_explicit(&acquisition->shared->worker_progress_ms,
+                          (uint32_t)acquisition->worker_last_progress_ms, memory_order_relaxed);
     const pid_t child = fork();
     if (child < 0) {
         close(sockets[0]);
@@ -1549,8 +1562,6 @@ static bool start_worker(edge_acquisition *acquisition,
     }
     acquisition->worker_pid = child;
     acquisition->worker_fd = sockets[0];
-    acquisition->worker_last_progress_ms = monotonic_milliseconds();
-    acquisition->worker_progress_sent_ms = 0U;
     acquisition->worker_restart_at_ms = 0U;
     return true;
 }
@@ -1617,13 +1628,7 @@ void drain_worker(edge_acquisition *acquisition, uint64_t now_ms) {
             message.payload_size > sizeof(message.payload) ||
             acquisition_message_size(message.payload_size) != (size_t)size)
             continue;
-        if (message.type == EDGE_ACQUISITION_EVENT_PROGRESS && message.payload_size == 0U) {
-            /* Use production time, not drain time: queued events cannot renew a
-             * stopped worker, and DTU children never emit progress events. */
-            if (message.report_token <= now_ms &&
-                message.report_token > acquisition->worker_last_progress_ms)
-                acquisition->worker_last_progress_ms = message.report_token;
-        } else if (message.type == EDGE_ACQUISITION_EVENT_SAMPLE && message.payload_size == sizeof(message.payload.sample)) {
+        if (message.type == EDGE_ACQUISITION_EVENT_SAMPLE && message.payload_size == sizeof(message.payload.sample)) {
             if (acquisition->sample_callback)
                 acquisition->sample_callback(acquisition->callback_context, message.platform_id, &message.payload.sample);
         } else if (message.type == EDGE_ACQUISITION_EVENT_IO_QUIESCED && message.payload_size == 1U && message.report_token == acquisition->io_quiesce_token) {
@@ -1714,6 +1719,20 @@ void drain_worker(edge_acquisition *acquisition, uint64_t now_ms) {
                     acquisition->cached_status[index] = message.payload.status;
                     break;
                 }
+        }
+    }
+    if (acquisition->worker_pid > 0) {
+        const uint32_t published =
+            atomic_load_explicit(&acquisition->shared->worker_progress_ms, memory_order_relaxed);
+        if (published != (uint32_t)acquisition->worker_last_progress_ms) {
+            /* Expand the lock-free millisecond slot using the real clock
+             * after loading it, not the pre-drain scheduler timestamp. The
+             * 49-day wrap is far longer than the watchdog window; unchanged
+             * slots never renew a stalled worker, including at rollover. */
+            const uint64_t observed = monotonic_milliseconds();
+            const uint32_t age = (uint32_t)observed - published;
+            if (age <= observed && observed - age > acquisition->worker_last_progress_ms)
+                acquisition->worker_last_progress_ms = observed - age;
         }
     }
 }
@@ -1849,11 +1868,10 @@ bool edge_acquisition_command(edge_acquisition *acquisition,
 void edge_acquisition_invalidate_command_clock(
     edge_acquisition *acquisition, const uint8_t platform_id[16]) {
     const size_t index = command_clock_platform_index(acquisition, platform_id);
-    if (index == SIZE_MAX || acquisition->command_clock_generations == NULL)
+    if (index == SIZE_MAX || acquisition->shared == NULL)
         return;
     /* Zero is reserved: wrapping UINT32_MAX disables this mapping permanently. */
-    _Atomic uint32_t *generation =
-        &acquisition->command_clock_generations[index].generation;
+    _Atomic uint32_t *generation = &acquisition->shared->command_clock_generations[index];
     if (atomic_load_explicit(generation, memory_order_seq_cst) != 0U)
         (void)atomic_fetch_add_explicit(generation, 1U, memory_order_seq_cst);
 }
@@ -1901,9 +1919,7 @@ void edge_acquisition_destroy(edge_acquisition *acquisition) {
     edge_acquisition_stop(acquisition);
     free_devices(acquisition->devices, acquisition->device_count);
     free_links(acquisition->links, acquisition->link_count);
-    if (acquisition->command_clock_generations != NULL)
-        (void)munmap(acquisition->command_clock_generations,
-                     4U * sizeof(*acquisition->command_clock_generations));
+    (void)munmap(acquisition->shared, sizeof(*acquisition->shared));
     free(acquisition);
 }
 

@@ -31,6 +31,44 @@ typedef struct {
 
 static fixture *current_fixture;
 static uint8_t north_unit = 1U;
+static bool damage_gateway_listener, block_gateway_bind;
+static uint16_t fault_port;
+
+int __real_bind(int, const struct sockaddr *, socklen_t);
+int __real_accept4(int, struct sockaddr *, socklen_t *, int);
+
+int __wrap_bind(int fd, const struct sockaddr *address, socklen_t size) {
+    if (block_gateway_bind && size == sizeof(struct sockaddr_in) &&
+        address->sa_family == AF_INET &&
+        ntohs(((const struct sockaddr_in *)address)->sin_port) == fault_port) {
+        errno = EADDRINUSE;
+        return -1;
+    }
+    return __real_bind(fd, address, size);
+}
+
+int __wrap_accept4(int fd, struct sockaddr *address, socklen_t *size, int flags) {
+    if (damage_gateway_listener) {
+        struct sockaddr_in listening;
+        socklen_t length = sizeof(listening);
+        if (getsockname(fd, (struct sockaddr *)&listening, &length) == 0 &&
+            length == sizeof(listening) && listening.sin_family == AF_INET &&
+            ntohs(listening.sin_port) == fault_port) {
+            damage_gateway_listener = false;
+            errno = EBADF;
+            return -1;
+        }
+    }
+    return __real_accept4(fd, address, size, flags);
+}
+
+bool edge_network_gateway_resolve(const char *name, bool runtime, char device[33],
+                                  char *error, size_t error_size) {
+    (void)error; (void)error_size;
+    assert(runtime && !strcmp(name, "lan"));
+    strcpy(device, "lo");
+    return true;
+}
 
 static uint16_t word(const uint8_t *bytes) {
     return (uint16_t)((uint16_t)bytes[0] << 8U | bytes[1]);
@@ -754,7 +792,44 @@ static void verify_scaled_write_readback(void) {
     teardown(&test);
 }
 
+static void verify_same_interface_event_preserves_recovery(void) {
+    fixture test;
+    setup(&test, false, false, false, false, 1.0);
+    test.app->config_storage.modbus_gateway = true;
+    test.app->config_storage.modbus_gateway_port = test.gateway_port;
+    strcpy(test.app->config_storage.modbus_gateway_interface, "lan");
+    strcpy(test.app->gateway_device, "lo");
+    test.app->config = &test.app->config_storage;
+    const int existing = connect_north(&test);
+    const uint16_t expected[] = {7U};
+    expect_read(&test, existing, 1U, 0U, 1U, expected);
+
+    fault_port = test.gateway_port;
+    damage_gateway_listener = true;
+    const int trigger = connect_north(&test);
+    const uint64_t until = monotonic_ms() + 2000U;
+    while (damage_gateway_listener && monotonic_ms() < until)
+        step(&test);
+    assert(!damage_gateway_listener && !edge_modbus_gateway_listening(test.app->gateway_server));
+    close(trigger);
+
+    block_gateway_bind = true;
+    edge_ws_gateway_network_changed(test.app, true);
+    expect_read(&test, existing, 2U, 0U, 1U, expected);
+    block_gateway_bind = false;
+    const uint64_t retry_until = monotonic_ms() + 2000U;
+    while (!edge_modbus_gateway_listening(test.app->gateway_server) && monotonic_ms() < retry_until)
+        step(&test);
+    assert(edge_modbus_gateway_listening(test.app->gateway_server));
+    const int reopened = connect_north(&test);
+    expect_read(&test, reopened, 3U, 0U, 1U, expected);
+    close(reopened);
+    close(existing);
+    teardown(&test);
+}
+
 int main(void) {
+    verify_same_interface_event_preserves_recovery();
     verify_derived_gateway(false);
     verify_derived_gateway(true);
     verify_derived_external_io();

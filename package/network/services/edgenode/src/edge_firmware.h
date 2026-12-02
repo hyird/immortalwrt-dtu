@@ -27,10 +27,13 @@ bool edge_firmware_chunk_request(const uint8_t platform_id[16],
                                  bool force);
 bool edge_firmware_receiving(const uint8_t platform_id[16]);
 
-/* Returns and removes the latest child-process status for this platform. */
+/* Claims the latest status for retry until the caller acknowledges it. */
 bool edge_firmware_read_status(const uint8_t platform_id[16],
                                iot_edge_v1_FirmwareUpdateResult *result);
+void edge_firmware_ack_status(const uint8_t platform_id[16]);
 bool edge_firmware_active(void);
+/* Cross-process probe: never consults or expires the local transfer. */
+bool edge_firmware_lock_active(void);
 bool edge_firmware_has_status(const uint8_t platform_id[16]);
 void edge_firmware_clear_traffic_flush(void);
 void edge_firmware_mark_traffic_flushed(void);

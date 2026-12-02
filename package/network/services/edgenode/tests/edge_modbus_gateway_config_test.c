@@ -10,14 +10,29 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <uci.h>
 
 static char directory[] = "/tmp/edge-gateway-config-XXXXXX";
 static char savedir[256];
-static bool fail_pending, corrupt_backup, fail_restore_commit, restoring;
-static int detach_result = -1, reload_result;
+static bool fail_pending, corrupt_backup, restoring;
+static unsigned restore_commit_failures, restore_reload_failures, restore_attempts, sleeps;
+static int detach_result = -1, apply_reload_result;
+static uint64_t now_ms;
+
+enum { PAUSE_RELOAD = 1, PAUSE_WINDOW = 2, PAUSE_RESTORE = 4 };
+static unsigned pause_stages;
+static int event_read = -1, event_write, resume_read, resume_write;
+
+static void checkpoint(unsigned stage, char name) {
+    if (!(pause_stages & stage))
+        return;
+    char resume;
+    assert(write(event_write, &name, 1) == 1);
+    assert(read(resume_read, &resume, 1) == 1);
+}
 
 static const char *sandbox_path(const char *path, char output[512]) {
     const char *prefix = "/tmp/edgenode/";
@@ -49,8 +64,12 @@ int __wrap_open(const char *path, int flags, ...) {
 FILE *__real_fopen(const char *path, const char *mode);
 FILE *__wrap_fopen(const char *path, const char *mode) {
     char mapped[512];
-    if (!strcmp(path, "/tmp/edgenode/network.backup") && !strcmp(mode, "r"))
+    if (!strcmp(path, "/tmp/edgenode/network.backup") && !strcmp(mode, "r")) {
         restoring = true;
+        assert(restore_attempts < 8U);
+        if (restore_attempts++ == 0U)
+            checkpoint(PAUSE_RESTORE, 'R');
+    }
     if (corrupt_backup && !strcmp(path, "/tmp/edgenode/network.backup") &&
         !strcmp(mode, "r")) {
         snprintf(mapped, sizeof(mapped), "%s/malformed-backup", directory);
@@ -78,12 +97,37 @@ int __wrap_edge_process_run(const char *const argv[], int input, int output) {
     snprintf(path, sizeof(path), "%s/reloads", directory);
     FILE *file = __real_fopen(path, "a");
     assert(file && fputc('R', file) == 'R' && !fclose(file));
-    return reload_result;
+    if (!restoring) {
+        checkpoint(PAUSE_RELOAD, 'A');
+        if (pause_stages & PAUSE_RELOAD)
+            now_ms += 35000U;
+        return apply_reload_result;
+    }
+    if (restore_reload_failures != 0U) {
+        --restore_reload_failures;
+        return 7;
+    }
+    return 0;
 }
 
 int __wrap_edge_process_detach(void) { return detach_result; }
-void __wrap_edge_process_close_inherited_fds(int keep) { assert(keep == -1); }
-unsigned __wrap_sleep(unsigned seconds) { assert(seconds == 1U); return 0; }
+void __wrap_edge_process_close_inherited_fds(int keep) { (void)keep; }
+unsigned __wrap_sleep(unsigned seconds) {
+    assert(seconds == 1U);
+    if (++sleeps == 2U)
+        checkpoint(PAUSE_WINDOW, 'C');
+    now_ms += seconds * 1000U;
+    return 0;
+}
+
+int __real_clock_gettime(clockid_t clock, struct timespec *time);
+int __wrap_clock_gettime(clockid_t clock, struct timespec *time) {
+    if (clock != CLOCK_MONOTONIC)
+        return __real_clock_gettime(clock, time);
+    time->tv_sec = now_ms / 1000U;
+    time->tv_nsec = (now_ms % 1000U) * 1000000U;
+    return 0;
+}
 
 /* Link-time wrapping changes only the test's real libuci configuration root.
  * Production keeps its normal /etc/config path and has no test switches. */
@@ -102,7 +146,8 @@ struct uci_context *__wrap_uci_alloc_context(void) {
             free(entry);
         }
         assert(uci_set_savedir(context, savedir) == UCI_OK);
-        if (fail_restore_commit && restoring) {
+        if (restore_commit_failures && restoring) {
+            --restore_commit_failures;
             char missing[512];
             snprintf(missing, sizeof(missing), "%s/missing", directory);
             assert(uci_set_confdir(context, missing) == UCI_OK);
@@ -151,6 +196,16 @@ static bool fixture_exists(const char *name) {
     return access(path, F_OK) == 0;
 }
 
+static void expect_backup(const char *expected) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/network.backup", directory);
+    FILE *file = fopen(path, "r");
+    assert(file);
+    for (const char *next = expected; *next; ++next)
+        assert(fgetc(file) == (unsigned char)*next);
+    assert(fgetc(file) == EOF && !ferror(file) && !fclose(file));
+}
+
 static unsigned reload_count(void) {
     char path[512];
     snprintf(path, sizeof(path), "%s/reloads", directory);
@@ -165,11 +220,14 @@ static unsigned reload_count(void) {
 }
 
 static void reset_network(void) {
-    fail_pending = corrupt_backup = fail_restore_commit = restoring = false;
+    fail_pending = corrupt_backup = restoring = false;
+    restore_commit_failures = restore_reload_failures = restore_attempts = sleeps = 0U;
+    now_ms = 1000U;
     detach_result = -1;
-    reload_result = 0;
-    const char *files[] = {"network.backup", "network.pending", "network.confirmed",
-        "network.rolled-back", "reloads", "delta/network", "malformed-backup"};
+    apply_reload_result = 0;
+    const char *files[] = {"network.backup", "network.pending",
+        "network.rolled-back", "network.rollback-failed", "reloads", "delta/network",
+        "malformed-backup"};
     char path[512];
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
         snprintf(path, sizeof(path), "%s/%s", directory, files[i]);
@@ -206,23 +264,129 @@ static void prepare_network(const iot_edge_v1_NetworkConfigRequest *request) {
     assert(fixture_exists("network.backup"));
 }
 
-static void timeout_worker(const uint8_t platform[16], const uint8_t request[16],
-                           int expected_status) {
-    detach_result = 0;
+static pid_t start_worker(const uint8_t platform[16], const uint8_t request[16],
+                          unsigned stages) {
+    int events[2], resume[2];
+    if (stages)
+        assert(!pipe(events) && !pipe(resume));
     const pid_t worker = fork();
     assert(worker >= 0);
     if (!worker) {
+        if (stages) {
+            assert(!close(events[0]) && !close(resume[1]));
+            event_write = events[1];
+            resume_read = resume[0];
+            pause_stages = stages;
+        }
+        detach_result = 0;
         (void)edge_network_activate(30U, platform, request);
         _exit(99);
     }
+    if (stages) {
+        assert(!close(events[1]) && !close(resume[0]));
+        event_read = events[0];
+        resume_write = resume[1];
+    }
+    return worker;
+}
+
+static void expect_checkpoint(char expected) {
+    char actual;
+    assert(read(event_read, &actual, 1) == 1 && actual == expected);
+}
+
+static void resume_worker(void) {
+    assert(write(resume_write, "G", 1) == 1);
+}
+
+static void finish_worker(pid_t worker, int expected_status) {
     int status = 0;
     assert(waitpid(worker, &status, 0) == worker);
     assert(WIFEXITED(status) && WEXITSTATUS(status) == expected_status);
+    if (event_read >= 0) {
+        assert(!close(event_read) && !close(resume_write));
+        event_read = -1;
+    }
+}
+
+static void expect_rollback(const uint8_t platform[16], const uint8_t request[16],
+                            bool expected_restored) {
+    uint8_t owner[16], id[16];
+    bool restored;
+    assert(edge_network_take_rollback(owner, id, &restored));
+    assert(!memcmp(owner, platform, 16U) && !memcmp(id, request, 16U));
+    assert(restored == expected_restored);
+    assert(!edge_network_take_rollback(owner, id, &restored));
+}
+
+static void network_confirmation_checks(iot_edge_v1_NetworkConfigRequest request,
+                                        const char *baseline) {
+    const uint8_t owner[16] = {1, 2, 3};
+    const uint8_t unrelated[16] = {1, 2, 4};
+    uint8_t prior_request[16], id[16];
+    bool restored;
+
+    reset_network();
+    prepare_network(&request);
+    char *staged = network_snapshot();
+    pid_t worker = start_worker(owner, request.request_id.bytes, PAUSE_RELOAD | PAUSE_WINDOW);
+    expect_checkpoint('A');
+    assert(edge_network_pending());
+    assert(!edge_network_probe_ready(owner, id));
+    assert(!edge_network_confirm(owner, request.request_id.bytes));
+    now_ms += 35000U; /* The apply reload has already outlasted the confirmation window. */
+    assert(!edge_network_probe_ready(owner, id));
+    resume_worker();
+    expect_checkpoint('C');
+    assert(!edge_network_probe_ready(unrelated, id));
+    assert(!edge_network_confirm(unrelated, request.request_id.bytes));
+    assert(edge_network_probe_ready(owner, id));
+    assert(!memcmp(id, request.request_id.bytes, sizeof(id)));
+    assert(edge_network_confirm(owner, id));
+    assert(!edge_network_probe_ready(owner, id) && !edge_network_confirm(owner, id));
+    resume_worker();
+    finish_worker(worker, 0);
+    expect_network(staged);
+    free(staged);
+    assert(reload_count() == 1U && !edge_network_pending());
+    assert(!fixture_exists("network.backup") &&
+           !edge_network_take_rollback(id, prior_request, &restored));
+
+    reset_network();
+    memcpy(prior_request, request.request_id.bytes, sizeof(prior_request));
+    ++request.request_id.bytes[0];
+    prepare_network(&request);
+    worker = start_worker(owner, request.request_id.bytes, PAUSE_WINDOW);
+    expect_checkpoint('C');
+    assert(edge_network_probe_ready(owner, id));
+    assert(!edge_network_confirm(owner, prior_request));
+    /* Confirmation must close at the deadline even if the worker has not
+     * yet woken up to begin restoring. */
+    now_ms += 31000U;
+    assert(!edge_network_probe_ready(owner, id));
+    assert(!edge_network_confirm(owner, request.request_id.bytes));
+    resume_worker();
+    finish_worker(worker, 0);
+    expect_network(baseline);
+    expect_rollback(owner, request.request_id.bytes, true);
+
+    reset_network();
+    prepare_network(&request);
+    apply_reload_result = 7;
+    worker = start_worker(owner, request.request_id.bytes, PAUSE_WINDOW | PAUSE_RESTORE);
+    expect_checkpoint('R'); /* A failed apply must never wait for a pong. */
+    assert(edge_network_pending());
+    assert(!edge_network_probe_ready(owner, id));
+    assert(!edge_network_confirm(owner, request.request_id.bytes));
+    resume_worker();
+    finish_worker(worker, 0);
+    expect_network(baseline);
+    assert(reload_count() == 2U && !edge_network_pending());
+    expect_rollback(owner, request.request_id.bytes, true);
 }
 
 static void network_rollback_checks(void) {
     const uint8_t platform[16] = {1, 2, 3};
-    uint8_t owner[16], request_id[16];
     char error[257] = {0};
     iot_edge_v1_NetworkConfigRequest request = network_request();
     reset_network();
@@ -235,10 +399,10 @@ static void network_rollback_checks(void) {
     for (unsigned failure = 0; failure < 3U; ++failure) {
         reset_network();
         corrupt_backup = failure == 0U;
-        fail_restore_commit = failure == 1U;
-        reload_result = failure == 2U ? 7 : 0;
+        restore_commit_failures = failure == 1U ? 100U : 0U;
+        restore_reload_failures = failure == 2U ? 100U : 0U;
         assert(!edge_network_prepare(&request, "protected-test", error, sizeof(error)));
-        fail_restore_commit = false;
+        restore_commit_failures = 0U;
         assert(strstr(error, "rollback failed") && fixture_exists("network.backup"));
         assert(reload_count() == (failure == 2U ? 1U : 0U));
         corrupt_backup = false;
@@ -257,8 +421,8 @@ static void network_rollback_checks(void) {
         assert(!edge_network_activate(30U, platform, request.request_id.bytes));
         expect_network(baseline);
         assert(reload_count() == 1U && !edge_network_pending());
-        assert(!fixture_exists("network.backup") &&
-               !edge_network_take_rollback(owner, request_id));
+        assert(!fixture_exists("network.backup"));
+        expect_rollback(platform, request.request_id.bytes, true);
     }
     /* Import, actual libuci commit I/O, and reload failures retain recovery
      * material and never claim a successful rollback. */
@@ -268,41 +432,45 @@ static void network_rollback_checks(void) {
             prepare_network(&request);
             fail_pending = pending_failure != 0U;
             corrupt_backup = failure == 0U;
-            fail_restore_commit = failure == 1U;
-            reload_result = failure == 2U ? 7 : 0;
+            restore_commit_failures = failure == 1U ? 100U : 0U;
+            restore_reload_failures = failure == 2U ? 100U : 0U;
             assert(!edge_network_activate(30U, platform, request.request_id.bytes));
-            fail_restore_commit = false;
-            assert(fixture_exists("network.backup"));
+            assert(!edge_network_pending());
             assert(reload_count() == (failure == 2U ? 1U : 0U));
-            assert(edge_network_pending() == !pending_failure);
-            assert(!edge_network_take_rollback(owner, request_id));
+            expect_rollback(platform, request.request_id.bytes, false);
             assert(!edge_network_prepare(&request, "protected-test", error, sizeof(error)));
+            assert(strstr(error, "requires recovery"));
+            expect_backup(baseline);
         }
     }
-    reset_network();
-    prepare_network(&request);
-    timeout_worker(platform, request.request_id.bytes, 0);
-    expect_network(baseline);
-    assert(reload_count() == 2U && !edge_network_pending());
-    assert(!fixture_exists("network.backup"));
-    assert(edge_network_take_rollback(owner, request_id));
-    assert(!memcmp(owner, platform, 16U) &&
-           !memcmp(request_id, request.request_id.bytes, 16U));
-    assert(!edge_network_take_rollback(owner, request_id));
+    for (unsigned failure = 0; failure < 3U; ++failure) {
+        reset_network();
+        prepare_network(&request);
+        restore_commit_failures = failure == 1U ? 1U : 0U;
+        restore_reload_failures = failure == 2U ? 1U : 0U;
+        finish_worker(start_worker(platform, request.request_id.bytes, 0U), 0);
+        expect_network(baseline);
+        assert(reload_count() == (failure == 2U ? 3U : 2U) && !edge_network_pending());
+        assert(!fixture_exists("network.backup"));
+        expect_rollback(platform, request.request_id.bytes, true);
+    }
     for (unsigned failure = 0; failure < 3U; ++failure) {
         reset_network();
         prepare_network(&request);
         corrupt_backup = failure == 0U;
-        fail_restore_commit = failure == 1U;
-        reload_result = failure == 2U ? 7 : 0;
-        timeout_worker(platform, request.request_id.bytes, 1);
-        fail_restore_commit = false;
-        assert(edge_network_pending() && fixture_exists("network.backup"));
-        assert(reload_count() == (failure == 2U ? 2U : 1U));
-        assert(!edge_network_take_rollback(owner, request_id));
+        restore_commit_failures = failure == 1U ? 100U : 0U;
+        restore_reload_failures = failure == 2U ? 100U : 0U;
+        finish_worker(start_worker(platform, request.request_id.bytes, 0U), 1);
+        assert(!edge_network_pending());
+        assert(failure == 2U ? reload_count() > 2U : reload_count() == 1U);
+        expect_rollback(platform, request.request_id.bytes, false);
+        assert(!edge_network_prepare(&request, "protected-test", error, sizeof(error)));
+        assert(strstr(error, "requires recovery"));
+        expect_backup(baseline);
         if (failure == 2U)
             expect_network(baseline);
     }
+    network_confirmation_checks(request, baseline);
     reset_network();
     char path[512];
     snprintf(path, sizeof(path), "%s/malformed-backup", directory);

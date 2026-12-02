@@ -27,6 +27,7 @@ typedef enum {
     EDGE_IO_OFFLINE,
     EDGE_IO_PROTOCOL_ERROR,
     EDGE_IO_COMMAND_START_EXPIRED,
+    EDGE_IO_DEFERRED, /* The next exchange was not sent; retry on another turn. */
 } edge_io_result;
 
 typedef enum {
@@ -101,6 +102,8 @@ typedef struct {
     edge_io_result (*connect)(void *context);
     edge_io_result (*handshake)(void *context);
     edge_io_result (*read)(void *context, edge_device_sample *sample);
+    /* If readback was deferred after acknowledgement, write_readback_pending
+     * is set on reentry and the driver must perform only the readback. */
     edge_io_result (*write_readback)(void *context, const edge_write_command *command,
                                      edge_device_sample *actual);
     uint64_t (*monotonic_ms)(void *context);
@@ -131,6 +134,7 @@ typedef struct {
     bool debug_read;
     bool silent_background_read;
     bool initial_report_pending;
+    bool read_deferred;
     bool has_sample;
     edge_device_sample latest;
     edge_write_command writes[EDGE_DEVICE_WRITE_QUEUE];
@@ -141,6 +145,7 @@ typedef struct {
     uint8_t write_count;
     bool southbound_write_started;
     bool write_ack_received;
+    bool write_readback_pending;
     edge_device_driver driver;
     void *driver_context;
 } edge_device_runtime;
@@ -165,7 +170,7 @@ void edge_device_runtime_expire_write(edge_device_runtime *runtime, uint64_t now
 void edge_device_runtime_reject_write(edge_device_runtime *runtime);
 
 /* Call at least once per second. Slow calls never trigger a catch-up burst. */
-void edge_device_runtime_tick(edge_device_runtime *runtime, uint64_t schedule_ms,
-                              int64_t observed_at_ms);
+edge_io_result edge_device_runtime_tick(edge_device_runtime *runtime, uint64_t schedule_ms,
+                                       int64_t observed_at_ms);
 
 void edge_device_runtime_close(edge_device_runtime *runtime);

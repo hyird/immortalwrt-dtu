@@ -1010,18 +1010,15 @@ static void send_pong(edge_ws_session *session, const iot_edge_v1_Envelope *inpu
     send_envelope(session, output);
 }
 
-static void send_firmware_result(edge_ws_session *session, const uint8_t request_id[16],
-                                  iot_edge_v1_FirmwareUpdateState state,
-                                  const char *message, uint64_t downloaded_bytes,
-                                  uint64_t total_bytes, uint32_t progress_percent) {
-    if (state == iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED)
-        edge_log_local_fault(session->config->id, NULL, 0U,
-                             EDGE_LOCAL_FAULT_FIRMWARE, 1U);
+static bool send_firmware_result(edge_ws_session *session, const uint8_t request_id[16],
+                                 iot_edge_v1_FirmwareUpdateState state,
+                                 const char *message, uint64_t downloaded_bytes,
+                                 uint64_t total_bytes, uint32_t progress_percent) {
     iot_edge_v1_Envelope *output = &session->app->envelope;
     if (!init_envelope(session, output)) {
         edge_log_local_fault(session->config->id, NULL, 0U,
                              EDGE_LOCAL_FAULT_FIRMWARE, 2U);
-        return;
+        return false;
     }
     output->which_payload = iot_edge_v1_Envelope_firmware_update_result_tag;
     edge_protocol_set_bytes(&output->payload.firmware_update_result.request_id,
@@ -1033,9 +1030,15 @@ static void send_firmware_result(edge_ws_session *session, const uint8_t request
     output->payload.firmware_update_result.downloaded_bytes = downloaded_bytes;
     output->payload.firmware_update_result.total_bytes = total_bytes;
     output->payload.firmware_update_result.progress_percent = progress_percent;
-    if (!send_envelope(session, output))
+    if (!send_envelope(session, output)) {
         edge_log_local_fault(session->config->id, NULL, 0U,
                              EDGE_LOCAL_FAULT_FIRMWARE, 3U);
+        return false;
+    }
+    if (state == iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED)
+        edge_log_local_fault(session->config->id, NULL, 0U,
+                             EDGE_LOCAL_FAULT_FIRMWARE, 1U);
+    return true;
 }
 
 static bool send_firmware_chunk_request(edge_ws_session *session, bool force) {
@@ -1147,25 +1150,36 @@ static void broadcast_network_state(edge_ws_app *app) {
     }
 }
 
+static void arm_network_probe(edge_ws_session *session) {
+    session->network_probe_nonce = 0U;
+    ev_timer_stop(session->app->loop, &session->network_timer);
+    ev_timer_set(&session->network_timer, 0., 1.);
+    ev_timer_start(session->app->loop, &session->network_timer);
+}
+
 static void confirm_network_for_session(edge_ws_session *session) {
-    uint8_t request_id[16];
+    const uint8_t *request_id = session->network_probe_request_id;
     if (!edge_network_confirm(session->config->id, request_id))
         return;
+    session->network_probe_nonce = 0U;
+    ev_timer_stop(session->app->loop, &session->network_timer);
     broadcast_network_result(session->app, request_id, true, false,
                              "network configuration confirmed");
     broadcast_network_state(session->app);
 }
 
-static void report_network_rollback(edge_ws_app *app) {
+static bool report_network_rollback(edge_ws_app *app, const uint8_t *expected_id) {
     uint8_t owner_platform_id[16];
     uint8_t request_id[16];
-    if (!edge_network_take_rollback(owner_platform_id, request_id))
-        return;
+    bool restored;
+    if (!edge_network_take_rollback(owner_platform_id, request_id, &restored))
+        return false;
     (void)owner_platform_id;
-    broadcast_network_result(
-        app, request_id, false, true,
-        "network configuration rolled back after reconnect timeout");
+    broadcast_network_result(app, request_id, false, restored,
+        restored ? "network configuration rolled back"
+                 : "network rollback failed; backup retained for recovery");
     broadcast_network_state(app);
+    return expected_id != NULL && memcmp(expected_id, request_id, sizeof(request_id)) == 0;
 }
 
 static void handle_network_config(edge_ws_session *session,
@@ -1185,11 +1199,16 @@ static void handle_network_config(edge_ws_session *session,
                                        message, sizeof(message));
     /* UCI is already committed: stop serving a removed/reassigned identity
      * before the asynchronous network reload begins. */
-    if (success) gateway_network_changed(session->app, session->app->gateway_network_available);
+    if (success) {
+        (void)report_network_rollback(session->app, NULL);
+        gateway_network_changed(session->app, session->app->gateway_network_available);
+    }
+    bool reported_rollback = false;
     if (success &&
         !edge_network_activate(request->rollback_timeout_sec,
                                session->config->id, request_id)) {
         success = false;
+        reported_rollback = report_network_rollback(session->app, request_id);
         safe_copy(message, sizeof(message),
                   "could not activate network rollback watchdog");
     }
@@ -1198,15 +1217,12 @@ static void handle_network_config(edge_ws_session *session,
                   "network configuration saved locally and is being applied");
     if (success)
         broadcast_network_result(session->app, request_id, true, false, message);
-    else
+    else if (!reported_rollback)
         send_network_result(session, request_id, false, false, message);
     log_uuid_task(session, "network-config", request_id,
                   success ? "accepted" : "rejected", message);
-    if (success) {
-        ev_timer_stop(session->app->loop, &session->network_timer);
-        ev_timer_set(&session->network_timer, 2.0, 0.0);
-        ev_timer_start(session->app->loop, &session->network_timer);
-    }
+    if (success)
+        arm_network_probe(session);
 }
 
 static bool send_status_report(edge_ws_session *session) {
@@ -1263,7 +1279,7 @@ static bool send_status_report(edge_ws_session *session) {
     }
     session->last_report_ms = monotonic_ms();
     send_outbox_window(session);
-    report_network_rollback(session->app);
+    (void)report_network_rollback(session->app, NULL);
     return true;
 }
 
@@ -1384,8 +1400,9 @@ static void dispatch_platform_message(edge_ws_session *session,
         send_capability_report(session, true);
         (void)send_io_status(session);
         send_device_status(session, true);
-        confirm_network_for_session(session);
-        report_network_rollback(session->app);
+        if (edge_network_pending())
+            arm_network_probe(session);
+        (void)report_network_rollback(session->app, NULL);
         for (size_t i = 0; i < session->dtu_status_count; ++i) session->dtu_status_dirty[i] = true;
         send_dtu_status(session);
         send_outbox_window(session);
@@ -1469,10 +1486,8 @@ static void dispatch_platform_message(edge_ws_session *session,
         break;
     case iot_edge_v1_Envelope_pong_tag:
         if (session->network_probe_nonce != 0U &&
-            envelope->payload.pong.nonce == session->network_probe_nonce) {
-            session->network_probe_nonce = 0U;
+            envelope->payload.pong.nonce == session->network_probe_nonce)
             confirm_network_for_session(session);
-        }
         break;
     case iot_edge_v1_Envelope_network_config_request_tag:
         if (session->enrolled)
@@ -1640,11 +1655,12 @@ static void firmware_timer(struct ev_loop *loop, struct ev_timer *timer, int eve
     iot_edge_v1_FirmwareUpdateResult result = iot_edge_v1_FirmwareUpdateResult_init_zero;
     if (!edge_firmware_read_status(session->config->id, &result)) {
         if (session->firmware_operation_active && !edge_firmware_active()) {
-            send_firmware_result(
-                session, session->firmware_request_id,
-                iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED,
-                "firmware worker exited unexpectedly", 0U,
-                session->firmware_total_bytes, 0U);
+            if (!send_firmware_result(
+                    session, session->firmware_request_id,
+                    iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED,
+                    "firmware worker exited unexpectedly", 0U,
+                    session->firmware_total_bytes, 0U))
+                return;
             log_uuid_task(session, "firmware-update",
                           session->firmware_request_id, "failed",
                           "firmware worker exited unexpectedly");
@@ -1663,9 +1679,11 @@ static void firmware_timer(struct ev_loop *loop, struct ev_timer *timer, int eve
     const iot_edge_v1_FirmwareUpdateState state = result.state;
     char message[257];
     safe_copy(message, sizeof(message), result.message);
-    send_firmware_result(session, request_id, state, message,
-                         result.downloaded_bytes, result.total_bytes,
-                         result.progress_percent);
+    if (!send_firmware_result(session, request_id, state, message,
+                              result.downloaded_bytes, result.total_bytes,
+                              result.progress_percent))
+        return;
+    edge_firmware_ack_status(session->config->id);
     char summary[160];
     snprintf(summary, sizeof(summary), "progress=%u bytes=%" PRIu64 "/%" PRIu64
              " message=%.80s", result.progress_percent, result.downloaded_bytes,
@@ -1679,22 +1697,33 @@ static void firmware_timer(struct ev_loop *loop, struct ev_timer *timer, int eve
 }
 
 static void network_timer(struct ev_loop *loop, struct ev_timer *timer, int events) {
-    (void)loop;
     (void)events;
     edge_ws_session *session = session_from_network(timer);
-    ev_timer_stop(session->app->loop, &session->network_timer);
-    if (!session->websocket_open || !session->enrolled)
+    if (!session->websocket_open || !session->enrolled) {
+        session->network_probe_nonce = 0U;
+        ev_timer_stop(loop, timer);
+        return;
+    }
+    if (!edge_network_pending()) {
+        session->network_probe_nonce = 0U;
+        ev_timer_stop(loop, timer);
+        (void)report_network_rollback(session->app, NULL);
+        return;
+    }
+    uint8_t request_id[16];
+    if (!edge_network_probe_ready(session->config->id, request_id))
         return;
     iot_edge_v1_Envelope *envelope = &session->app->envelope;
     if (!init_envelope(session, envelope))
         return;
     envelope->which_payload = iot_edge_v1_Envelope_ping_tag;
-    const int64_t timestamp = now_ms();
-    session->network_probe_nonce =
-        timestamp > 0 ? (uint64_t)timestamp : session->sequence;
+    if (session->network_probe_nonce == 0U ||
+        memcmp(session->network_probe_request_id, request_id, sizeof(request_id)) != 0) {
+        session->network_probe_nonce = session->sequence;
+        memcpy(session->network_probe_request_id, request_id, sizeof(request_id));
+    }
     envelope->payload.ping.nonce = session->network_probe_nonce;
-    if (!send_envelope(session, envelope))
-        session->network_probe_nonce = 0U;
+    (void)send_envelope(session, envelope);
 }
 
 static void reload_timer(struct ev_loop *loop, struct ev_timer *timer, int events) {

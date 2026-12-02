@@ -39,10 +39,12 @@ bool edge_network_activate(uint32_t rollback_timeout_sec,
                            const uint8_t platform_id[16],
                            const uint8_t request_id[16]);
 
-/* Only the platform that started the pending change can confirm it. */
-bool edge_network_confirm(const uint8_t platform_id[16],
-                          uint8_t request_id[16]);
+/* The initiating platform can probe only after reload successfully completes. */
+bool edge_network_probe_ready(const uint8_t platform_id[16], uint8_t request_id[16]);
 
-/* Returns the owner and request once after the watchdog restored the backup. */
+/* Confirm only the transaction identified by the corresponding probe. */
+bool edge_network_confirm(const uint8_t platform_id[16], const uint8_t request_id[16]);
+
+/* Returns one terminal watchdog outcome; false in *restored means backup retained. */
 bool edge_network_take_rollback(uint8_t platform_id[16],
-                                uint8_t request_id[16]);
+                                uint8_t request_id[16], bool *restored);

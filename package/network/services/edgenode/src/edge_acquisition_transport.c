@@ -19,6 +19,8 @@ void device_detail(const edge_acquisition_device *device, const char *operation,
 
 void log_io_result(edge_acquisition_device *device, edge_io_result result,
                    const char *operation) {
+    if (result == EDGE_IO_DEFERRED)
+        return;
     const int64_t now = current_ms();
     const unsigned stage = !strcmp(operation, "connect") ? 1U :
         !strcmp(operation, "s7-cotp") ? 2U :
@@ -258,6 +260,10 @@ void debug_acquisition_state(edge_acquisition_device *device, const char *state)
 }
 
 void finish_debug_acquisition(edge_acquisition_device *device, edge_io_result result) {
+    if (result == EDGE_IO_DEFERRED) {
+        debug_acquisition_state(device, "deferred");
+        return;
+    }
     bool partial = false;
     for (size_t index = 0; index < device->point_count; ++index) partial |= device->points[index].valid;
     debug_acquisition_state(device, result == EDGE_IO_OK ? "success" : partial ? "partial" : "failed");
@@ -761,22 +767,18 @@ static bool modbus_tcp_response_matches_request(const uint8_t *request,
            response[7] == (uint8_t)(expected_function | 0x80U);
 }
 
-bool exchange_with_receive_timeout(edge_acquisition_device *device,
-                                   const uint8_t *request, size_t request_size,
-                                   uint8_t *response, size_t capacity,
-                                   size_t *response_size,
-                                   bool *receive_timed_out) {
+edge_io_result exchange(edge_acquisition_device *device,
+                        const uint8_t *request, size_t request_size,
+                        uint8_t *response, size_t capacity, size_t *response_size) {
     /* Reaching another protocol-exchange boundary is real worker progress,
      * including during a many-point scan longer than the watchdog window. */
     edge_acq_worker_progress(device->owner);
-    if (receive_timed_out != NULL)
-        *receive_timed_out = false;
     if (device->endpoint->transport == iot_edge_v1_Transport_TRANSPORT_ETHERNET &&
         tcp_socket_is_broken(device->link->fd)) {
         close_fd(&device->link->fd);
         copy_text(device->last_error, sizeof(device->last_error),
                   "TCP peer disconnected before request");
-        return false;
+        return EDGE_IO_OFFLINE;
     }
     if (device->endpoint->transport == iot_edge_v1_Transport_TRANSPORT_SERIAL) {
         (void)tcflush(device->link->fd, TCIFLUSH);
@@ -788,7 +790,7 @@ bool exchange_with_receive_timeout(edge_acquisition_device *device,
         size_t drained = 0U;
         for (;;) {
             if (command_start_expired(device))
-                return false;
+                return EDGE_IO_COMMAND_START_EXPIRED;
             int available = 0;
             if (ioctl(device->link->fd, FIONREAD, &available) != 0 ||
                 available < (int)heartbeat_size)
@@ -804,11 +806,8 @@ bool exchange_with_receive_timeout(edge_acquisition_device *device,
              * the stream. Leaving whole frames queued preserves framing and
              * never reinterprets a heartbeat as a business response. */
             if (drained >= EDGE_TCP_HEARTBEAT_DRAIN_FRAMES ||
-                monotonic_milliseconds() - drain_started >= EDGE_TCP_HEARTBEAT_DRAIN_MS) {
-                copy_text(device->last_error, sizeof(device->last_error),
-                          "TCP heartbeat drain budget exhausted");
-                return false;
-            }
+                monotonic_milliseconds() - drain_started >= EDGE_TCP_HEARTBEAT_DRAIN_MS)
+                return EDGE_IO_DEFERRED;
             if (!read_exact(device, heartbeat, heartbeat_size))
                 break;
             ++drained;
@@ -817,7 +816,7 @@ bool exchange_with_receive_timeout(edge_acquisition_device *device,
     uint8_t sanitized[EDGE_INDUSTRIAL_MAX_FRAME];
     const uint8_t *logged_request = request;
     if (device->config->protocol == iot_edge_v1_Protocol_PROTOCOL_DLT645) {
-        if (request_size > sizeof(sanitized)) return false;
+        if (request_size > sizeof(sanitized)) return EDGE_IO_PROTOCOL_ERROR;
         memcpy(sanitized, request, request_size);
         edge_industrial_redact(device->config->protocol, sanitized, request_size);
         logged_request = sanitized;
@@ -825,22 +824,25 @@ bool exchange_with_receive_timeout(edge_acquisition_device *device,
     debug_request_begin(device, logged_request, request_size);
     if (!write_all(device, request, request_size)) {
         debug_request_status(device, "failed", "socket_write_failed", true);
+        if (device->command_start_check && device->command_start_expired)
+            return EDGE_IO_COMMAND_START_EXPIRED;
         if (device->endpoint->transport == iot_edge_v1_Transport_TRANSPORT_ETHERNET ||
             device->config->protocol == iot_edge_v1_Protocol_PROTOCOL_S7) {
             close_fd(&device->link->fd);
             copy_text(device->last_error, sizeof(device->last_error),
                       "TCP write failed");
         }
-        return false;
+        return device->link->fd < 0 ? EDGE_IO_OFFLINE : EDGE_IO_NO_RESPONSE;
     }
     device->last_activity_at_ms = current_ms();
     if (automatic_debug_enabled(device))
         edge_log_packet(log_source(device), "tx", device_label(device), logged_request, request_size);
     debug_request_status(device, "waiting", "", false);
     bool received = false;
+    bool receive_timed_out = false;
     if (device->config->protocol == iot_edge_v1_Protocol_PROTOCOL_S7) {
         received = receive_s7(device, response, capacity, response_size,
-                              receive_timed_out);
+                              &receive_timed_out);
     } else if (edge_industrial_protocol(device->config->protocol)) {
         received = receive_industrial(device, response, capacity, response_size);
     } else {
@@ -879,33 +881,29 @@ bool exchange_with_receive_timeout(edge_acquisition_device *device,
                edge_industrial_protocol(device->config->protocol)) {
         close_fd(&device->link->fd);
     }
-    if (!received) debug_request_status(device, "failed", "response_timeout_or_connection_closed", true);
-    return received;
+    if (received)
+        return EDGE_IO_OK;
+    debug_request_status(device, "failed", "response_timeout_or_connection_closed", true);
+    if (device->config->protocol == iot_edge_v1_Protocol_PROTOCOL_S7 &&
+        receive_timed_out &&
+        device->endpoint->transport == iot_edge_v1_Transport_TRANSPORT_ETHERNET)
+        return EDGE_IO_NO_RESPONSE; /* The full read was sent; S7 may retry on a new session. */
+    return device->link->fd < 0 ? EDGE_IO_OFFLINE : EDGE_IO_NO_RESPONSE;
 }
 
-bool exchange(edge_acquisition_device *device, const uint8_t *request,
-              size_t request_size, uint8_t *response, size_t capacity,
-              size_t *response_size) {
-    return exchange_with_receive_timeout(device, request, request_size, response,
-                                         capacity, response_size, NULL);
-}
-
-bool write_command_exchange(edge_acquisition_device *device,
-                            const uint8_t *request, size_t request_size,
-                            uint8_t *response, size_t capacity,
-                            size_t *response_size) {
+edge_io_result write_command_exchange(edge_acquisition_device *device,
+                                      const uint8_t *request, size_t request_size,
+                                      uint8_t *response, size_t capacity,
+                                      size_t *response_size) {
     device->command_start_expired = false;
     device->command_start_check = true;
-    const bool exchanged = exchange(device, request, request_size, response,
-                                    capacity, response_size);
+    const edge_io_result result = exchange(device, request, request_size, response,
+                                           capacity, response_size);
     device->command_start_check = false;
-    return exchanged;
-}
-
-edge_io_result failed_command_exchange(const edge_acquisition_device *device) {
-    if (device->command_start_expired && !device->runtime.southbound_write_started)
-        return EDGE_IO_COMMAND_START_EXPIRED;
-    return device->link->fd < 0 ? EDGE_IO_OFFLINE : EDGE_IO_NO_RESPONSE;
+    /* A write that got no reply on a closed socket is never retried. */
+    if (result == EDGE_IO_NO_RESPONSE && device->link->fd < 0)
+        return EDGE_IO_OFFLINE;
+    return result;
 }
 
 static bool parse_hex16(const char *text, uint16_t *value) {
@@ -935,7 +933,11 @@ static edge_io_result handshake_acquisition(void *context) {
         }
         uint8_t request[20], response[24]; size_t size = 0;
         size_t sent = edge_fins_node_request((uint8_t)device->industrial.fins_source_node, request, sizeof(request));
-        if (!sent || !exchange(device, request, sent, response, sizeof(response), &size)) return EDGE_IO_NO_RESPONSE;
+        const edge_io_result exchanged = sent != 0U
+            ? exchange(device, request, sent, response, sizeof(response), &size)
+            : EDGE_IO_NO_RESPONSE;
+        if (exchanged != EDGE_IO_OK)
+            return exchanged == EDGE_IO_DEFERRED ? exchanged : EDGE_IO_NO_RESPONSE;
         if (!edge_fins_node_response(response, size, &device->industrial)) {
             debug_request_status(device, "failed", "fins_node_negotiation_failed", true);
             close_fd(&device->link->fd); return EDGE_IO_OFFLINE;
@@ -962,9 +964,13 @@ static edge_io_result handshake_acquisition(void *context) {
     uint8_t request[EDGE_S7_MAX_FRAME];
     uint8_t response[EDGE_S7_MAX_FRAME];
     size_t response_size = 0U;
-    size_t request_size = edge_s7_build_cotp_connect(local, remote, request, sizeof(request));
-    if (request_size == 0U ||
-        !exchange(device, request, request_size, response, sizeof(response), &response_size)) {
+    const size_t cotp_size = edge_s7_build_cotp_connect(local, remote, request, sizeof(request));
+    const edge_io_result cotp = cotp_size != 0U
+        ? exchange(device, request, cotp_size, response, sizeof(response), &response_size)
+        : EDGE_IO_NO_RESPONSE;
+    if (cotp == EDGE_IO_DEFERRED)
+        return cotp;
+    if (cotp != EDGE_IO_OK) {
         log_io_result(device, EDGE_IO_NO_RESPONSE, "s7-cotp");
         return EDGE_IO_NO_RESPONSE;
     }
@@ -978,10 +984,14 @@ static edge_io_result handshake_acquisition(void *context) {
     }
     debug_request_status(device, "success", "", true);
     const uint16_t reference = ++device->s7_reference;
-    request_size = edge_s7_build_setup(reference, EDGE_S7_DEFAULT_PDU_LENGTH,
-                                       request, sizeof(request));
-    if (request_size == 0U ||
-        !exchange(device, request, request_size, response, sizeof(response), &response_size)) {
+    const size_t request_size = edge_s7_build_setup(reference, EDGE_S7_DEFAULT_PDU_LENGTH,
+                                                    request, sizeof(request));
+    const edge_io_result setup = request_size != 0U
+        ? exchange(device, request, request_size, response, sizeof(response), &response_size)
+        : EDGE_IO_NO_RESPONSE;
+    if (setup == EDGE_IO_DEFERRED)
+        return setup;
+    if (setup != EDGE_IO_OK) {
         log_io_result(device, EDGE_IO_NO_RESPONSE, "s7-setup");
         return EDGE_IO_NO_RESPONSE;
     }

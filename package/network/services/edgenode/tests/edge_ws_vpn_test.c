@@ -2,11 +2,18 @@
 #undef NDEBUG
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdbool.h>
+#include <string.h>
 #include <sys/random.h>
 #include <unistd.h>
 
 static bool entropy_unavailable;
+static bool interrupt_key_write, compete_for_key;
+static const char competing_key[] =
+    "080102030405060708090a0b0c0d0e0f"
+    "101112131415161718191a1b1c1d1e40";
+
 static ssize_t fixture_random(void *output, size_t size, unsigned flags) {
     if (entropy_unavailable) {
         /* A blocking caller would stall the consumer rather than fail safely. */
@@ -17,10 +24,28 @@ static ssize_t fixture_random(void *output, size_t size, unsigned flags) {
     }
     return getrandom(output, size, flags);
 }
+
+static ssize_t fixture_key_write(int fd, const void *data, size_t size) {
+    if (interrupt_key_write) {
+        assert(write(fd, data, 1) == 1);
+        _exit(75);
+    }
+    if (compete_for_key) {
+        int winner = open("competing.key", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        assert(winner >= 0);
+        assert(write(winner, competing_key, sizeof(competing_key) - 1U) ==
+               (ssize_t)(sizeof(competing_key) - 1U));
+        assert(close(winner) == 0);
+        compete_for_key = false;
+    }
+    return write(fd, data, size);
+}
 #define getrandom fixture_random
+#define write fixture_key_write
 #define EDGE_VPN_KEY_DIRECTORY "."
 #include "../src/edge_vpn.c"
 #undef getrandom
+#undef write
 #undef safe_copy
 #undef bytes_to_hex
 
@@ -28,6 +53,7 @@ static bool delay_cleanup, require_cleanup;
 static bool network_pending, firmware_pending;
 bool edge_network_pending(void) { return network_pending; }
 bool edge_firmware_active(void) { return firmware_pending; }
+bool edge_firmware_lock_active(void) { return firmware_pending; }
 static bool fixture_recover(void) {
     const char *path = delay_cleanup ? "cleanup-finished" :
         require_cleanup && access("cleanup-finished", F_OK) != 0 ? "too-early" : NULL;
@@ -60,7 +86,10 @@ static void fixture_shutdown(edge_vpn_session *session) {
 static bool fixture_apply(edge_vpn_session *session,
                            const iot_edge_v1_VpnConfigRequest *request,
                            char *error, size_t capacity) {
-    (void)error; (void)capacity;
+    if (request->config_version < session->applied_version) {
+        set_error(error, capacity, "stale VPN configuration version");
+        return false;
+    }
     const char *command = request->config_version == 2 ?
         "echo started > blocked; sleep 1; touch escaped" : "sleep .25";
     const char *const argv[] = {"sh", "-c", command, NULL};
@@ -88,17 +117,21 @@ static bool fixture_apply(edge_vpn_session *session,
 #undef edge_vpn_shutdown
 #undef edge_vpn_apply
 
-static unsigned completed[2], failed, ticks;
+static edge_ws_app *fixture_app;
+static unsigned completed[2], timed_out, rejected, ticks;
 static bool ack_during_job;
 void edge_ws_vpn_completed(edge_ws_session *session,
                            const iot_edge_v1_VpnConfigRequest *request,
                            bool success, const char *error) {
-    (void)request;
-    if (!success) {
-        assert(strstr(error, "timed out or exited"));
-        ++failed;
+    size_t slot = (size_t)(session - session->app->sessions);
+    if (!success && slot == 0) {
+        assert(request->config_version == 2 && strstr(error, "timed out or exited"));
+        ++timed_out;
+    } else if (!success) {
+        assert(request->config_version == 1 && strstr(error, "stale"));
+        ++rejected;
     }
-    ++completed[session - session->app->sessions];
+    ++completed[slot];
 }
 void edge_ws_vpn_capability_ready(edge_ws_session *session) {
     assert(session->vpn_capability.supports_vpn);
@@ -127,9 +160,13 @@ static void run_until(struct ev_loop *loop, bool (*done)(void)) {
     assert(done());
 }
 static bool first_done(void) { return completed[0] >= 1; }
-static bool timeout_done(void) { return failed == 1; }
+static bool timeout_done(void) { return timed_out == 1; }
 static bool second_done(void) { return completed[1] >= 1; }
-static bool recovered_done(void) { return completed[1] >= 2; }
+static bool restored_done(void) {
+    return rejected == 1 && fixture_app->sessions[0].vpn.enabled &&
+           fixture_app->sessions[1].vpn.enabled;
+}
+static bool reconnected_done(void) { return completed[1] >= 3; }
 static iot_edge_v1_VpnConfigRequest request(unsigned version) {
     iot_edge_v1_VpnConfigRequest value = iot_edge_v1_VpnConfigRequest_init_zero;
     value.request_id.size = 16;
@@ -138,21 +175,73 @@ static iot_edge_v1_VpnConfigRequest request(unsigned version) {
     value.enabled = true;
     return value;
 }
-static bool generation_done(void) { return completed[1] >= 3; }
-int main(void) {
-    char directory[] = "/tmp/edgenode-vpn-isolation-XXXXXX";
-    assert(mkdtemp(directory));
-    int original = open(".", O_RDONLY | O_DIRECTORY);
-    assert(original >= 0 && chdir(directory) == 0);
-    entropy_unavailable = true;
+static bool generation_done(void) { return completed[1] >= 4; }
+
+static void assert_key_file(const char *path, const char *expected) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    assert(fd >= 0);
+    struct stat info;
+    assert(fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && (info.st_mode & 0777) == 0600);
+    char contents[65];
+    assert(read(fd, contents, sizeof(contents)) == 64);
+    assert(memcmp(contents, expected, 64) == 0);
+    assert(close(fd) == 0);
+}
+
+static void test_key_publication(void) {
     char key[65];
+    entropy_unavailable = true;
     uint64_t started = edge_monotonic_ms();
     assert(!load_or_create_private_key("private.key", key));
     assert(edge_monotonic_ms() - started < 1000U && access("private.key", F_OK) != 0);
     entropy_unavailable = false;
 
+    assert(mkdir("interrupted", 0700) == 0);
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        interrupt_key_write = true;
+        (void)load_or_create_private_key("interrupted/private.key", key);
+        _exit(1);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 75);
+    assert(access("interrupted/private.key", F_OK) != 0);
+    assert(load_or_create_private_key("interrupted/private.key", key));
+    uint8_t decoded[32];
+    assert(hex_to_bytes(key, decoded, sizeof(decoded)));
+    assert((decoded[0] & 7U) == 0 && (decoded[31] & 192U) == 64U);
+    assert_key_file("interrupted/private.key", key);
+
+    compete_for_key = true;
+    assert(load_or_create_private_key("competing.key", key));
+    assert(strcmp(key, competing_key) == 0);
+    assert_key_file("competing.key", competing_key);
+    entropy_unavailable = true;
+    assert(load_or_create_private_key("competing.key", key));
+    assert(strcmp(key, competing_key) == 0);
+    entropy_unavailable = false;
+    assert(unlink("competing.key") == 0);
+
+    DIR *entries = opendir("interrupted");
+    assert(entries);
+    struct dirent *entry;
+    while ((entry = readdir(entries)) != NULL)
+        if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0)
+            assert(unlinkat(dirfd(entries), entry->d_name, 0) == 0);
+    assert(closedir(entries) == 0 && rmdir("interrupted") == 0);
+}
+
+int main(void) {
+    char directory[] = "/tmp/edgenode-vpn-isolation-XXXXXX";
+    assert(mkdtemp(directory));
+    int original = open(".", O_RDONLY | O_DIRECTORY);
+    assert(original >= 0 && chdir(directory) == 0);
+    test_key_publication();
+
     edge_ws_app *app = calloc(1, sizeof(*app));
     assert(app);
+    fixture_app = app;
     edge_app_config config = {.platform_count = 2};
     app->config = &config;
     app->loop = ev_default_loop(0);
@@ -198,14 +287,22 @@ int main(void) {
     assert(edge_vpn_sample(vpn, edge_monotonic_ms(), &sample));
     assert(sample.upload_bytes == 10 && sample.download_bytes == 20);
 
-    a = request(2);
-    assert(edge_ws_vpn_submit(&app->sessions[0], &a));
-    run_until(app->loop, timeout_done);
     iot_edge_v1_VpnConfigRequest b = request(3);
     assert(edge_ws_vpn_submit(&app->sessions[1], &b));
     run_until(app->loop, second_done);
-    assert(access("escaped", F_OK) != 0);
     assert(app->sessions[1].vpn.enabled && app->sessions[1].vpn.applied_version == 3);
+
+    /* A timeout tears both tunnels down. B's pending stale update must get
+     * one rejection while both last working configurations are restored. */
+    a = request(2);
+    assert(edge_ws_vpn_submit(&app->sessions[0], &a));
+    run_until(app->loop, timeout_done);
+    b = request(1);
+    assert(edge_ws_vpn_submit(&app->sessions[1], &b));
+    run_until(app->loop, restored_done);
+    assert(access("escaped", F_OK) != 0);
+    assert(vpn->applied_version == 1 && app->sessions[1].vpn.applied_version == 3);
+    assert(completed[0] == 2 && completed[1] == 2);
 
     /* A previous connection's queued request must not be applied after disconnect. */
     b = request(4);
@@ -214,8 +311,8 @@ int main(void) {
     app->sessions[1].session_epoch = 2;
     b = request(5);
     assert(edge_ws_vpn_submit(&app->sessions[1], &b));
-    run_until(app->loop, recovered_done);
-    assert(app->sessions[1].vpn.applied_version == 5 && completed[1] == 2);
+    run_until(app->loop, reconnected_done);
+    assert(app->sessions[1].vpn.applied_version == 5 && completed[1] == 3);
     delay_cleanup = true;
     edge_ws_vpn_stop(app);
     delay_cleanup = false;
@@ -237,6 +334,6 @@ int main(void) {
     assert(fchdir(original) == 0);
     close(original);
     assert(rmdir(directory) == 0);
-    puts("VPN job isolation, ACK merge, group timeout, recovery and nonblocking entropy passed");
+    puts("VPN job isolation, ACK merge, recovery and atomic key publication passed");
     return 0;
 }
