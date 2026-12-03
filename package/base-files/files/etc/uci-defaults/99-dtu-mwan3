@@ -1,0 +1,6 @@
+#!/bin/sh
+
+. /lib/functions.sh
+. /lib/dtu-mwan3.sh
+
+dtu_mwan3_enroll

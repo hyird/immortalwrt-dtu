@@ -300,12 +300,12 @@ ENQ 查询与连续应答。确认须晚于本平台 tmpfs outbox 写入成功�
   每周期最多立即重读一次，不改变原采集周期，不自动重发写入命令；其他协议行为不变。
 - network and serial capabilities are reported automatically; the built-in PTY bridge
   exposes an authenticated remote terminal without a separate terminal daemon;
-- commands from any enrolled platform can create, update, or delete UCI logical interfaces
-  backed by one physical device or a bridge, using DHCP or static IPv4. The configured
-  4G/WAN interface and its descendants are excluded, and an unconfirmed network change
-  restores the previous UCI network configuration automatically. Only the initiating
-  platform can confirm its transaction, while apply, confirmation, and rollback results
-  are broadcast to every enrolled platform;
+- 平台可为节点创建、修改或删除逻辑接口，设置 DHCP 获取地址或静态 IPv4。静态 IPv4 接口可开启 DHCPv4 服务；关闭时不修改 IPv6 RA 或 DHCPv6。已有地址池设置保留；旧固件仍支持网络管理，但不显示 DHCP 服务开关。
+- 受保护的 4G 管理接口及其下层设备不能远程修改。只有发起平台可以确认下发；未确认则自动恢复原网络、地址分配服务和上联策略。应用、确认和回滚结果发送给所有已注册平台。
+- 保留配置升级会清理相同的重复网桥定义，例如三条成员一致的 `br-lan`。同名但配置不同的定义保留，需核对后手动处理。
+- IT692、IT694 和 ECM30 通过 mwan3 主动探测 IPv4 上联。在平台「边缘节点 → 管理网络接口」可选择 4G 优先（默认）或有线优先，无需进入 LuCI。两条上联均不可用时，不回退到仍残留的故障默认路由；已有 TCP 会话可能需要重新连接。
+- 属于上联的自动 IPv6 子接口归父接口所在的防火墙区域，不因此开启已禁用的 IPv6。这里的 mwan3 切换策略只用于 IPv4。
+- 交换机模式不会在保留配置升级时自动启用。请先将任一有线口接入提供 DHCP 的上游，再从平台「管理网络接口」选择交换机模式预设并核对端口。预设将板载有线口加入 `br-lan`，关闭原独立 WAN 和 LAN 本机的 DHCPv4、IPv6 RA/DHCPv6/NDP 服务，4G 不入桥。LAN 获得上游分配的管理 IPv4 且发起平台确认后才保留变更，否则超时回滚。mwan3 切换设备自身的上联；同桥客户端仍使用上游网关。已有配置与预设冲突时不自动覆盖。
 - any enrolled platform can stream verified firmware through its authenticated WS/WSS
   session and invoke `sysupgrade`; network and firmware mutations are serialized.
   Bootstrap-only modem and terminal privileges remain unchanged.

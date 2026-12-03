@@ -1,0 +1,27 @@
+--- a/files/lib/mwan3/mwan3.sh
++++ b/files/lib/mwan3/mwan3.sh
+@@ -655,7 +655,9 @@ mwan3_set_policy()
+ 				  --probability "$probability" \
+ 				  -m comment --comment \"$iface $weight $total_weight\" \
+ 				  -j MARK --set-xmark "$(mwan3_id2mask id MMX_MASK)/$MMX_MASK"
+-	elif [ -n "$device" ]; then
++	elif [ "$require_online" -eq 0 ] && [ -n "$device" ]; then
++		# For a fail-closed policy, do not override last_resort with the
++		# main table just because an offline interface still has a device.
+ 		echo "$current" | grep -q "^-A mwan3_policy_$policy.*--comment .* [0-9]* [0-9]*" ||
+ 			mwan3_push_update -I "mwan3_policy_$policy" \
+ 					  -o "$device" \
+@@ -672,11 +674,12 @@ mwan3_set_policy()
+ 
+ mwan3_create_policies_iptables()
+ {
+-	local last_resort lowest_metric_v4 lowest_metric_v6 total_weight_v4 total_weight_v6 policy IPT current update error
++	local last_resort require_online lowest_metric_v4 lowest_metric_v6 total_weight_v4 total_weight_v6 policy IPT current update error
+ 
+ 	policy="$1"
+ 
+ 	config_get last_resort "$1" last_resort unreachable
++	config_get_bool require_online "$1" dtu_require_online 0
+ 
+ 	if [ "$1" != "$(echo "$1" | cut -c1-15)" ]; then
+ 		LOG warn "Policy $1 exceeds max of 15 chars. Not setting policy" && return 0

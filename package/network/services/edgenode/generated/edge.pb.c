@@ -30,6 +30,9 @@ PB_BIND(iot_edge_v1_SerialCapability, iot_edge_v1_SerialCapability, AUTO)
 PB_BIND(iot_edge_v1_VpnCapabilities, iot_edge_v1_VpnCapabilities, AUTO)
 
 
+PB_BIND(iot_edge_v1_ManagedNetworkCapability, iot_edge_v1_ManagedNetworkCapability, 2)
+
+
 PB_BIND(iot_edge_v1_CapabilityReport, iot_edge_v1_CapabilityReport, 4)
 
 
@@ -265,6 +268,8 @@ PB_BIND(iot_edge_v1_Error, iot_edge_v1_Error, 2)
 
 
 PB_BIND(iot_edge_v1_Envelope, iot_edge_v1_Envelope, 4)
+
+
 
 
 

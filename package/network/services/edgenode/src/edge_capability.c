@@ -193,7 +193,7 @@ static void copy_runtime(iot_edge_v1_NetworkCapability *network,
 static void collect_logical_networks(iot_edge_v1_CapabilityReport *report,
                                      const char *excluded,
                                      struct uci_context *context,
-                                     struct uci_package *package) {
+                                     struct uci_package *package, struct uci_package *dhcp) {
     struct uci_element *element;
     uci_foreach_element(&package->sections, element) {
         if (report->networks_count >=
@@ -232,6 +232,9 @@ static void collect_logical_networks(iot_edge_v1_CapabilityReport *report,
             continue;
         }
         safe_copy(network->device, sizeof(network->device), runtime_name);
+        network->has_dhcp_server = edge_network_dhcp_server(
+            context, dhcp, element->name,
+            mode == iot_edge_v1_NetworkAddressMode_NETWORK_ADDRESS_STATIC, &network->dhcp_server);
         /* A configured bridge keeps its wired members even if netifd has not
          * brought them up. Wireless APs attach via wireless.network instead. */
         struct uci_section *bridge_section =
@@ -311,13 +314,12 @@ bool edge_capability_collect_network(iot_edge_v1_CapabilityReport *report,
     struct uci_package *package = NULL;
     if (context == NULL)
         return false;
-    if (uci_load(context, "network", &package) != UCI_OK) {
-        uci_free_context(context);
-        return false;
-    }
+    /* A removed/unreadable UCI network package withdraws managed support. */
+    if (uci_load(context, "network", &package) != UCI_OK)
+        package = NULL;
     char vlans[sizeof(interface_names) / sizeof(interface_names[0])][33];
-    const size_t vlan_count =
-        edge_network_configured_vlans(context, package, vlans, sizeof(vlans) / sizeof(vlans[0]));
+    const size_t vlan_count = package ?
+        edge_network_configured_vlans(context, package, vlans, sizeof(vlans) / sizeof(vlans[0])) : 0U;
     for (size_t vlan = 0;
          vlan < vlan_count && interface_count < sizeof(interface_names) / sizeof(interface_names[0]);
          ++vlan) {
@@ -339,8 +341,14 @@ bool edge_capability_collect_network(iot_edge_v1_CapabilityReport *report,
                        &report->interfaces[report->interfaces_count]);
         ++report->interfaces_count;
     }
-    collect_logical_networks(report, protected_name, context, package);
-    uci_unload(context, package);
+    if (package) {
+        struct uci_package *dhcp = NULL;
+        if (uci_load(context, "dhcp", &dhcp) != UCI_OK)
+            dhcp = NULL;
+        collect_logical_networks(report, protected_name, context, package, dhcp);
+        report->has_managed_network = edge_network_collect_managed(
+            context, package, dhcp, protected_name, &report->managed_network);
+    }
     uci_free_context(context);
     return true;
 }

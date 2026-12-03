@@ -1,0 +1,214 @@
+#!/bin/sh
+
+. /lib/functions.sh
+
+case "$(board_name)" in
+	tastek,it692) modem_device=eth1 ;;
+	tastek,it694|ebyte,ecm30) modem_device=usb0 ;;
+	*) exit 0 ;;
+esac
+
+interface_device() {
+	local device
+	device="$(uci -q get "network.$1.device")"
+	[ -n "$device" ] || device="$(uci -q get "network.$1.ifname")"
+	printf '%s' "$device"
+}
+
+[ "$(uci -q get network.wwan_4g)" = interface ] &&
+	[ "$(interface_device wwan_4g)" = "$modem_device" ] || exit 0
+
+set_network_option() {
+	[ "$(uci -q get "network.$1")" = "$2" ] || uci -q set "network.$1=$2"
+}
+
+route_metric() {
+	local metric
+	metric="$(uci -q get "network.$1.metric")"
+	case "$metric" in
+		''|*[!0-9]*) ;;
+		*) [ "$metric" -le 4294967295 ] 2>/dev/null && { printf '%s' "$metric"; return; } ;;
+	esac
+	printf '%s' "$2"
+}
+
+can_use_wired_default() {
+	[ "$(uci -q get "network.$1")" = interface ] && [ -n "$(interface_device "$1")" ] || return 1
+	[ "$(get_bool "$(uci -q get "network.$1.auto")" 1)" = 1 ] &&
+		[ "$(get_bool "$(uci -q get "network.$1.defaultroute")" 1)" = 1 ] || return 1
+	case "$(uci -q get "network.$1.proto")" in
+		dhcp|static|ppp|pppoe|pppoa) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+set_uplink_metrics() {
+	local modem_metric wired_metric wired
+	modem_metric="$(route_metric wwan_4g 10)"
+	if can_use_wired_default wan; then
+		wired=wan
+	elif can_use_wired_default lan; then
+		# Don't change a LAN address, protocol, or port. A gateway added later
+		# should inherit the fallback metric unless the LAN has its own metric.
+		case "$(uci -q get network.lan.proto)" in
+			dhcp) wired=lan ;;
+			static)
+				if [ -n "$(uci -q get network.lan.gateway)" ] || [ -z "$(uci -q get network.lan.metric)" ]; then
+					wired=lan
+				fi
+				;;
+		esac
+	fi
+
+	if [ -n "$wired" ]; then
+		wired_metric="$(route_metric "$wired" 20)"
+		# Keep explicitly configured metrics if they already prefer 4G.
+		if [ "$modem_metric" -ge "$wired_metric" ]; then
+			modem_metric=10
+			[ "$wired_metric" -gt "$modem_metric" ] || wired_metric=20
+		fi
+		set_network_option "$wired.metric" "$wired_metric" || return 1
+	fi
+	set_network_option wwan_4g.metric "$modem_metric"
+}
+
+set_uplink_metrics || exit 1
+
+[ -s /etc/config/firewall ] || exit 0
+LOAD_STATE=
+config_load firewall || exit 1
+set -f
+
+count_member() {
+	[ "$1" != "$member" ] || count=$((count + 1))
+}
+
+set_zone_member() {
+	local zone="$1" member="$2" keep="$3" count=0 len original current entry updated
+	config_get len "$zone" network_LENGTH 0
+	if [ "$len" -gt 0 ]; then
+		config_list_foreach "$zone" network count_member
+		[ "$count" -eq "$keep" ] && return 0
+		[ "$count" -eq 0 ] || uci -q del_list "firewall.$zone.network=$member" || return 1
+		[ "$keep" -eq 0 ] || uci -q add_list "firewall.$zone.network=$member"
+	else
+		config_get original "$zone" network
+		if [ -z "$original" ]; then
+			[ "$keep" -eq 0 ] || uci -q add_list "firewall.$zone.network=$member"
+			return
+		fi
+		# fw4 also accepts a scalar with space-separated names. Keep it a scalar
+		# so an add_list cannot turn those names into a single list element.
+		current="$(uci -q get "firewall.$zone.network")"
+		for entry in $current; do
+			if [ "$entry" = "$member" ]; then
+				count=$((count + 1))
+			else
+				updated="${updated:+$updated }$entry"
+			fi
+		done
+		[ "$count" -eq "$keep" ] && return 0
+		[ "$keep" -eq 0 ] || updated="${updated:+$updated }$member"
+		uci -q set "firewall.$zone.network=$updated"
+	fi
+}
+
+zone_for_uplink() {
+	local parent="$1" proto="$2" zone name networks default= assigned= override= legacy_lan=
+	[ "$proto" != dhcp ] || override="$(uci -q get "network.$parent.zone")"
+	for zone in $CONFIG_SECTIONS; do
+		[ "$(config_get "$zone" TYPE)" = zone ] || continue
+		config_get name "$zone" name
+		if [ -n "$override" ]; then
+			[ "$name" = "$override" ] || continue
+		else
+			[ "$name" != wan ] || default="${default:+$default }$zone"
+			config_get networks "$zone" network
+			case " $networks " in
+				*" !$parent "*) return 1 ;;
+				*" $parent "*) ;;
+				*) continue ;;
+			esac
+			if [ "$parent:$name" = wwan_4g:lan ]; then
+				legacy_lan=1
+				continue
+			fi
+		fi
+		[ -z "$assigned" ] || return 1
+		assigned="$zone"
+	done
+	# Do not guess a destination when a user assigned more than one zone.
+	[ -n "$assigned" ] || { [ "$parent" != wwan_4g ] || assigned="$default"; }
+	case "$assigned" in ''|*' '*) return 1 ;; esac
+	# Repair the old positional @zone[1] edit only in the unambiguous
+	# LAN/WAN layout; don't infer ownership from custom assignments.
+	[ -z "$legacy_lan" ] || [ "$assigned" = "$default" ] || return 1
+	printf '%s' "$assigned"
+}
+
+place_ipv6_alias() {
+	local alias="$1" destination="$2" zone
+	for zone in $CONFIG_SECTIONS; do
+		[ "$(config_get "$zone" TYPE)" = zone ] || continue
+		[ "$zone" = "$destination" ] || set_zone_member "$zone" "$alias" 0 || return 1
+	done
+	set_zone_member "$destination" "$alias" 1
+}
+
+configure_uplink_zone() {
+	local parent="$1" zone proto alias device ipv6 section
+	[ "$(uci -q get "network.$parent")" = interface ] || return 0
+	proto="$(uci -q get "network.$parent.proto")"
+	ipv6="$(uci -q get "network.$parent.ipv6")"
+	# An explicitly IPv4-only DHCP interface must not start a 6rd tunnel
+	# unless its configuration separately asks for one.
+	if [ "$(get_bool "$ipv6" 1)" = 0 ] && [ "$proto" = dhcp ] &&
+		[ -z "$(uci -q get "network.$parent.iface6rd")" ]; then
+		set_network_option "$parent.iface6rd" 0 || return 1
+	fi
+	zone="$(zone_for_uplink "$parent" "$proto")" || return 0
+	if [ "$parent" = wwan_4g ] && [ -z "$(uci -q get "network.$parent.zone")" ]; then
+		set_zone_member "$zone" "$parent" 1 || return 1
+		if [ "$(config_get "$zone" name)" = wan ]; then
+			for section in $CONFIG_SECTIONS; do
+				[ "$(config_get "$section" TYPE):$(config_get "$section" name)" = zone:lan ] || continue
+				set_zone_member "$section" "$parent" 0 || return 1
+			done
+		fi
+	fi
+	alias="${parent}6"
+	if [ "$(get_bool "$ipv6" 1)" = 0 ]; then
+		[ -n "$(uci -q get "network.$alias")" ] || set_zone_member "$zone" "$alias" 0 || return 1
+		alias="${parent}_6"
+		[ -n "$(uci -q get "network.$alias")" ] || set_zone_member "$zone" "$alias" 0
+		return
+	fi
+
+	case "$(config_get "$zone" family)" in ipv4|4|inet) return 0 ;; esac
+	# config_generate names DHCPv6 companions without an underscore. Check
+	# the protocol and link before moving a saved membership with that name.
+	if [ "$(uci -q get "network.$alias")" = interface ] &&
+		[ "$(uci -q get "network.$alias.proto")" = dhcpv6 ] &&
+		[ "$(get_bool "$(uci -q get "network.$alias.auto")" 1)" = 1 ] &&
+		[ -z "$(uci -q get "network.$alias.zone")" ]; then
+		device="$(interface_device "$alias")"
+		if [ "$device" = "@$parent" ] || { [ -n "$device" ] && [ "$device" = "$(interface_device "$parent")" ]; }; then
+			place_ipv6_alias "$alias" "$zone" || return 1
+		fi
+	fi
+
+	# PPP auto-IPv6 and DHCP 6rd use the underscore. Neither can get its
+	# default zone from the scripts' fw3 lookup on a firewall4 image.
+	case "$proto" in
+		ppp|pppoe|pppoa) case "$ipv6" in ''|auto) ;; *) return 0 ;; esac ;;
+		dhcp)
+			case "$(uci -q get "network.$parent.iface6rd")" in ''|1) ;; *) return 0 ;; esac
+			[ -z "$(uci -q get "network.$parent.zone6rd")" ] || return 0
+			;;
+		*) return 0 ;;
+	esac
+	alias="${parent}_6"
+	[ -n "$(uci -q get "network.$alias")" ] || place_ipv6_alias "$alias" "$zone"
+}
+
+configure_uplink_zone wan && configure_uplink_zone wwan_4g

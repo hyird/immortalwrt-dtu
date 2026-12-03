@@ -157,6 +157,75 @@ run_migration
 expect_no_changes
 echo 'PASS clean legacy, empty legacy, and wireless-only bridges migrate idempotently'
 
+fixture duplicates <<'EOF'
+config device
+	option name 'br-lan'
+	option type 'bridge'
+	list ports 'eth0.1'
+
+config device
+	option name 'br-lan'
+	list ports 'eth0.1'
+	option type 'bridge'
+
+config device
+	option name 'br-lan'
+	option type 'bridge'
+	list ports 'eth0.1'
+
+config bridge-vlan
+	option device 'br-lan'
+	option vlan '3'
+	list ports 'eth0.1:t'
+
+config interface 'lan'
+	option proto 'static'
+	option device 'br-lan'
+	option ipaddr '192.168.3.1'
+EOF
+run_migration
+expect_value '@device[0].name' br-lan
+expect_value '@device[0].ports' eth0.1
+expect_absent '@device[1]'
+expect_value '@bridge-vlan[0].device' br-lan
+expect_value '@bridge-vlan[0].ports' 'eth0.1:t'
+expect_value lan.device br-lan
+expect_value lan.ipaddr '192.168.3.1'
+case_uci commit network
+run_migration
+expect_no_changes
+echo 'PASS three historical br-lan copies deduplicate without affecting LAN or bridge VLAN'
+
+fixture duplicates_with_legacy <<'EOF'
+config device
+	option name 'br-lan'
+	option type 'bridge'
+	list ports 'eth0.1'
+	option stp '1'
+
+config device 'managed_bridge'
+	option name 'br-lan'
+	option type 'bridge'
+	list ports 'eth0.1'
+	option stp '1'
+
+config interface 'lan'
+	option type 'bridge'
+	option ifname 'eth0.1 eth0.2'
+EOF
+run_migration
+expect_value managed_bridge.name br-lan
+expect_value managed_bridge.ports 'eth0.1 eth0.2'
+expect_value managed_bridge.stp 1
+expect_absent '@device[1]'
+expect_value lan.device br-lan
+expect_absent lan.type
+expect_absent lan.ifname
+case_uci commit network
+run_migration
+expect_no_changes
+echo 'PASS identical anonymous copy is removed before migrating legacy ports into the named bridge'
+
 fixture modern <<'EOF'
 config device 'existing'
 	option name 'br-lan'
@@ -185,7 +254,7 @@ config interface 'wan'
 EOF
 run_migration
 expect_no_changes
-echo 'PASS modern config and historical duplicate definitions are not rewritten'
+echo 'PASS modern config and differing historical definitions are not rewritten'
 
 fixture conflicts <<'EOF'
 config device 'not_a_bridge'
@@ -220,3 +289,39 @@ EOF
 run_migration
 expect_no_changes
 echo 'PASS conflicting device definitions and explicit mismatched bindings are preserved'
+
+fixture option_conflicts <<'EOF'
+config device
+	option name 'br-lan'
+	option type 'bridge'
+	list ports 'eth0.1'
+
+config device
+	option name 'br-lan'
+	option type 'bridge'
+	list ports 'eth0.1'
+	option stp '1'
+
+config device
+	option name 'br-guest'
+	option type 'bridge'
+	list ports 'eth0.2'
+
+config device
+	option name 'br-guest'
+	option type 'bridge'
+	option ports 'eth0.2'
+
+config device 'first'
+	option name 'br-iot'
+	option type 'bridge'
+	list ports 'eth0.3'
+
+config device 'second'
+	option name 'br-iot'
+	option type 'bridge'
+	list ports 'eth0.3'
+EOF
+run_migration
+expect_no_changes
+echo 'PASS extra options, option/list type conflicts and distinct named sections are preserved'

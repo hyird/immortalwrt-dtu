@@ -312,6 +312,8 @@ if(UNIX)
             -Wl,--wrap=inotify_add_watch
             -Wl,--wrap=access -Wl,--wrap=unlink -Wl,--wrap=edge_process_run
             -Wl,--wrap=edge_process_detach -Wl,--wrap=edge_process_close_inherited_fds
+            -Wl,--wrap=ubus_connect -Wl,--wrap=ubus_free -Wl,--wrap=ubus_lookup_id
+            -Wl,--wrap=ubus_invoke_fd
             -Wl,--wrap=sleep -Wl,--wrap=clock_gettime)
         target_include_directories(edge_modbus_gateway_config_test PRIVATE
             "${EDGENODE_ROOT}/src" "${GATEWAY_UCI_INCLUDE_DIR}"

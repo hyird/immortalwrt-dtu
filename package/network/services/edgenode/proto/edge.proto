@@ -244,6 +244,8 @@ message NetworkCapability {
   string ipv4 = 7 [(nanopb).max_length = 15];
   uint32 prefix_length = 8;
   string gateway = 9 [(nanopb).max_length = 15];
+  // Absent when the node cannot report the DHCPv4 server configuration.
+  optional bool dhcp_server = 10;
 }
 
 message SerialCapability {
@@ -258,6 +260,19 @@ message VpnCapabilities {
   string wireguard_version = 2 [(nanopb).max_length = 32];
   string agent_version = 3 [(nanopb).max_length = 32];
   string public_key = 4 [(nanopb).max_length = 64];
+}
+
+enum NetworkUplinkPreference {
+  NETWORK_UPLINK_UNSPECIFIED = 0;
+  NETWORK_UPLINK_4G_FIRST = 1;
+  NETWORK_UPLINK_WIRED_FIRST = 2;
+}
+
+message ManagedNetworkCapability {
+  NetworkUplinkPreference uplink_preference = 1;
+  // Empty if the current topology cannot safely accept the switch preset.
+  repeated string switch_ports = 2 [(nanopb).max_count = 8, (nanopb).max_length = 32];
+  bool switch_mode_active = 3;
 }
 
 message CapabilityReport {
@@ -277,6 +292,7 @@ message CapabilityReport {
   // library, 2: extended library). 0 from older firmware means level 1 when
   // supports_derived_points is set.
   uint32 derived_function_level = 13;
+  ManagedNetworkCapability managed_network = 14;
 }
 
 message ExternalIoChannel {
@@ -820,12 +836,18 @@ message NetworkInterfaceConfig {
   string logical_name = 10 [(nanopb).max_length = 32];
   string device = 11 [(nanopb).max_length = 32];
   string previous_logical_name = 12 [(nanopb).max_length = 32];
+  // Absent means keep the DHCPv4 server configuration unchanged.
+  optional bool dhcp_server = 13;
 }
 
 message NetworkConfigRequest {
   bytes request_id = 1 [(nanopb).max_size = 16];
   repeated NetworkInterfaceConfig interfaces = 2 [(nanopb).max_count = 8];
   uint32 rollback_timeout_sec = 3;
+  // Managed operations may be combined with each other, not with interface edits.
+  NetworkUplinkPreference uplink_preference = 4;
+  // Apply the switch preset; exclusive with manual interface operations.
+  bool switch_mode = 5;
 }
 
 message NetworkConfigResult {

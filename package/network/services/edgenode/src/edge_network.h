@@ -21,6 +21,11 @@ struct uci_section *edge_network_bridge_section(struct uci_context *context,
 /* Number of switch VLAN names written, including VLANs not instantiated yet. */
 size_t edge_network_configured_vlans(struct uci_context *context,
     struct uci_package *package, char names[][33], size_t capacity);
+/* Returns a known configured DHCPv4 server state (not live service health). */
+bool edge_network_dhcp_server(struct uci_context *context, struct uci_package *package,
+                              const char *logical, bool static_ipv4, bool *enabled);
+bool edge_network_collect_managed(struct uci_context *context, struct uci_package *network,
+    struct uci_package *dhcp, const char *protected_name, iot_edge_v1_ManagedNetworkCapability *out);
 bool edge_network_gateway_resolve(const char *logical_name, bool runtime,
                                    char device[33], char *error, size_t error_size);
 /* Startup only: keep an existing logical identity, otherwise require exactly
@@ -44,6 +49,7 @@ bool edge_network_prepare(const iot_edge_v1_NetworkConfigRequest *request,
 
 /* Reloads network and starts a rollback watchdog. */
 bool edge_network_activate(uint32_t rollback_timeout_sec,
+                           bool switch_mode,
                            const uint8_t platform_id[16],
                            const uint8_t request_id[16]);
 

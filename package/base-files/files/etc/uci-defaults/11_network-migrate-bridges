@@ -31,14 +31,89 @@ find_bridge_device() {
 
 	config_get name "$candidate" name
 	[ "$name" = "$bridge_name" ] || return 0
-	bridge_matches=$((bridge_matches + 1))
-	bridge="$candidate"
-	config_get bridge_type "$candidate" type
+	append bridge_sections "$candidate"
+}
+
+config_cb() {
+	bridge_section=
+	[ "$1" != "device" ] || bridge_section="$2"
+}
+
+record_bridge_option() {
+	[ -n "$bridge_section" ] || return 0
+	local key="bridge_def_${#bridge_section}_${bridge_section}" option="$2" value="$3"
+
+	list_contains "${key}_keys" "$option" || append "${key}_keys" "$option"
+	# Preserve option/list type, empty values and list order without conflating spaces.
+	append "${key}_value_$option" "$1${#value}:$value"
+}
+
+option_cb() { record_bridge_option o "$@"; }
+list_cb() { record_bridge_option l "$@"; }
+
+same_bridge_definition() {
+	local left="bridge_def_${#1}_$1" right="bridge_def_${#2}_$2"
+	local left_keys right_keys option left_value right_value
+
+	eval "left_keys=\${${left}_keys-}; right_keys=\${${right}_keys-}"
+	for option in $left_keys; do
+		eval "left_value=\${${left}_value_$option-}; right_value=\${${right}_value_$option-}"
+		[ "$left_value" = "$right_value" ] || return 1
+	done
+	for option in $right_keys; do
+		list_contains "${left}_keys" "$option" || return 1
+	done
+}
+
+named_device_sections() (
+	local data
+
+	# UCI's shell export omits generated section IDs with -N.
+	data="$(uci -q -N export network)" || exit 1
+	config() { [ "$1" != "device" ] || [ -z "$2" ] || printf '%s ' "$2"; }
+	option() { :; }
+	list() { :; }
+	eval "$data"
+)
+
+deduplicate_bridge() {
+	local section="$1" type bridge_name bridge_sections candidate named keep
+
+	list_contains seen_bridge_sections "$section" && return 0
+	config_get type "$section" type
+	[ "$type" = "bridge" ] || return 0
+	config_get bridge_name "$section" name
+	[ -n "$bridge_name" ] || return 0
+	config_foreach find_bridge_device device
+	[ "$bridge_sections" != "${bridge_sections%% *}" ] || return 0
+	append seen_bridge_sections "$bridge_sections"
+	[ "${named_devices+x}" ] || named_devices="$(named_device_sections)" || exit 1
+
+	for candidate in $bridge_sections; do
+		if ! same_bridge_definition "$section" "$candidate"; then
+			logger -t network-migrate-bridges "Leaving conflicting device definitions for $bridge_name unchanged"
+			return 0
+		fi
+		if list_contains named_devices "$candidate"; then
+			# Preserve explicitly named UCI sections that other tools can address.
+			if [ -n "$named" ]; then
+				logger -t network-migrate-bridges "Leaving multiple named sections for $bridge_name unchanged"
+				return 0
+			fi
+			named="$candidate"
+		fi
+	done
+
+	keep="${named:-$section}"
+	for candidate in $bridge_sections; do
+		[ "$candidate" = "$keep" ] || uci delete "network.$candidate" || exit 1
+	done
+	bridge_duplicates_removed=1
 }
 
 migrate_bridge() {
 	local interface="network.$1" type device ifname has_ifname=0
-	local bridge_name="br-$1" bridge_matches=0 bridge bridge_type
+	local bridge_name="br-$1" bridge_sections bridge bridge_type
 
 	config_get type "$1" type
 	[ "$type" = "bridge" ] || return 0
@@ -57,21 +132,18 @@ migrate_bridge() {
 	fi
 
 	config_foreach find_bridge_device device
-	case "$bridge_matches:$bridge_type" in
-		0:*)
-			bridge="$(uci add network device)" || exit 1
-			uci set "network.$bridge.name=$bridge_name" || exit 1
-			uci set "network.$bridge.type=bridge" || exit 1
-			;;
-		1:bridge)
-			;;
-		*)
-			# There is no unambiguous bridge to update. Do not guess which
-			# definition is in use, or union ports that may have been removed.
+	if [ -z "$bridge_sections" ]; then
+		bridge="$(uci add network device)" || exit 1
+		uci set "network.$bridge.name=$bridge_name" || exit 1
+		uci set "network.$bridge.type=bridge" || exit 1
+	else
+		bridge="${bridge_sections%% *}"
+		config_get bridge_type "$bridge" type
+		if [ "$bridge" != "$bridge_sections" ] || [ "$bridge_type" != "bridge" ]; then
 			logger -t network-migrate-bridges "Leaving $1 unchanged: conflicting device definitions for $bridge_name"
 			return 0
-			;;
-	esac
+		fi
+	fi
 
 	if [ "$has_ifname" = 1 ]; then
 		# Legacy interface membership replaces, rather than extends, the bridge list.
@@ -91,7 +163,14 @@ migrate_bridge() {
 	uci delete "$interface.type" || exit 1
 }
 
-config_load network
+seen_bridge_sections=
+bridge_duplicates_removed=
+config_load network || exit 1
+reset_cb
+config_foreach deduplicate_bridge device
+if [ -n "$bridge_duplicates_removed" ]; then
+	config_load network || exit 1
+fi
 config_foreach migrate_bridge interface
 config_foreach migrate_ports device
 exit 0

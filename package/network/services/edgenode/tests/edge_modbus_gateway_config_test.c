@@ -18,13 +18,19 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <uci.h>
+#include <libubus.h>
+#include <libubox/blobmsg.h>
 
 static char directory[] = "/tmp/edge-gateway-config-XXXXXX";
 static char savedir[256];
 static bool fail_pending, corrupt_backup, restoring;
 static unsigned restore_commit_failures, restore_reload_failures, restore_attempts, sleeps;
-static int detach_result = -1, apply_reload_result;
+static int detach_result = -1, apply_reload_result, apply_dhcp_reload_result;
+static int apply_mwan_reload_result;
+static const char *lan_status_proto, *lan_status_address;
+static struct ubus_context lan_status_bus;
 static uint64_t now_ms;
+static bool fixture_exists(const char *name);
 
 enum { PAUSE_RELOAD = 1, PAUSE_WINDOW = 2, PAUSE_RESTORE = 4 };
 static unsigned pause_stages;
@@ -44,6 +50,10 @@ static const char *sandbox_path(const char *path, char output[512]) {
         snprintf(output, 512, "%s/board.json", directory);
         return output;
     }
+    if (!strcmp(path, "/proc/net/vlan/config")) {
+        snprintf(output, 512, "%s/live-vlans", directory);
+        return output;
+    }
     if (strncmp(path, prefix, strlen(prefix)))
         return path;
     const int length = snprintf(output, 512, "%s/%s", directory, path + strlen(prefix));
@@ -52,7 +62,8 @@ static const char *sandbox_path(const char *path, char output[512]) {
 }
 
 unsigned __wrap_if_nametoindex(const char *name) {
-    static const char *const present[] = {"lo", "eth0", "eth0.1", "phy0-ap0", "guest-test"};
+    static const char *const present[] = {"lo", "eth0", "eth0.1", "phy0-ap0", "guest-test",
+                                         "eth1", "usb0"};
     for (size_t i = 0; i < sizeof(present) / sizeof(present[0]); ++i)
         if (!strcmp(name, present[i]))
             return (unsigned)i + 1U;
@@ -67,6 +78,42 @@ DIR *__wrap_opendir(const char *path) {
     char mapped[512];
     snprintf(mapped, sizeof(mapped), "%s/sys-net%s", directory, path + sizeof(sysfs) - 1U);
     return __real_opendir(mapped);
+}
+
+struct ubus_context *__wrap_ubus_connect(const char *path) {
+    assert(!path);
+    return &lan_status_bus;
+}
+
+void __wrap_ubus_free(struct ubus_context *bus) { assert(bus == &lan_status_bus); }
+
+int __wrap_ubus_lookup_id(struct ubus_context *bus, const char *path, uint32_t *id) {
+    assert(bus == &lan_status_bus && !strcmp(path, "network.interface.lan"));
+    *id = 1;
+    return 0;
+}
+
+int __wrap_ubus_invoke_fd(struct ubus_context *bus, uint32_t id, const char *method,
+    struct blob_attr *message, ubus_data_handler_t reply, void *context, int timeout, int fd) {
+    assert(bus == &lan_status_bus && id == 1 && !strcmp(method, "status") && !message &&
+           timeout > 0 && fd == -1);
+    struct blob_buf result = {0};
+    struct ubus_request request = {.priv = context};
+    assert(!blob_buf_init(&result, 0));
+    blobmsg_add_u8(&result, "up", 1);
+    blobmsg_add_string(&result, "proto", lan_status_proto);
+    blobmsg_add_string(&result, "device", "br-lan");
+    blobmsg_add_string(&result, "l3_device", "br-lan");
+    void *addresses = blobmsg_open_array(&result, "ipv4-address");
+    if (lan_status_address) {
+        void *address = blobmsg_open_table(&result, NULL);
+        blobmsg_add_string(&result, "address", lan_status_address);
+        blobmsg_close_table(&result, address);
+    }
+    blobmsg_close_array(&result, addresses);
+    reply(&request, 0, result.head);
+    blob_buf_free(&result);
+    return 0;
 }
 
 int __real_open(const char *path, int flags, ...);
@@ -90,7 +137,9 @@ int __wrap_open(const char *path, int flags, ...) {
 FILE *__real_fopen(const char *path, const char *mode);
 FILE *__wrap_fopen(const char *path, const char *mode) {
     char mapped[512];
-    if (!strcmp(path, "/tmp/edgenode/network.backup") && !strcmp(mode, "r")) {
+    if ((!strcmp(path, "/tmp/edgenode/network.backup") ||
+         (!fixture_exists("network.backup") && !strcmp(path, "/tmp/edgenode/mwan3.backup"))) &&
+        !strcmp(mode, "r")) {
         restoring = true;
         assert(restore_attempts < 8U);
         if (restore_attempts++ == 0U)
@@ -106,6 +155,8 @@ FILE *__wrap_fopen(const char *path, const char *mode) {
 
 int __real_access(const char *path, int mode);
 int __wrap_access(const char *path, int mode) {
+    if ((!strcmp(path, "/etc/init.d/odhcpd") || !strcmp(path, "/etc/init.d/mwan3")) && mode == X_OK)
+        return 0;
     char mapped[512];
     return __real_access(sandbox_path(path, mapped), mode);
 }
@@ -117,12 +168,24 @@ int __wrap_unlink(const char *path) {
 }
 
 int __wrap_edge_process_run(const char *const argv[], int input, int output) {
-    assert(!strcmp(argv[0], "/etc/init.d/network") &&
-           !strcmp(argv[1], "reload") && !argv[2] && input == -1 && output == -1);
+    assert(!strcmp(argv[1], "reload") && input == -1 && output == -1);
+    const bool dnsmasq = !strcmp(argv[0], "/etc/init.d/dnsmasq");
+    const bool odhcpd = !strcmp(argv[0], "/etc/init.d/odhcpd");
+    const bool mwan3 = !strcmp(argv[0], "/etc/init.d/mwan3");
+    if (mwan3 || dnsmasq || odhcpd)
+        assert(!argv[2]);
+    else
+        assert(!strcmp(argv[0], "/etc/init.d/network"));
     char path[512];
-    snprintf(path, sizeof(path), "%s/reloads", directory);
+    const char *log = mwan3 ? "mwan-reloads" : dnsmasq || odhcpd ? "dhcp-reloads" : "reloads";
+    snprintf(path, sizeof(path), "%s/%s", directory, log);
+    const char event = mwan3 ? 'M' : dnsmasq ? 'D' : odhcpd ? 'O' : 'R';
     FILE *file = __real_fopen(path, "a");
-    assert(file && fputc('R', file) == 'R' && !fclose(file));
+    assert(file && fputc(event, file) == event && !fclose(file));
+    if (mwan3)
+        return !restoring ? apply_mwan_reload_result : 0;
+    if (dnsmasq || odhcpd)
+        return dnsmasq && !restoring ? apply_dhcp_reload_result : 0;
     if (!restoring) {
         checkpoint(PAUSE_RELOAD, 'A');
         if (pause_stages & PAUSE_RELOAD)
@@ -227,13 +290,25 @@ static void network_file_events(void) {
     ev_run(loop, EVRUN_NOWAIT);
     assert(changes > 0U);
     const unsigned after_config = changes;
+    config_file("watched-config/dhcp", "config dhcp 'lan'\n");
+    ev_run(loop, EVRUN_NOWAIT);
+    assert(changes > after_config);
+    const unsigned after_dhcp = changes;
+    config_file("watched-config/mwan3", "config rule 'default_rule_v4'\n");
+    ev_run(loop, EVRUN_NOWAIT);
+    assert(changes > after_dhcp);
+    const unsigned after_mwan3 = changes;
     config_file("network.pending", "pending");
     assert(!unlink(pending_path));
     ev_run(loop, EVRUN_NOWAIT);
-    assert(changes > after_config);
+    assert(changes > after_mwan3);
     edge_network_watch_close(watch);
     ev_loop_destroy(loop);
     snprintf(config_path, sizeof(config_path), "%s/watched-config/network", directory);
+    assert(!unlink(config_path));
+    snprintf(config_path, sizeof(config_path), "%s/watched-config/dhcp", directory);
+    assert(!unlink(config_path));
+    snprintf(config_path, sizeof(config_path), "%s/watched-config/mwan3", directory);
     assert(!unlink(config_path));
     snprintf(config_path, sizeof(config_path), "%s/watched-config", directory);
     assert(!rmdir(config_path));
@@ -247,17 +322,21 @@ static void node_file(const char *unit) {
     config_file("edgenode", contents);
 }
 
-static char *network_snapshot(void) {
+static char *uci_snapshot(const char *name) {
     struct uci_context *context = uci_alloc_context();
     struct uci_package *package = NULL;
     char *text = NULL;
     size_t size = 0;
     FILE *output = open_memstream(&text, &size);
-    assert(context && output && uci_load(context, "network", &package) == UCI_OK);
+    assert(context && output && uci_load(context, name, &package) == UCI_OK);
     assert(uci_export(context, output, package, true) == UCI_OK && !fclose(output));
     uci_unload(context, package);
     uci_free_context(context);
     return text;
+}
+
+static char *network_snapshot(void) {
+    return uci_snapshot("network");
 }
 
 static void expect_network(const char *expected) {
@@ -300,10 +379,13 @@ static void reset_network(void) {
     restore_commit_failures = restore_reload_failures = restore_attempts = sleeps = 0U;
     now_ms = 1000U;
     detach_result = -1;
-    apply_reload_result = 0;
+    apply_reload_result = apply_dhcp_reload_result = apply_mwan_reload_result = 0;
+    lan_status_proto = "dhcp";
+    lan_status_address = NULL;
     const char *files[] = {"network.backup", "network.pending",
         "network.rolled-back", "network.rollback-failed", "reloads", "delta/network",
-        "malformed-backup"};
+        "dhcp", "dhcp.backup", "dhcp-reloads", "delta/dhcp", "malformed-backup",
+        "mwan3", "mwan3.backup", "mwan-reloads", "delta/mwan3"};
     char path[512];
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
         snprintf(path, sizeof(path), "%s/%s", directory, files[i]);
@@ -340,8 +422,8 @@ static void prepare_network(const iot_edge_v1_NetworkConfigRequest *request) {
     assert(fixture_exists("network.backup"));
 }
 
-static pid_t start_worker(const uint8_t platform[16], const uint8_t request[16],
-                          unsigned stages) {
+static pid_t start_network_worker(const uint8_t platform[16], const uint8_t request[16],
+                                  unsigned stages, bool switch_mode) {
     int events[2], resume[2];
     if (stages)
         assert(!pipe(events) && !pipe(resume));
@@ -355,7 +437,7 @@ static pid_t start_worker(const uint8_t platform[16], const uint8_t request[16],
             pause_stages = stages;
         }
         detach_result = 0;
-        (void)edge_network_activate(30U, platform, request);
+        (void)edge_network_activate(30U, switch_mode, platform, request);
         _exit(99);
     }
     if (stages) {
@@ -364,6 +446,11 @@ static pid_t start_worker(const uint8_t platform[16], const uint8_t request[16],
         resume_write = resume[1];
     }
     return worker;
+}
+
+static pid_t start_worker(const uint8_t platform[16], const uint8_t request[16],
+                          unsigned stages) {
+    return start_network_worker(platform, request, stages, false);
 }
 
 static void expect_checkpoint(char expected) {
@@ -531,12 +618,210 @@ static void expect_bridge_capabilities(pb_size_t ports) {
 static void confirm_network(const iot_edge_v1_NetworkConfigRequest *request) {
     const uint8_t platform[16] = {1, 2, 3};
     uint8_t id[16];
-    const pid_t worker = start_worker(platform, request->request_id.bytes, PAUSE_WINDOW);
+    const pid_t worker = start_network_worker(platform, request->request_id.bytes, PAUSE_WINDOW,
+                                               request->switch_mode);
     expect_checkpoint('C');
     assert(edge_network_probe_ready(platform, id));
     assert(edge_network_confirm(platform, id));
     resume_worker();
     finish_worker(worker, 0);
+}
+
+static void expect_dhcp_report(const char *logical, bool known, bool enabled) {
+    iot_edge_v1_CapabilityReport report = iot_edge_v1_CapabilityReport_init_zero;
+    assert(edge_capability_collect_network(&report, "protected-test"));
+    for (pb_size_t index = 0; index < report.networks_count; ++index) {
+        const iot_edge_v1_NetworkCapability *network = &report.networks[index];
+        if (strcmp(network->name, logical) != 0)
+            continue;
+        assert(network->has_dhcp_server == known);
+        if (known)
+            assert(network->dhcp_server == enabled);
+        return;
+    }
+    assert(!"logical network was not reported");
+}
+
+static void expect_dhcp_pool(const char *logical, const char *mode) {
+    struct uci_context *context = uci_alloc_context();
+    struct uci_package *package = NULL;
+    assert(context && uci_load(context, "dhcp", &package) == UCI_OK);
+    struct uci_section *pool = uci_lookup_section(context, package, "pool");
+    assert(pool && !strcmp(uci_lookup_option_string(context, pool, "interface"), logical));
+    assert(!strcmp(uci_lookup_option_string(context, pool, "dhcpv4"), mode));
+    assert(!uci_lookup_option(context, pool, "ignore"));
+    assert(!strcmp(uci_lookup_option_string(context, pool, "ra"), "server"));
+    assert(!strcmp(uci_lookup_option_string(context, pool, "dhcpv6"), "relay"));
+    assert(!strcmp(uci_lookup_option_string(context, pool, "ndp"), "relay"));
+    assert(!strcmp(uci_lookup_option_string(context, pool, "start"), "0.0.0.4"));
+    assert(!strcmp(uci_lookup_option_string(context, pool, "limit"), "12"));
+    expect_uci_list(context, pool, "dhcp_option", (const char *[]){"6,192.0.2.53"}, 1U);
+    uci_free_context(context);
+}
+
+static void expect_dhcp_reloads(const char *expected) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/dhcp-reloads", directory);
+    FILE *file = fopen(path, "r");
+    assert(file);
+    for (; *expected; ++expected)
+        assert(fgetc(file) == *expected);
+    assert(fgetc(file) == EOF && !ferror(file) && !fclose(file));
+}
+
+static void reject_dhcp(const iot_edge_v1_NetworkConfigRequest *request, const char *reason) {
+    char error[257];
+    assert(!edge_network_prepare(request, "protected-test", error, sizeof(error)));
+    assert(strstr(error, reason));
+    assert(!fixture_exists("network.backup") && !fixture_exists("dhcp.backup"));
+}
+
+static void network_dhcp_checks(void) {
+    static const char pools[] =
+        "config dnsmasq\n option domain 'home'\n"
+        "config dhcp 'pool'\n option interface 'lan'\n option dhcpv4 'disabled'\n"
+        " option start '0.0.0.4'\n option limit '12'\n option ra 'server'\n"
+        " option dhcpv6 'relay'\n option ndp 'relay'\n list dhcp_option '6,192.0.2.53'\n"
+        "config dhcp 'lan'\n option interface 'guest'\n option ignore '1'\n";
+    const uint8_t platform[16] = {1, 2, 3};
+    reset_network();
+    char path[512];
+    snprintf(path, sizeof(path), "%s/sys-net", directory);
+    assert(!mkdir(path, 0700));
+    expect_dhcp_report("lan", false, false);
+
+    iot_edge_v1_NetworkConfigRequest request = network_request();
+    request.interfaces_count = 1U;
+    iot_edge_v1_NetworkInterfaceConfig *lan = &request.interfaces[0];
+    lan->operation = iot_edge_v1_NetworkConfigOperation_NETWORK_CONFIG_UPSERT;
+    strcpy(lan->logical_name, "lan");
+    strcpy(lan->device, "eth0");
+    lan->mode = iot_edge_v1_NetworkAddressMode_NETWORK_ADDRESS_STATIC;
+    strcpy(lan->ip, "192.0.2.1");
+    lan->prefix_length = 24U;
+    lan->dhcp_server = true; /* Value alone must not set the optional field. */
+    config_file("dhcp", pools);
+    char *baseline = uci_snapshot("dhcp");
+    expect_dhcp_report("lan", true, false);
+    prepare_network(&request);
+    assert(!fixture_exists("dhcp.backup"));
+    confirm_network(&request);
+    assert(!fixture_exists("dhcp-reloads"));
+    char *actual = uci_snapshot("dhcp");
+    assert(!strcmp(actual, baseline));
+    free(actual);
+
+    lan->has_dhcp_server = true;
+    lan->mode = iot_edge_v1_NetworkAddressMode_NETWORK_ADDRESS_DHCP;
+    reject_dhcp(&request, "requires static IPv4");
+    lan->mode = iot_edge_v1_NetworkAddressMode_NETWORK_ADDRESS_STATIC;
+    lan->operation = iot_edge_v1_NetworkConfigOperation_NETWORK_CONFIG_DELETE;
+    reject_dhcp(&request, "requires an interface upsert");
+    lan->operation = iot_edge_v1_NetworkConfigOperation_NETWORK_CONFIG_UPSERT;
+    config_file("dhcp", "config dhcp\n option interface 'lan'\n"
+                         "config dhcp\n list interface 'lan'\n");
+    expect_dhcp_report("lan", false, false);
+    reject_dhcp(&request, "ambiguous");
+    config_file("dhcp", "config dhcp\n option interface 'lan'\n option limit '0'\n");
+    reject_dhcp(&request, "no usable addresses");
+    config_file("dhcp", "config dhcp\n option interface 'lan'\n option ignore 'on'\n"
+                         " option ra 'server'\n");
+    expect_dhcp_report("lan", true, false);
+    reject_dhcp(&request, "ignored section with IPv6 services");
+
+    config_file("dhcp", pools);
+    prepare_network(&request);
+    assert(fixture_exists("dhcp.backup"));
+    expect_dhcp_pool("lan", "server");
+    expect_dhcp_report("lan", true, true);
+    confirm_network(&request);
+    assert(!fixture_exists("dhcp.backup"));
+    expect_dhcp_reloads("DO");
+    char *enabled = uci_snapshot("dhcp");
+    char *before = network_snapshot();
+
+    lan->dhcp_server = false;
+    strcpy(lan->ip, "192.0.2.2");
+    prepare_network(&request);
+    expect_dhcp_pool("lan", "disabled");
+    expect_dhcp_report("lan", true, false);
+    config_file("delta/dhcp", "dhcp.pool.ra='disabled'\n");
+    finish_worker(start_worker(platform, request.request_id.bytes, 0U), 0);
+    expect_rollback(platform, request.request_id.bytes, true);
+    expect_network(before);
+    actual = uci_snapshot("dhcp");
+    assert(!strcmp(actual, enabled) && !fixture_exists("dhcp.backup"));
+    free(actual);
+    expect_dhcp_reloads("DODODO");
+
+    prepare_network(&request);
+    apply_dhcp_reload_result = 7;
+    pid_t worker = start_worker(platform, request.request_id.bytes, PAUSE_RESTORE | PAUSE_WINDOW);
+    expect_checkpoint('R'); /* A service reload failure must not open confirmation. */
+    resume_worker();
+    finish_worker(worker, 0);
+    expect_rollback(platform, request.request_id.bytes, true);
+    expect_network(before);
+    expect_dhcp_report("lan", true, true);
+    expect_dhcp_reloads("DODODODDO");
+    apply_dhcp_reload_result = 0;
+    free(before);
+    free(enabled);
+
+    /* Switching away from static mode can explicitly clear DHCPv4. */
+    lan->mode = iot_edge_v1_NetworkAddressMode_NETWORK_ADDRESS_DHCP;
+    lan->ip[0] = '\0';
+    lan->prefix_length = 0U;
+    prepare_network(&request);
+    expect_dhcp_report("lan", true, false);
+    confirm_network(&request);
+    actual = uci_snapshot("dhcp");
+    assert(!strcmp(actual, baseline));
+    free(actual);
+    free(baseline);
+
+    lan->has_dhcp_server = false;
+    lan->mode = iot_edge_v1_NetworkAddressMode_NETWORK_ADDRESS_STATIC;
+    strcpy(lan->ip, "192.0.2.2");
+    lan->prefix_length = 24U;
+    strcpy(lan->previous_logical_name, "lan");
+    strcpy(lan->logical_name, "guest");
+    reject_dhcp(&request, "rename target is in use");
+    strcpy(lan->logical_name, "renamed");
+    prepare_network(&request);
+    expect_dhcp_pool("renamed", "disabled");
+    confirm_network(&request);
+    lan->previous_logical_name[0] = '\0';
+    lan->has_dhcp_server = lan->dhcp_server = true;
+    prepare_network(&request);
+    confirm_network(&request);
+    lan->has_dhcp_server = false;
+    lan->operation = iot_edge_v1_NetworkConfigOperation_NETWORK_CONFIG_DELETE;
+    prepare_network(&request);
+    confirm_network(&request);
+    lan->operation = iot_edge_v1_NetworkConfigOperation_NETWORK_CONFIG_UPSERT;
+    prepare_network(&request);
+    expect_dhcp_report("renamed", true, false);
+    confirm_network(&request);
+
+    /* A /30 masks the default start of 100 into the subnet. A gateway
+     * occupying its other host makes the very same pool unusable. */
+    lan->has_dhcp_server = true;
+    lan->prefix_length = 30U;
+    strcpy(lan->gateway, "192.0.2.1");
+    reject_dhcp(&request, "no usable addresses");
+    lan->gateway[0] = '\0';
+    prepare_network(&request);
+    expect_dhcp_report("renamed", true, true);
+    confirm_network(&request);
+
+    lan->prefix_length = 24U;
+    config_file("dhcp", "config dhcp 'untouched'\n option interface 'renamed'\n"
+                         " option ignore '1'\n option dhcpv6 'disabled'\n");
+    prepare_network(&request);
+    expect_dhcp_report("renamed", true, true);
+    confirm_network(&request);
+    assert(!rmdir(path));
 }
 
 static void network_bridge_checks(void) {
@@ -636,14 +921,314 @@ static void network_bridge_checks(void) {
     expect_bridge_capabilities(2U);
     confirm_network(&request);
 
+    /* IT694 switch mode moves the former WAN port into br-lan while the
+     * modem stays a separate uplink. IPv4 management comes from upstream DHCP. */
+    snprintf(network, sizeof(network), "%s%s", topology,
+        "config device\n option name 'br-lan'\n option type 'bridge'\n list ports 'eth0.1'\n"
+        "config interface 'lan'\n option proto 'static'\n option device 'br-lan'\n"
+        "config interface 'wan'\n option proto 'dhcp'\n option device 'eth0.2'\n"
+        "config interface 'wwan_4g'\n option proto 'dhcp'\n option device 'usb0'\n");
+    config_file("network", network);
+    config_file("dhcp", "config dhcp 'lan'\n option interface 'lan'\n"
+                        " option ra 'disabled'\n option dhcpv6 'disabled'\n");
+    config_file("sys-net/usb0", "");
+    ++request.request_id.bytes[0];
+    request.interfaces_count = 2U;
+    request.interfaces[1] = (iot_edge_v1_NetworkInterfaceConfig)
+        iot_edge_v1_NetworkInterfaceConfig_init_zero;
+    request.interfaces[1].operation = iot_edge_v1_NetworkConfigOperation_NETWORK_CONFIG_DELETE;
+    strcpy(request.interfaces[1].logical_name, "wan");
+    lan->mode = iot_edge_v1_NetworkAddressMode_NETWORK_ADDRESS_DHCP;
+    lan->ip[0] = lan->gateway[0] = '\0';
+    lan->prefix_length = 0U;
+    lan->bridge_ports_count = 2U;
+    lan->has_dhcp_server = true;
+    lan->dhcp_server = false;
+    strcpy(lan->bridge_ports[1], "usb0");
+    assert(!edge_network_prepare(&request, "usb0", error, sizeof(error)));
+    assert(!fixture_exists("network.backup"));
+    strcpy(lan->bridge_ports[1], "eth0.2");
+    assert(edge_network_prepare(&request, "usb0", error, sizeof(error)));
+    confirm_network(&request);
+
+    context = uci_alloc_context();
+    package = NULL;
+    assert(context && uci_load(context, "network", &package) == UCI_OK);
+    assert(!uci_lookup_section(context, package, "wan"));
+    struct uci_section *bridge = edge_network_bridge_section(context, package, "br-lan");
+    assert(bridge);
+    expect_uci_list(context, bridge, "ports", (const char *[]){"eth0.1", "eth0.2"}, 2U);
+    struct uci_section *wired = uci_lookup_section(context, package, "lan");
+    struct uci_section *modem = uci_lookup_section(context, package, "wwan_4g");
+    assert(wired && !strcmp(uci_lookup_option_string(context, wired, "proto"), "dhcp"));
+    assert(!strcmp(uci_lookup_option_string(context, wired, "device"), "br-lan"));
+    assert(modem && !strcmp(uci_lookup_option_string(context, modem, "device"), "usb0"));
+    uci_free_context(context);
+    expect_dhcp_report("lan", true, false);
+
     const char *const files[] = {"sys-net/eth0", "sys-net/eth0.1", "sys-net/phy0-ap0",
-                                  "board.json", "wireless"};
+                                  "sys-net/usb0", "board.json", "wireless"};
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
         snprintf(path, sizeof(path), "%s/%s", directory, files[i]);
         assert(!unlink(path));
     }
     snprintf(path, sizeof(path), "%s/sys-net", directory);
     assert(!rmdir(path));
+}
+
+static const char switch_vlan[] =
+    "config switch\n option name 'switch0'\n option enable_vlan '1'\n"
+    "config switch_vlan\n option device 'switch0'\n option vlan '1'\n option ports '1 2 3 4 6t'\n"
+    "config switch_vlan\n option device 'switch0'\n option vlan '2'\n option ports '0 6t'\n";
+static const char switch_wan6[] =
+    "config interface 'wan6'\n option device 'eth0.2'\n option proto 'dhcpv6'\n option metric '20'\n"
+    "config interface 'wan_6'\n option device '@wan'\n option proto 'dhcpv6'\n";
+
+static void managed_fixture(bool routed, const char *extra_network, const char *extra_mwan,
+                            const char *policy) {
+    reset_network();
+    config_file("board.json", routed ?
+        "{\"model\":{\"id\":\"tastek,it694\"},\"network\":{\"lan\":{\"device\":\"eth0.1\"},"
+        "\"wan\":{\"device\":\"eth0.2\"}},\"switch\":{\"switch0\":{\"ports\":[{\"num\":6,\"device\":\"eth0\"}]}}}" :
+        "{\"model\":{\"id\":\"ebyte,ecm30\"},\"network\":{\"lan\":{\"ports\":[\"eth0\",\"eth1\"]}}}");
+    config_file("live-vlans", "eth0.1 | 1 | eth0\n");
+    char network[4096];
+    snprintf(network, sizeof(network), "%s%s%s%s%s", routed ? switch_vlan : "",
+        routed ? "config interface 'wan'\n option device 'eth0.2'\n option proto 'dhcp'\n"
+                 " option metric '20'\n" : "",
+        "config interface 'wwan_4g'\n option device 'usb0'\n option proto 'dhcp'\n option metric '10'\n"
+        "config interface 'lan'\n option device 'br-lan'\n option proto 'static'\n"
+        " list dns '192.0.2.53'\n list ipaddr '192.0.2.1/24'\n option ip6assign '60'\n"
+        "config interface 'guest'\n option proto 'dhcp'\n option device 'guest-test'\n"
+        "config route 'guest_route'\n option interface 'guest'\n option target '198.51.100.0/24'\n"
+        "config device\n option name 'br-lan'\n option type 'bridge'\n option stp '1'\n",
+        routed ? " list ports 'eth0.1'\n" : " list ports 'eth0'\n list ports 'eth1'\n", extra_network);
+    config_file("network", network);
+    config_file("dhcp",
+        "config dhcp 'lan'\n option interface 'lan'\n option start '104'\n"
+        " option ra 'server'\n option dhcpv6 'server'\n option ndp 'relay'\n"
+        "config dhcp 'wan'\n option interface 'wan'\n option ignore '1'\n"
+        "config dhcp 'guest'\n option interface 'guest'\n option dhcpv4 'server'\n");
+    config_file("wireless", "config wifi-iface 'ap'\n option network 'lan'\n");
+    config_file("firewall", "config zone\n option name 'wan'\n list network 'wan'\n"
+                           " list network 'wan6'\n list network 'wwan_4g'\n");
+    char mwan3[4096];
+    snprintf(mwan3, sizeof(mwan3),
+        "config globals 'globals'\n option dtu_wired '%s'\n"
+        "config interface 'wan'\n option enabled '%u'\n option family 'ipv4'\n"
+        "config interface 'lan'\n option enabled '0'\n option family 'ipv4'\n"
+        "config interface 'wwan_4g'\n option enabled '1'\n option family 'ipv4'\n"
+        "config member 'dtu_wired_m1'\n option interface 'wan'\n option metric '1'\n option weight '1'\n"
+        "config member 'dtu_wired_m2'\n option interface 'wan'\n option metric '2'\n option weight '1'\n"
+        "config member 'dtu_4g_m1'\n option interface 'wwan_4g'\n option metric '1'\n option weight '1'\n"
+        "config member 'dtu_4g_m2'\n option interface 'wwan_4g'\n option metric '2'\n option weight '1'\n"
+        "config policy 'dtu_4g_first'\n list use_member 'dtu_4g_m1'\n list use_member 'dtu_wired_m2'\n"
+        " option last_resort 'unreachable'\n option dtu_require_online '1'\n"
+        "config policy 'dtu_wired_first'\n list use_member 'dtu_wired_m1'\n list use_member 'dtu_4g_m2'\n"
+        " option last_resort 'unreachable'\n option dtu_require_online '1'\n"
+        "config rule 'guest'\n option src_ip '198.51.100.0/24'\n option use_policy 'default'\n"
+        "config rule 'default_rule_v4'\n option family 'ipv4'\n option dest_ip '0.0.0.0/0'\n"
+        " option use_policy '%s'\n%s", routed ? "wan" : "none", routed, policy, extra_mwan);
+    config_file("mwan3", mwan3);
+}
+
+static iot_edge_v1_ManagedNetworkCapability managed_report(const char *protected_device) {
+    iot_edge_v1_CapabilityReport report = iot_edge_v1_CapabilityReport_init_zero;
+    assert(edge_capability_collect_network(&report, protected_device));
+    assert(report.has_managed_network ==
+           (report.managed_network.uplink_preference != 0 || report.managed_network.switch_ports_count != 0));
+    return report.managed_network;
+}
+
+static void expect_snapshot(const char *package, const char *expected) {
+    char *actual = uci_snapshot(package);
+    assert(!strcmp(actual, expected));
+    free(actual);
+}
+
+static void expect_switch_config(const char *first, const char *second) {
+    struct uci_context *context = uci_alloc_context();
+    struct uci_package *network = NULL, *dhcp = NULL;
+    assert(context && uci_load(context, "network", &network) == UCI_OK &&
+           uci_load(context, "dhcp", &dhcp) == UCI_OK);
+    struct uci_section *bridge = edge_network_bridge_section(context, network, "br-lan");
+    assert(bridge && !strcmp(uci_lookup_option_string(context, bridge, "stp"), "1"));
+    expect_uci_list(context, bridge, "ports", (const char *[]){first, second}, 2U);
+    struct uci_section *lan = uci_lookup_section(context, network, "lan");
+    assert(lan && !strcmp(uci_lookup_option_string(context, lan, "device"), "br-lan") &&
+           !strcmp(uci_lookup_option_string(context, lan, "proto"), "dhcp") &&
+           !strcmp(uci_lookup_option_string(context, lan, "delegate"), "0") &&
+           !strcmp(uci_lookup_option_string(context, lan, "iface6rd"), "0") &&
+           !uci_lookup_option(context, lan, "ipaddr") && !uci_lookup_option(context, lan, "ip6assign"));
+    expect_uci_list(context, lan, "dns", (const char *[]){"192.0.2.53"}, 1U);
+    assert(!uci_lookup_section(context, network, "wan") && !uci_lookup_section(context, network, "wan6") &&
+           !uci_lookup_section(context, network, "wan_6") && !uci_lookup_section(context, dhcp, "wan"));
+    struct uci_section *modem = uci_lookup_section(context, network, "wwan_4g");
+    assert(modem && !strcmp(uci_lookup_option_string(context, modem, "device"), "usb0"));
+    assert(uci_lookup_section(context, network, "guest_route"));
+    struct uci_section *server = uci_lookup_section(context, dhcp, "lan");
+    assert(server && !strcmp(uci_lookup_option_string(context, server, "start"), "104"));
+    const char *const keys[] = {"dhcpv4", "dhcpv6", "ra", "ndp"};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i)
+        assert(!strcmp(uci_lookup_option_string(context, server, keys[i]), "disabled"));
+    struct uci_section *guest = uci_lookup_section(context, dhcp, "guest");
+    assert(guest && !strcmp(uci_lookup_option_string(context, guest, "dhcpv4"), "server"));
+    uci_free_context(context);
+}
+
+static void managed_network_checks(void) {
+    const char *four_g = "dtu_4g_first", *wired = "dtu_wired_first";
+    const uint8_t owner[16] = {1, 2, 3};
+    uint8_t id[16];
+    char error[257], path[256];
+    snprintf(path, sizeof(path), "%s/sys-net", directory);
+    assert(!mkdir(path, 0700));
+    iot_edge_v1_NetworkConfigRequest request = network_request();
+    request.interfaces_count = 0U;
+    managed_fixture(true, switch_wan6, "", four_g);
+    char *network = network_snapshot(), *dhcp = uci_snapshot("dhcp"), *mwan3 = uci_snapshot("mwan3");
+    iot_edge_v1_ManagedNetworkCapability reported = managed_report("eth1");
+    assert(reported.uplink_preference == 1 && reported.switch_ports_count == 2U &&
+           !strcmp(reported.switch_ports[0], "eth0.1") && !strcmp(reported.switch_ports[1], "eth0.2") &&
+           !reported.switch_mode_active);
+    for (unsigned preference = 2U; preference > 0U; --preference) {
+        request.uplink_preference = (iot_edge_v1_NetworkUplinkPreference)preference;
+        assert(edge_network_prepare(&request, "eth1", error, sizeof(error)));
+        confirm_network(&request);
+        assert((unsigned)managed_report("eth1").uplink_preference == preference);
+        char *running = uci_snapshot("mwan3");
+        assert(strstr(running, "config rule 'guest'") && strstr(running, "option src_ip '198.51.100.0/24'"));
+        assert(strstr(running, preference == 2U ? "option use_policy 'dtu_wired_first'" :
+                                                 "option use_policy 'dtu_4g_first'"));
+        free(running);
+    }
+    assert(!reload_count() && fixture_exists("mwan-reloads"));
+    expect_network(network);
+    expect_snapshot("dhcp", dhcp);
+    expect_snapshot("mwan3", mwan3);
+
+    request.switch_mode = true;
+    request.uplink_preference = iot_edge_v1_NetworkUplinkPreference_NETWORK_UPLINK_WIRED_FIRST;
+    assert(!edge_network_prepare(&request, "eth0.2", error, sizeof(error)) && strstr(error, "protected"));
+    assert(managed_report("eth0.2").switch_ports_count == 0U);
+    request.interfaces_count = 1U;
+    assert(!edge_network_prepare(&request, "eth1", error, sizeof(error)) && strstr(error, "manual"));
+    request.interfaces_count = 0U;
+
+    /* A combined apply failure must restore every touched package. */
+    assert(edge_network_prepare(&request, "eth1", error, sizeof(error)));
+    expect_switch_config("eth0.1", "eth0.2");
+    apply_mwan_reload_result = 7;
+    pid_t worker = start_network_worker(owner, request.request_id.bytes, PAUSE_RESTORE, true);
+    expect_checkpoint('R');
+    assert(!edge_network_probe_ready(owner, id));
+    resume_worker();
+    finish_worker(worker, 0);
+    expect_rollback(owner, request.request_id.bytes, true);
+    expect_network(network);
+    expect_snapshot("dhcp", dhcp);
+    expect_snapshot("mwan3", mwan3);
+    assert(managed_report("eth1").uplink_preference == 1 && !managed_report("eth1").switch_mode_active);
+    apply_mwan_reload_result = 0;
+
+    /* An old static address, no lease, or a link-local address over a
+     * working mobile session is not enough to confirm the preset. */
+    assert(edge_network_prepare(&request, "eth1", error, sizeof(error)));
+    worker = start_network_worker(owner, request.request_id.bytes, PAUSE_WINDOW, true);
+    expect_checkpoint('C');
+    lan_status_proto = "static";
+    lan_status_address = "192.0.2.1";
+    assert(!edge_network_probe_ready(owner, id));
+    lan_status_proto = "dhcp";
+    lan_status_address = "169.254.1.1";
+    assert(!edge_network_probe_ready(owner, id));
+    lan_status_address = "192.0.2.22";
+    assert(edge_network_probe_ready(owner, id));
+    lan_status_address = NULL;
+    assert(!edge_network_confirm(owner, id)); /* Lease lost between ping and pong. */
+    resume_worker();
+    finish_worker(worker, 0);
+    expect_rollback(owner, request.request_id.bytes, true);
+    expect_network(network);
+    expect_snapshot("dhcp", dhcp);
+    expect_snapshot("mwan3", mwan3);
+    free(network);
+    free(dhcp);
+    free(mwan3);
+
+    const char *const conflict[] = {
+        "config interface 'other'\n option proto 'dhcp'\n option device 'eth0.2'\n",
+        "config route 'custom'\n option interface 'wan'\n option target '203.0.113.0/24'\n",
+        "config interface 'wan6'\n option device 'eth0.2'\n option proto 'dhcpv6'\n"
+        " option reqprefix '56'\n",
+        "config switch_vlan\n option device 'switch0'\n option vlan '7'\n option ports '0 6t'\n",
+        "config device\n option name 'br-custom'\n option type 'bridge'\n list ports 'usb0'\n",
+    };
+    for (size_t i = 0; i < sizeof(conflict) / sizeof(conflict[0]); ++i) {
+        managed_fixture(true, conflict[i], "", four_g);
+        assert(!managed_report("usb0").switch_ports_count);
+        assert(!edge_network_prepare(&request, "usb0", error, sizeof(error)));
+        assert(!fixture_exists("network.backup") && !fixture_exists("mwan3.backup"));
+    }
+    managed_fixture(true, switch_wan6, "config policy 'custom'\n list use_member 'dtu_wired_m1'\n", four_g);
+    assert(!managed_report("usb0").switch_ports_count);
+    assert(!edge_network_prepare(&request, "usb0", error, sizeof(error)));
+    managed_fixture(true, switch_wan6, "", "custom_default");
+    assert(!managed_report("usb0").uplink_preference);
+    assert(!edge_network_prepare(&request, "usb0", error, sizeof(error)));
+    managed_fixture(true, switch_wan6, "", wired);
+    config_file("live-vlans", "eth0.1 | 88 | eth0\n");
+    assert(!managed_report("usb0").switch_ports_count);
+    assert(!edge_network_prepare(&request, "usb0", error, sizeof(error)));
+    managed_fixture(true, switch_wan6, "", wired);
+    config_file("board.json", "{}");
+    reported = managed_report("usb0");
+    assert(!reported.switch_ports_count && !reported.uplink_preference);
+
+    for (unsigned routed = 0U; routed <= 1U; ++routed) {
+        managed_fixture(routed != 0U, routed ? switch_wan6 : "", "", four_g);
+        assert(edge_network_prepare(&request, "usb0", error, sizeof(error)));
+        expect_switch_config(routed ? "eth0.1" : "eth0", routed ? "eth0.2" : "eth1");
+        lan_status_address = "192.0.2.22";
+        confirm_network(&request);
+        reported = managed_report("usb0");
+        assert(reported.switch_mode_active && reported.switch_ports_count == 2U &&
+               reported.uplink_preference == 2);
+    }
+
+    /* IT692's eth1 really is the modem, unlike ECM30's second wired port. */
+    managed_fixture(false, "", "", four_g);
+    config_file("board.json",
+        "{\"model\":{\"id\":\"tastek,it692\"},\"network\":{\"lan\":{\"device\":\"eth0.1\"}},"
+        "\"switch\":{\"switch0\":{\"ports\":[{\"num\":6,\"device\":\"eth0\"}]}}}");
+    config_file("network",
+        "config switch\n option name 'switch0'\n option enable_vlan '1'\n"
+        "config switch_vlan\n option device 'switch0'\n option vlan '1'\n option ports '0 6t'\n"
+        "config device\n option name 'br-lan'\n option type 'bridge'\n list ports 'eth0.1'\n"
+        "config interface 'lan'\n option device 'br-lan'\n option proto 'static'\n"
+        "config interface 'wwan_4g'\n option device 'eth1'\n option proto 'dhcp'\n option metric '10'\n"
+        "config interface 'wwan_4g6'\n option device 'eth1'\n option proto 'dhcpv6'\n option metric '10'\n");
+    assert(edge_network_prepare(&request, "eth1", error, sizeof(error)));
+    lan_status_address = "192.0.2.22";
+    confirm_network(&request);
+    reported = managed_report("eth1");
+    assert(reported.switch_mode_active && reported.switch_ports_count == 1U &&
+           !strcmp(reported.switch_ports[0], "eth0.1"));
+    network = network_snapshot();
+    assert(strstr(network, "config interface 'wwan_4g6'") && strstr(network, "option device 'eth1'"));
+    free(network);
+    snprintf(path, sizeof(path), "%s/network", directory);
+    assert(!unlink(path));
+    reported = managed_report("eth1");
+    assert(!reported.switch_ports_count && !reported.uplink_preference);
+    snprintf(path, sizeof(path), "%s/sys-net", directory);
+    reset_network();
+    assert(!rmdir(path));
+    const char *const cleanup[] = {"board.json", "wireless", "firewall", "live-vlans"};
+    for (size_t i = 0; i < sizeof(cleanup) / sizeof(cleanup[0]); ++i) {
+        snprintf(path, sizeof(path), "%s/%s", directory, cleanup[i]);
+        assert(!unlink(path));
+    }
 }
 
 static void network_rollback_checks(void) {
@@ -679,7 +1264,7 @@ static void network_rollback_checks(void) {
         config_file("delta/network",
             "network.lan.proto='dhcp'\nnetwork.injected='interface'\n");
         fail_pending = pending_failure != 0U;
-        assert(!edge_network_activate(30U, platform, request.request_id.bytes));
+        assert(!edge_network_activate(30U, false, platform, request.request_id.bytes));
         expect_network(baseline);
         assert(reload_count() == 1U && !edge_network_pending());
         assert(!fixture_exists("network.backup"));
@@ -695,7 +1280,7 @@ static void network_rollback_checks(void) {
             corrupt_backup = failure == 0U;
             restore_commit_failures = failure == 1U ? 100U : 0U;
             restore_reload_failures = failure == 2U ? 100U : 0U;
-            assert(!edge_network_activate(30U, platform, request.request_id.bytes));
+            assert(!edge_network_activate(30U, false, platform, request.request_id.bytes));
             assert(!edge_network_pending());
             assert(reload_count() == (failure == 2U ? 1U : 0U));
             expect_rollback(platform, request.request_id.bytes, false);
@@ -801,6 +1386,8 @@ int main(void) {
     assert(edge_network_gateway_resolve("lan", false, device, error, sizeof(error)));
     assert(!strcmp(device, "new-device"));
     network_bridge_checks();
+    network_dhcp_checks();
+    managed_network_checks();
     network_rollback_checks();
     char path[256];
     snprintf(path, sizeof(path), "%s/network", directory); assert(!unlink(path));

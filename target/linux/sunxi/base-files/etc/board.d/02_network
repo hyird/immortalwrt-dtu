@@ -8,7 +8,8 @@ board_config_update
 case "$(board_name)" in
 	ebyte,ecm30)
 		ucidef_set_interface_lan "eth0 eth1"
-		ucidef_set_interface "wwan_4g" device "usb0" protocol "dhcp"
+		ucidef_set_interface "lan" metric "20"
+		ucidef_set_interface "wwan_4g" device "usb0" protocol "dhcp" metric "10" ipv6 "0"
 		;;
 esac
 

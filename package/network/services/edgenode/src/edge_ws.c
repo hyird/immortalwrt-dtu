@@ -453,7 +453,7 @@ static bool send_hello(edge_ws_session *session) {
     hello->supports_modbus_gateway_config = true;
     hello->supports_derived_output_types = true;
     hello->supports_node_io = hello->supports_external_io;
-    hello->network_config_version = 3U;
+    hello->network_config_version = 5U;
     hello->supports_logs = true;
     safe_copy(hello->log_level, sizeof(hello->log_level), edge_log_level());
     hello->supports_modem_control =
@@ -543,6 +543,9 @@ static bool send_capability_report(edge_ws_session *session,
     report->networks_count = network->networks_count;
     memcpy(report->networks, network->networks,
            network->networks_count * sizeof(network->networks[0]));
+    report->has_managed_network = network->has_managed_network;
+    if (report->has_managed_network)
+        report->managed_network = network->managed_network;
     report->has_vpn = session->vpn_capability_ready;
     if (report->has_vpn)
         report->vpn = session->vpn_capability;
@@ -1240,6 +1243,8 @@ static bool report_network_rollback(edge_ws_app *app, const uint8_t *expected_id
 
 static void handle_network_config(edge_ws_session *session,
                                   const iot_edge_v1_NetworkConfigRequest *request) {
+    const uint32_t rollback_timeout_sec = request->rollback_timeout_sec;
+    const bool switch_mode = request->switch_mode;
     uint8_t request_id[16] = {0};
     if (request->request_id.size == 16U)
         memcpy(request_id, request->request_id.bytes, sizeof(request_id));
@@ -1261,7 +1266,7 @@ static void handle_network_config(edge_ws_session *session,
     }
     bool reported_rollback = false;
     if (success &&
-        !edge_network_activate(request->rollback_timeout_sec,
+        !edge_network_activate(rollback_timeout_sec, switch_mode,
                                session->config->id, request_id)) {
         success = false;
         reported_rollback = report_network_rollback(session->app, request_id);

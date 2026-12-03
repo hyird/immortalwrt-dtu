@@ -30,6 +30,16 @@ if [ -e "$backport_target" ]; then
     rm "$backport_target"
 fi
 
+# Keep the upstream package and opt in to stricter failover only for DTU policies.
+mwan3_dir="$PWD/feeds/packages/net/mwan3"
+mwan3_patch="$PWD/scripts/mwan3-dtu-last-resort.patch"
+if patch --dry-run --forward --fuzz=0 -p1 -d "$mwan3_dir" < "$mwan3_patch" >/dev/null 2>&1; then
+    patch --forward --fuzz=0 -p1 -d "$mwan3_dir" < "$mwan3_patch"
+elif ! patch --dry-run --reverse --fuzz=0 -p1 -d "$mwan3_dir" < "$mwan3_patch" >/dev/null 2>&1; then
+    echo "mwan3 feed source changed; review DTU last-resort behavior" >&2
+    exit 1
+fi
+
 # The feeds helper scans the current package tree before installing a feed
 # source. Seed every in-tree/feed package referenced by a selected package,
 # including LuCI's host-side CSS/Lua minifiers, so the scan can resolve their
@@ -50,5 +60,7 @@ ln -s ../../../feeds/luci/contrib/package/lucihttp package/feeds/luci/lucihttp
 ./scripts/feeds install -p packages -f libev
 ./scripts/feeds install -p packages -f libwebsockets
 ./scripts/feeds install -p packages -f openssh-sftp-server
+./scripts/feeds install -p packages -f mwan3
 ./scripts/feeds install -p luci -f luci-light
 ./scripts/feeds install -p luci -f luci-proto-wireguard
+./scripts/feeds install -p luci -f luci-app-mwan3

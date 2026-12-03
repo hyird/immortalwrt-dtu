@@ -92,12 +92,12 @@ generate_static_network() {
 
 addr_offset=2
 generate_network() {
-	local ports device macaddr protocol type ipaddr netmask vlan
+	local ports device macaddr metric protocol type ipaddr netmask vlan ipv6
 	local bridge=$2
 
 	json_select network
 		json_select "$1"
-			json_get_vars device macaddr metric protocol ipaddr netmask vlan
+			json_get_vars device macaddr metric protocol ipaddr netmask vlan ipv6
 			json_get_values ports ports
 		json_select ..
 	json_select ..
@@ -158,6 +158,10 @@ generate_network() {
 		set network.$1.metric='$metric'
 		set network.$1.proto='none'
 	EOF
+	if [ "$ipv6" = 0 ]; then
+		uci set network.$1.ipv6='0'
+		uci set network.$1.delegate='0'
+	fi
 
 	case "$protocol" in
 		static)
@@ -183,12 +187,14 @@ generate_network() {
 			[ "$type" = "bridge" ] && device="br-$1"
 
 			uci set network.$1.proto='dhcp'
-			[ -e /proc/sys/net/ipv6 ] && {
+			[ "$ipv6" != 0 ] || uci set network.$1.iface6rd='0'
+			[ "$ipv6" != 0 ] && [ -e /proc/sys/net/ipv6 ] && {
 				uci -q batch <<-EOF
 					delete network.${1}6
 					set network.${1}6='interface'
 					set network.${1}6.device='$device'
 					set network.${1}6.proto='dhcpv6'
+					set network.${1}6.metric='$metric'
 				EOF
 			}
 		;;
@@ -199,13 +205,14 @@ generate_network() {
 				set network.$1.username='username'
 				set network.$1.password='password'
 			EOF
-			[ -e /proc/sys/net/ipv6 ] && {
+			[ "$ipv6" != 0 ] && [ -e /proc/sys/net/ipv6 ] && {
 				uci -q batch <<-EOF
 					set network.$1.ipv6='1'
 					delete network.${1}6
 					set network.${1}6='interface'
 					set network.${1}6.device='@${1}'
 					set network.${1}6.proto='dhcpv6'
+					set network.${1}6.metric='$metric'
 				EOF
 			}
 		;;

@@ -25,7 +25,10 @@ package_source = (checkout / 'package/network/services/edgenode/Makefile').read_
 package_version = re.search(r'(?m)^PKG_VERSION:=(\S+)$', package_source)[1]
 package_release = re.search(r'(?m)^PKG_RELEASE:=(\S+)$', package_source)[1]
 assert packages['edgenode'] == f'{package_version}-r{package_release}'
-for package in ('tcpdump-mini', 'luci-base', 'luci-app-edgenode', 'firewall4', 'busybox'):
+for package in ('tcpdump-mini', 'luci-base', 'luci-app-edgenode', 'firewall4', 'busybox',
+                'mwan3', 'luci-app-mwan3', 'iptables-nft', 'ip6tables-nft', 'ipset',
+                'kmod-nft-compat', 'kmod-ipt-ipset',
+                'kmod-ipt-conntrack-extra', 'kmod-ipt-ipopt'):
     assert package in packages, package
 checksums = dict((line.split()[-1].lstrip('*'), line.split()[0])
                  for line in (output / 'sha256sums').read_text().splitlines())
@@ -62,6 +65,19 @@ for profile in (('ebyte_ecm30',) if ecm30 else ('tastek_it692', 'tastek_it694'))
                     '-d', str(root), str(squashfs)], check=True, stdout=subprocess.DEVNULL)
     binary = root / 'usr/sbin/edgenode'
     assert package_version.encode() in binary.read_bytes()
+    for tool in ('mwan3', 'mwan3track', 'mwan3rtmon', 'ipset', 'xtables-nft-multi'):
+        assert (root / 'usr/sbin' / tool).stat().st_mode & 0o111, tool
+    assert (root / 'bin/ping').readlink().name == 'busybox', 'BusyBox ping is missing'
+    assert (root / 'lib/mwan3/libwrap_mwan3_sockopt.so.1.0').stat().st_mode & 0o111
+    for tool in ('iptables', 'ip6tables', 'iptables-restore', 'ip6tables-restore'):
+        assert (root / 'usr/sbin' / tool).readlink().name == 'xtables-nft-multi', tool
+    assert (root / 'etc/init.d/mwan3').stat().st_mode & 0o111
+    assert any(path.is_symlink() and path.readlink().name == 'mwan3'
+               for path in root.glob('etc/rc.d/S*mwan3')), 'mwan3 is not enabled on boot'
+    assert (root / 'usr/share/luci/menu.d/luci-app-mwan3.json').is_file()
+    mwan3_conffiles = (root / 'lib/apk/packages/mwan3.conffiles_static').read_text()
+    conffile_paths = {line.split()[0] for line in mwan3_conffiles.splitlines()}
+    assert {'/etc/config/mwan3', '/etc/mwan3.user'} <= conffile_paths
     if ecm30:
         assert 'dtu-io' in packages and (root / 'usr/sbin/dtu-io').is_file()
         assert (root / 'etc/init.d/dtu-io').stat().st_mode & 0o111

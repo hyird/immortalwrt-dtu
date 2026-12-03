@@ -71,7 +71,6 @@ run_hook
 [ "$(case_uci get edgenode.hardware.serial_rs485)" = 1 ]
 [ "$(case_uci get edgenode.modem.at_port)" = /dev/ttyUSB0 ]
 [ "$(case_uci get 4ginfo.modem.enabled)" = 1 ]
-[ "$(case_uci get network.wwan_4g.metric)" = 20 ]
 [ "$(case_uci get edgenode.custom.url)" = http://custom.invalid ]
 echo 'PASS first boot applies ECM30 hardware defaults and retains platforms'
 

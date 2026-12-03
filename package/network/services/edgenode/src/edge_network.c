@@ -31,6 +31,9 @@
 
 #define NETWORK_BOARD "/etc/board.json"
 #define NETWORK_BACKUP "/tmp/edgenode/network.backup"
+#define DHCP_BACKUP "/tmp/edgenode/dhcp.backup"
+#define MWAN3_BACKUP "/tmp/edgenode/mwan3.backup"
+#define MWAN3_SERVICE "/etc/init.d/mwan3"
 #define NETWORK_STATE_DIR "/tmp/edgenode"
 #define NETWORK_PENDING_NAME "network.pending"
 #define NETWORK_PENDING NETWORK_STATE_DIR "/" NETWORK_PENDING_NAME
@@ -48,10 +51,11 @@ typedef struct {
 typedef struct {
     edge_network_marker ids;
     uint64_t deadline_ms;
+    bool switch_mode;
 } edge_network_transaction;
 
-static bool reload_network(void);
-static bool restore_network_once(void);
+static bool reload_network(bool switch_mode, bool restoring);
+static bool restore_network_once(bool switch_mode);
 
 static void set_error(char *output, size_t capacity, const char *message) {
     edge_set_error(output, capacity, message != NULL ? message : "network error");
@@ -242,6 +246,63 @@ struct uci_section *edge_network_bridge_section(struct uci_context *context,
     struct uci_section *section;
     return unique_device_section(context, package, device, &section) && section != NULL &&
            section_type(context, section, "bridge") ? section : NULL;
+}
+
+/* config_get also reads a singleton UCI list as a scalar. */
+static const char *dhcp_option(struct uci_context *context, struct uci_section *section,
+                              const char *name, const char *fallback) {
+    struct uci_option *option = section != NULL ? uci_lookup_option(context, section, name) : NULL;
+    if (option == NULL)
+        return fallback;
+    const char *value;
+    if (option->type == UCI_TYPE_STRING) {
+        value = option->v.string;
+    } else {
+        struct uci_list *list = &option->v.list;
+        if (uci_list_empty(list) || list->next != list->prev)
+            return NULL;
+        value = list_to_element(list->next)->name;
+    }
+    return *value != '\0' ? value : fallback;
+}
+
+static bool unique_dhcp_section(struct uci_context *context, struct uci_package *package,
+                                const char *logical, struct uci_section **result) {
+    *result = NULL;
+    struct uci_element *element;
+    uci_foreach_element(&package->sections, element) {
+        struct uci_section *section = uci_to_section(element);
+        if (strcmp(section->type, "dhcp") != 0)
+            continue;
+        const char *interface = dhcp_option(context, section, "interface", NULL);
+        if (interface == NULL || strcmp(interface, logical) != 0)
+            continue;
+        if (*result != NULL)
+            return false;
+        *result = section;
+    }
+    return true;
+}
+
+static bool dhcp_ignored(struct uci_context *context, struct uci_section *section) {
+    const char *value = dhcp_option(context, section, "ignore", "");
+    return value != NULL &&
+           (strcmp(value, "1") == 0 || strcmp(value, "on") == 0 ||
+            strcmp(value, "true") == 0 || strcmp(value, "yes") == 0 ||
+            strcmp(value, "enabled") == 0);
+}
+
+bool edge_network_dhcp_server(struct uci_context *context, struct uci_package *package,
+                             const char *logical, bool static_ipv4, bool *enabled) {
+    struct uci_section *section;
+    if (package == NULL || !unique_dhcp_section(context, package, logical, &section))
+        return false;
+    const char *mode = dhcp_option(context, section, "dhcpv4", "");
+    if (mode == NULL)
+        return false;
+    *enabled = static_ipv4 && section != NULL && !dhcp_ignored(context, section) &&
+               strcmp(mode, "disabled") != 0;
+    return true;
 }
 
 static bool switch_vlan_enabled(struct uci_context *context, struct uci_package *package,
@@ -484,7 +545,27 @@ bool edge_network_interface_device(struct uci_context *context, struct uci_secti
     return valid_device_name(device);
 }
 
-typedef struct { char device[33], l3_device[33]; bool up; } edge_network_status;
+typedef struct {
+    char device[33], l3_device[33];
+    bool up, dhcp, ipv4;
+} edge_network_status;
+
+static bool has_management_ipv4(struct blob_attr *addresses) {
+    static const struct blobmsg_policy policy = {.name = "address", .type = BLOBMSG_TYPE_STRING};
+    struct blob_attr *item;
+    size_t remaining;
+    blobmsg_for_each_attr(item, addresses, remaining) {
+        struct blob_attr *address = NULL;
+        uint32_t ipv4;
+        if (blobmsg_type(item) == BLOBMSG_TYPE_TABLE &&
+            !blobmsg_parse(&policy, 1, &address, blobmsg_data(item), blobmsg_data_len(item)) &&
+            address && parse_ipv4(blobmsg_get_string(address), &ipv4) &&
+            (ipv4 >> 24U) != 0U && (ipv4 >> 24U) != 127U && (ipv4 >> 24U) < 224U &&
+            (ipv4 >> 16U) != 0xA9FEU)
+            return true;
+    }
+    return false;
+}
 
 static void network_status_reply(struct ubus_request *request, int type, struct blob_attr *message) {
     (void)type;
@@ -492,16 +573,40 @@ static void network_status_reply(struct ubus_request *request, int type, struct 
         {.name = "device", .type = BLOBMSG_TYPE_STRING},
         {.name = "l3_device", .type = BLOBMSG_TYPE_STRING},
         {.name = "up", .type = BLOBMSG_TYPE_BOOL},
+        {.name = "proto", .type = BLOBMSG_TYPE_STRING},
+        {.name = "ipv4-address", .type = BLOBMSG_TYPE_ARRAY},
     };
-    struct blob_attr *fields[3] = {0};
+    struct blob_attr *fields[sizeof(policy) / sizeof(policy[0])] = {0};
     if (!message) return;
-    blobmsg_parse(policy, 3, fields, blob_data(message), blob_len(message));
+    if (blobmsg_parse(policy, sizeof(fields) / sizeof(fields[0]), fields,
+                      blob_data(message), blob_len(message)))
+        return;
     edge_network_status *status = request->priv;
     if (fields[0] && strlen(blobmsg_get_string(fields[0])) < sizeof(status->device))
         snprintf(status->device, sizeof(status->device), "%s", blobmsg_get_string(fields[0]));
     if (fields[1] && strlen(blobmsg_get_string(fields[1])) < sizeof(status->l3_device))
         snprintf(status->l3_device, sizeof(status->l3_device), "%s", blobmsg_get_string(fields[1]));
     status->up = fields[2] && blobmsg_get_bool(fields[2]);
+    status->dhcp = fields[3] && !strcmp(blobmsg_get_string(fields[3]), "dhcp");
+    status->ipv4 = status->dhcp && fields[4] && has_management_ipv4(fields[4]);
+}
+
+static bool read_network_status(const char *logical_name, edge_network_status *status) {
+    struct ubus_context *bus = ubus_connect(NULL);
+    char object[64];
+    snprintf(object, sizeof(object), "network.interface.%s", logical_name);
+    uint32_t id;
+    const bool ok = bus && !ubus_lookup_id(bus, object, &id) &&
+        !ubus_invoke(bus, id, "status", NULL, network_status_reply, status, 1000);
+    if (bus)
+        ubus_free(bus);
+    return ok;
+}
+
+static bool switch_management_ready(void) {
+    edge_network_status status = {0};
+    return read_network_status("lan", &status) && status.up && status.ipv4 &&
+           !strcmp(status.device, "br-lan") && !strcmp(status.l3_device, "br-lan");
 }
 
 bool edge_network_gateway_resolve(const char *logical_name, bool runtime,
@@ -521,17 +626,9 @@ bool edge_network_gateway_resolve(const char *logical_name, bool runtime,
         return false;
     }
     if (!runtime) return true;
-    struct ubus_context *bus = ubus_connect(NULL);
-    char object[64];
-    snprintf(object, sizeof(object), "network.interface.%s", logical_name);
-    uint32_t id = 0;
+    /* During reload netifd can still report the old device. */
     edge_network_status status = {0};
-    const bool ok = bus && !ubus_lookup_id(bus, object, &id) &&
-        !ubus_invoke(bus, id, "status", NULL, network_status_reply, &status, 1000);
-    if (bus) ubus_free(bus);
-    /* During reload netifd can still report the old device. Never keep serving
-     * that device once UCI has assigned a different one to this identity. */
-    if (!ok || !status.up || strcmp(status.device, device)) {
+    if (!read_network_status(logical_name, &status) || !status.up || strcmp(status.device, device)) {
         set_error(error, error_size, "logical interface is down or its runtime device does not match UCI");
         return false;
     }
@@ -665,8 +762,13 @@ static void network_file_ready(struct ev_loop *loop, ev_io *io, int events) {
     for (size_t offset = 0; offset + sizeof(struct inotify_event) <= (size_t)count;) {
         const struct inotify_event *event = (const void *)(buffer + offset);
         if ((event->mask & IN_Q_OVERFLOW) ||
-            (event->len && ((event->wd == watch->config_watch && !strcmp(event->name, "network")) ||
-            (event->wd == watch->transaction_watch && !strcmp(event->name, NETWORK_PENDING_NAME))))) {
+            (event->len &&
+             ((event->wd == watch->config_watch &&
+               (!strcmp(event->name, "network") || !strcmp(event->name, "dhcp") ||
+                !strcmp(event->name, "mwan3") || !strcmp(event->name, "firewall") ||
+                !strcmp(event->name, "wireless"))) ||
+              (event->wd == watch->transaction_watch &&
+               !strcmp(event->name, NETWORK_PENDING_NAME))))) {
             watch->inventory_changed(watch->context);
             return;
         }
@@ -793,14 +895,24 @@ typedef struct {
     struct uci_package *package;
     const network_selection *selection;
     const char *protected_name;
-    bool modified;
+    bool modified, descendants;
 } network_ownership;
 
 static bool ownership_conflicts(const network_ownership *owner, const char *device) {
-    return owner->modified
-        ? protected_device(device, owner->protected_name)
-        : selection_has_device(owner->selection, device) ||
-          selection_has_bridge(owner->selection, device);
+    if (owner->modified)
+        return protected_device(device, owner->protected_name);
+    if (selection_has_device(owner->selection, device) ||
+        selection_has_bridge(owner->selection, device))
+        return true;
+    if (owner->descendants)
+        for (size_t i = 0; i < owner->selection->count; ++i) {
+            const char *parent = owner->selection->names[i];
+            const size_t length = strlen(parent);
+            if (!strncmp(parent, device, length) &&
+                (device[length] == '.' || device[length] == ':'))
+                return true;
+        }
+    return false;
 }
 
 static bool option_ownership_conflicts(const network_ownership *owner,
@@ -871,17 +983,9 @@ static bool option_ownership_conflicts(const network_ownership *owner,
 }
 
 static bool validate_existing_ownership(
+    struct uci_context *context, struct uci_package *package,
     const iot_edge_v1_NetworkConfigRequest *request, const char *protected_name,
     char *error, size_t error_size, network_selection *selection) {
-    struct uci_context *context = uci_alloc_context();
-    struct uci_package *package = NULL;
-    if (context == NULL || uci_load(context, "network", &package) != UCI_OK) {
-        if (context != NULL)
-            uci_free_context(context);
-        set_error(error, error_size, "cannot read UCI network configuration");
-        return false;
-    }
-
     bool valid = false;
     if (selection->missing != 0U) {
         visit_configured_vlans(context, package, match_selected_vlan, selection);
@@ -933,24 +1037,15 @@ static bool validate_existing_ownership(
     }
     valid = true;
 done:
-    uci_unload(context, package);
-    uci_free_context(context);
     return valid;
 }
 
-static bool validate_request(const iot_edge_v1_NetworkConfigRequest *request,
+static bool validate_interfaces(struct uci_context *context, struct uci_package *package,
+                             const iot_edge_v1_NetworkConfigRequest *request,
                              const char *protected_name, char *error, size_t error_size,
                              network_selection *selection) {
-    if (request == NULL || request->request_id.size != 16U ||
-        request->interfaces_count == 0U || request->interfaces_count > 8U) {
-        set_error(error, error_size,
-                  "network request must contain between one and eight interfaces");
-        return false;
-    }
-    if (request->rollback_timeout_sec < 30U ||
-        request->rollback_timeout_sec > 300U) {
-        set_error(error, error_size, "rollback timeout must be between 30 and 300 seconds");
-        return false;
+    if (request->interfaces_count == 0U || request->interfaces_count > 8U) {
+        set_error(error, error_size, "network request must contain between one and eight interfaces");
     }
     for (pb_size_t index = 0; index < request->interfaces_count; ++index) {
         const iot_edge_v1_NetworkInterfaceConfig *config = &request->interfaces[index];
@@ -982,8 +1077,13 @@ static bool validate_request(const iot_edge_v1_NetworkConfigRequest *request,
                 return false;
             }
         if (config->operation ==
-            iot_edge_v1_NetworkConfigOperation_NETWORK_CONFIG_DELETE)
+            iot_edge_v1_NetworkConfigOperation_NETWORK_CONFIG_DELETE) {
+            if (config->has_dhcp_server) {
+                set_error(error, error_size, "DHCPv4 server setting requires an interface upsert");
+                return false;
+            }
             continue;
+        }
         if (config->operation !=
             iot_edge_v1_NetworkConfigOperation_NETWORK_CONFIG_UPSERT) {
             set_error(error, error_size, "network operation is invalid");
@@ -994,6 +1094,11 @@ static bool validate_request(const iot_edge_v1_NetworkConfigRequest *request,
             config->mode !=
                 iot_edge_v1_NetworkAddressMode_NETWORK_ADDRESS_STATIC) {
             set_error(error, error_size, "address mode must be DHCP or static");
+            return false;
+        }
+        if (config->has_dhcp_server && config->dhcp_server &&
+            config->mode != iot_edge_v1_NetworkAddressMode_NETWORK_ADDRESS_STATIC) {
+            set_error(error, error_size, "DHCPv4 server requires static IPv4");
             return false;
         }
         if (config->bridge) {
@@ -1020,35 +1125,26 @@ static bool validate_request(const iot_edge_v1_NetworkConfigRequest *request,
         }
     }
     return validate_devices(request, protected_name, error, error_size, selection) &&
-           validate_existing_ownership(request, protected_name, error, error_size, selection);
+           validate_existing_ownership(context, package, request, protected_name,
+                                       error, error_size, selection);
 }
 
-static bool backup_network(void) {
-    struct uci_context *context = uci_alloc_context();
-    struct uci_package *package = NULL;
-    if (context == NULL || uci_load(context, "network", &package) != UCI_OK) {
-        if (context != NULL)
-            uci_free_context(context);
-        return false;
-    }
-    const int fd = open(NETWORK_BACKUP, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+static bool backup_package(struct uci_context *context, struct uci_package *package,
+                           const char *path) {
+    const int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     FILE *output = fd >= 0 ? fdopen(fd, "w") : NULL;
     if (output == NULL) {
         if (fd >= 0) {
             close(fd);
-            unlink(NETWORK_BACKUP);
+            unlink(path);
         }
-        uci_unload(context, package);
-        uci_free_context(context);
         return false;
     }
     const bool exported = uci_export(context, output, package, true) == UCI_OK &&
                           fflush(output) == 0 && fsync(fileno(output)) == 0;
     const bool closed = fclose(output) == 0;
-    uci_unload(context, package);
-    uci_free_context(context);
     if (!exported || !closed)
-        unlink(NETWORK_BACKUP);
+        unlink(path);
     return exported && closed;
 }
 
@@ -1093,6 +1189,160 @@ static bool add_list_option(struct uci_context *context, struct uci_package *pac
         .value = value,
     };
     return uci_add_list(context, &ptr) == UCI_OK;
+}
+
+static bool parse_uint32(const char *text, int base, uint32_t *value) {
+    /* ipcalc's assert_uint32 rejects non-normalized decimal limit/prefix
+     * values. The start offset goes through dhcp_calc first. */
+    if (text == NULL || !isdigit((unsigned char)*text) ||
+        (base == 10 && text[0] == '0' && text[1] != '\0'))
+        return false;
+    char *end;
+    errno = 0;
+    const unsigned long long number = strtoull(text, &end, base);
+    if (errno != 0 || *end != '\0' || number > UINT32_MAX)
+        return false;
+    *value = (uint32_t)number;
+    return true;
+}
+
+static bool dhcp_pool_usable(struct uci_context *context, struct uci_section *section,
+                             const iot_edge_v1_NetworkInterfaceConfig *config) {
+    const char *start_text = dhcp_option(context, section, "start", "100");
+    const char *limit_text = dhcp_option(context, section, "limit", "150");
+    const char *mask_text = dhcp_option(context, section, "netmask", "");
+    uint32_t address, start, limit;
+    if (!parse_ipv4(config->ip, &address) ||
+        (!parse_uint32(start_text, 0, &start) && !parse_ipv4(start_text, &start)) ||
+        !parse_uint32(limit_text, 10, &limit) || limit == 0U || mask_text == NULL)
+        return false;
+
+    uint32_t hostmask = UINT32_MAX >> config->prefix_length;
+    if (*mask_text != '\0') {
+        uint32_t mask, prefix;
+        if (parse_ipv4(mask_text, &mask)) {
+            hostmask = ~mask;
+            if ((hostmask & (hostmask + 1U)) != 0U)
+                return false;
+        } else if (parse_uint32(mask_text, 10, &prefix) && prefix <= 32U) {
+            hostmask = prefix == 32U ? 0U : UINT32_MAX >> prefix;
+        } else {
+            return false;
+        }
+    }
+
+    /* dnsmasq passes these offsets to ipcalc.sh, which masks start into the
+     * subnet rather than requiring the offset to be below the host count. */
+    const uint32_t host = address & hostmask;
+    const uint32_t lower = hostmask >= 3U ? 1U : 0U;
+    const uint32_t upper = hostmask - lower;
+    uint64_t first = start & hostmask;
+    if (first < lower)
+        first = lower;
+    if (first == host)
+        ++first;
+    uint64_t last = first + limit - 1U;
+    if (last > upper)
+        last = upper;
+    if (last == host) {
+        if (last == 0U)
+            return false;
+        --last;
+    }
+    if (first > last)
+        return false;
+    uint32_t gateway;
+    return first != last || !parse_ipv4(config->gateway, &gateway) ||
+           ((address & ~hostmask) | (uint32_t)first) != gateway;
+}
+
+static bool dhcp_ipv6_inactive(struct uci_context *context, struct uci_section *section) {
+    const char *const names[] = {"ra", "dhcpv6", "ndp"};
+    for (size_t index = 0; index < sizeof(names) / sizeof(names[0]); ++index) {
+        const char *mode = dhcp_option(context, section, names[index], "disabled");
+        if (mode == NULL || strcmp(mode, "disabled") != 0)
+            return false;
+    }
+    return true;
+}
+
+/* Stage changes without saving a delta. Retarget an existing section on
+ * rename; on deletion remove its binding so a reused name cannot serve it. */
+static bool stage_dhcp(struct uci_context *context, struct uci_package **package,
+                       const iot_edge_v1_NetworkConfigRequest *request, bool *changed,
+                       char *error, size_t error_size) {
+    bool attempted_load = false;
+    int loaded = UCI_ERR_NOTFOUND;
+    for (pb_size_t index = 0; index < request->interfaces_count; ++index) {
+        const iot_edge_v1_NetworkInterfaceConfig *config = &request->interfaces[index];
+        const bool deleting =
+            config->operation == iot_edge_v1_NetworkConfigOperation_NETWORK_CONFIG_DELETE;
+        const bool renaming = config->previous_logical_name[0] != '\0';
+        if (!deleting && !renaming && !config->has_dhcp_server)
+            continue;
+        if (!attempted_load) {
+            loaded = uci_load(context, "dhcp", package);
+            attempted_load = true;
+        }
+        if (loaded != UCI_OK) {
+            if (loaded == UCI_ERR_NOTFOUND && !config->has_dhcp_server)
+                continue;
+            set_error(error, error_size, "cannot read UCI DHCP configuration");
+            return false;
+        }
+
+        struct uci_section *section, *target;
+        const char *source = renaming ? config->previous_logical_name : config->logical_name;
+        if (!unique_dhcp_section(context, *package, source, &section) ||
+            (renaming && (!unique_dhcp_section(context, *package, config->logical_name, &target) ||
+                          target != NULL))) {
+            set_error(error, error_size, "UCI DHCP section is ambiguous or rename target is in use");
+            return false;
+        }
+
+        const bool enable = config->has_dhcp_server && config->dhcp_server;
+        const bool clear_ignore = enable && dhcp_ignored(context, section);
+        if (clear_ignore && !dhcp_ipv6_inactive(context, section)) {
+            set_error(error, error_size, "cannot enable DHCPv4 on an ignored section with IPv6 services");
+            return false;
+        }
+        if (enable && !dhcp_pool_usable(context, section, config)) {
+            set_error(error, error_size, "DHCPv4 lease pool has no usable addresses");
+            return false;
+        }
+        const char *desired = enable ? "server" : "disabled";
+        const char *mode = dhcp_option(context, section, "dhcpv4", "");
+        const bool set_mode = config->has_dhcp_server && (section != NULL || enable) &&
+                              (mode == NULL || strcmp(mode, desired) != 0);
+        if (!set_mode && !clear_ignore && !(section != NULL && (deleting || renaming)))
+            continue;
+
+        if (!*changed) {
+            if (!backup_package(context, *package, DHCP_BACKUP)) {
+                set_error(error, error_size, "cannot back up UCI DHCP configuration");
+                return false;
+            }
+            *changed = true;
+        }
+        if (deleting) {
+            struct uci_ptr ptr = {.p = *package, .s = section};
+            if (uci_delete(context, &ptr) == UCI_OK)
+                continue;
+            goto rejected;
+        }
+        const bool creating = section == NULL;
+        if ((creating && uci_add_section(context, *package, "dhcp", &section) != UCI_OK) ||
+            ((creating || renaming) &&
+             !set_option(context, *package, section, "interface", config->logical_name)) ||
+            (clear_ignore && !delete_option(context, *package, section, "ignore")) ||
+            (set_mode && !set_option(context, *package, section, "dhcpv4", desired)))
+            goto rejected;
+    }
+    return true;
+
+rejected:
+    set_error(error, error_size, "UCI rejected the DHCP configuration");
+    return false;
 }
 
 static bool migrate_legacy_bridge_options(struct uci_context *context,
@@ -1178,7 +1428,8 @@ static bool apply_interface(struct uci_context *context,
     if (config->previous_logical_name[0] != '\0') {
         struct uci_section *previous =
             uci_lookup_section(context, package, config->previous_logical_name);
-        if (previous == NULL)
+        if (previous == NULL || strcmp(previous->type, "interface") != 0 ||
+            uci_lookup_section(context, package, config->logical_name) != NULL)
             return false;
         struct uci_ptr rename_ptr = {
             .p = package,
@@ -1232,6 +1483,710 @@ static bool apply_interface(struct uci_context *context,
     return applied;
 }
 
+typedef struct {
+    const char *id, *modem;
+    const char *ports[2];
+    bool swconfig;
+} managed_board;
+
+static const managed_board managed_boards[] = {
+    {"tastek,it692", "eth1", {"eth0.1"}, true},
+    {"tastek,it694", "usb0", {"eth0.1", "eth0.2"}, true},
+    {"ebyte,ecm30", "usb0", {"eth0", "eth1"}, false},
+};
+
+static bool equals(const char *actual, const char *expected) {
+    return actual != NULL && !strcmp(actual, expected);
+}
+
+static bool value_is(struct uci_context *context, struct uci_section *section,
+                     const char *key, const char *value) {
+    return section && equals(uci_lookup_option_string(context, section, key), value);
+}
+
+static bool type_is(const struct uci_section *section, const char *type) {
+    return section && !strcmp(section->type, type);
+}
+
+static bool only_options(const struct uci_section *section, const char *keys) {
+    struct uci_element *option;
+    uci_foreach_element(&section->options, option) {
+        const size_t length = strlen(option->name);
+        const char *rest = keys, *key;
+        size_t size;
+        while ((key = next_device_token(&rest, &size)) != NULL)
+            if (size == length && !memcmp(option->name, key, size))
+                break;
+        if (key == NULL)
+            return false;
+    }
+    return true;
+}
+
+/* Match every token (not just a truncated copy of a UCI string or list). */
+static bool match_tokens(const char *value, const char *const names[], size_t count,
+                         unsigned *seen) {
+    size_t length;
+    const char *token;
+    while ((token = next_device_token(&value, &length)) != NULL) {
+        size_t i = 0;
+        for (; i < count; ++i)
+            if (strlen(names[i]) == length && !memcmp(token, names[i], length))
+                break;
+        if (i == count || (*seen & (1U << i)))
+            return false;
+        *seen |= 1U << i;
+    }
+    return true;
+}
+
+static bool option_mask(struct uci_context *context, struct uci_section *section,
+                        const char *option, const char *const names[], size_t count,
+                        unsigned *seen) {
+    struct uci_option *value = uci_lookup_option(context, section, option);
+    if (!value)
+        return true;
+    if (value->type == UCI_TYPE_STRING)
+        return match_tokens(value->v.string, names, count, seen);
+    struct uci_element *item;
+    uci_foreach_element(&value->v.list, item)
+        if (!match_tokens(item->name, names, count, seen))
+            return false;
+    return true;
+}
+
+static struct json_object *board_field(struct json_object *object, const char *key) {
+    struct json_object *result;
+    return json_object_object_get_ex(object, key, &result) ? result : NULL;
+}
+
+static const char *board_string(struct json_object *object, const char *key) {
+    struct json_object *field = board_field(object, key);
+    return json_object_is_type(field, json_type_string) ? json_object_get_string(field) : NULL;
+}
+
+static struct json_object *read_board(void) {
+    const int fd = open(NETWORK_BOARD, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return NULL;
+    struct json_object *board = json_object_from_fd(fd);
+    close(fd);
+    return board;
+}
+
+static bool exact_binding(struct uci_context *context, struct uci_section *section,
+                          const char *first, const char *second) {
+    const char *const names[] = {first, second};
+    const size_t count = second ? 2U : 1U;
+    unsigned seen = 0U;
+    return option_mask(context, section, "device", names, count, &seen) &&
+           option_mask(context, section, "ifname", names, count, &seen) &&
+           (seen == 1U || seen == 2U);
+}
+
+static const managed_board *find_managed_board(struct json_object *board,
+    struct uci_context *context, struct uci_package *network) {
+    const char *id = board_string(board_field(board, "model"), "id");
+    for (size_t i = 0; i < sizeof(managed_boards) / sizeof(managed_boards[0]); ++i) {
+        const managed_board *candidate = &managed_boards[i];
+        if (!equals(id, candidate->id))
+            continue;
+        struct uci_section *modem = uci_lookup_section(context, network, "wwan_4g");
+        return type_is(modem, "interface") && value_is(context, modem, "proto", "dhcp") &&
+               exact_binding(context, modem, candidate->modem, NULL) &&
+               !uci_lookup_option(context, modem, "ports") &&
+               !section_type(context, modem, "bridge") &&
+               if_nametoindex(candidate->modem) ? candidate : NULL;
+    }
+    return NULL;
+}
+
+/* A missing VLAN can be instantiated by netifd from verified board/UCI
+ * topology. An existing name must actually be the expected Linux 802.1Q link. */
+static bool live_stock_vlans(bool two_ports) {
+    unsigned needed = 0U;
+    if (if_nametoindex("eth0.1"))
+        needed |= 1U << 1U;
+    if (two_ports && if_nametoindex("eth0.2"))
+        needed |= 1U << 2U;
+    if (!needed)
+        return true;
+    FILE *file = fopen("/proc/net/vlan/config", "r");
+    if (!file)
+        return false;
+    char line[128];
+    while (needed && fgets(line, sizeof(line), file)) {
+        char name[IFNAMSIZ], parent[IFNAMSIZ];
+        unsigned vid;
+        if (sscanf(line, "%15s | %u | %15s", name, &vid, parent) != 3 || strcmp(parent, "eth0"))
+            continue;
+        if (vid == 1U && !strcmp(name, "eth0.1"))
+            needed &= ~(1U << 1U);
+        else if (vid == 2U && !strcmp(name, "eth0.2"))
+            needed &= ~(1U << 2U);
+    }
+    fclose(file);
+    return needed == 0U;
+}
+
+static bool stock_swconfig_ports(struct json_object *board, struct uci_context *context,
+                                struct uci_package *network, bool two_ports) {
+    struct json_object *sw = board_field(board_field(board, "switch"), "switch0");
+    struct json_object *ports = board_field(sw, "ports");
+    bool cpu = false;
+    if (!json_object_is_type(ports, json_type_array) || !if_nametoindex("eth0"))
+        return false;
+    for (size_t i = 0; i < json_object_array_length(ports); ++i) {
+        struct json_object *port = json_object_array_get_idx(ports, i);
+        if (!equals(board_string(port, "device"), "eth0"))
+            continue;
+        struct json_object *num = board_field(port, "num");
+        if (cpu || !json_object_is_type(num, json_type_int) || json_object_get_int(num) != 6)
+            return false;
+        cpu = true;
+    }
+    if (!cpu)
+        return false;
+
+    const char *const single[] = {"0", "6t"};
+    const char *const routed[] = {"1", "2", "3", "4", "6t"};
+    unsigned vlans = 0, switches = 0;
+    struct uci_element *element;
+    uci_foreach_element(&network->sections, element) {
+        struct uci_section *section = uci_to_section(element);
+        if (type_is(section, "switch")) {
+            if (strcmp(element->name, "switch0") && !value_is(context, section, "name", "switch0"))
+                continue;
+            if (++switches != 1U || !value_is(context, section, "enable_vlan", "1"))
+                return false;
+        } else if (type_is(section, "switch_port") && value_is(context, section, "device", "switch0")) {
+            /* Any per-port VLAN override makes the observed layout ambiguous. */
+            return false;
+        } else if (type_is(section, "switch_vlan") && value_is(context, section, "device", "switch0")) {
+            unsigned long vid;
+            unsigned members = 0U;
+            if (!vlan_id(uci_lookup_option_string(context, section, "vlan"), &vid) ||
+                vid > (two_ports ? 2U : 1U) || (vlans & (1U << vid)) ||
+                !only_options(section, "device vlan ports"))
+                return false;
+            const bool lan = two_ports && vid == 1U;
+            const size_t count = lan ? 5U : 2U;
+            if (!option_mask(context, section, "ports", lan ? routed : single, count, &members) ||
+                members != (1U << count) - 1U ||
+                !vlan_device_compatible(context, network, vid == 1U ? "eth0.1" : "eth0.2", "eth0", vid))
+                return false;
+            vlans |= 1U << vid;
+        }
+    }
+    return switches == 1U && vlans == (two_ports ? 6U : 2U) && live_stock_vlans(two_ports);
+}
+
+static bool stock_board_ports(const managed_board *board, struct json_object *metadata,
+                              struct uci_context *context, struct uci_package *network) {
+    struct json_object *lan = board_field(board_field(metadata, "network"), "lan");
+    if (board->swconfig) {
+        struct json_object *wan = board_field(board_field(metadata, "network"), "wan");
+        return equals(board_string(lan, "device"), board->ports[0]) &&
+               (!board->ports[1] || equals(board_string(wan, "device"), board->ports[1])) &&
+               stock_swconfig_ports(metadata, context, network, board->ports[1] != NULL);
+    }
+    struct json_object *ports = board_field(lan, "ports");
+    unsigned seen = 0U;
+    if (!json_object_is_type(ports, json_type_array) || json_object_array_length(ports) != 2U)
+        return false;
+    for (size_t i = 0; i < 2U; ++i) {
+        struct json_object *port = json_object_array_get_idx(ports, i);
+        if (!json_object_is_type(port, json_type_string) ||
+            !match_tokens(json_object_get_string(port), board->ports, 2U, &seen))
+            return false;
+    }
+    return seen == 3U && if_nametoindex(board->ports[0]) && if_nametoindex(board->ports[1]);
+}
+
+static bool managed_policy(struct uci_context *context, struct uci_package *mwan3,
+                          const char *name, const char *first, const char *second) {
+    struct uci_section *policy = uci_lookup_section(context, mwan3, name);
+    unsigned members = 0U;
+    return type_is(policy, "policy") && only_options(policy, "use_member last_resort dtu_require_online") &&
+           value_is(context, policy, "last_resort", "unreachable") &&
+           value_is(context, policy, "dtu_require_online", "1") &&
+           option_mask(context, policy, "use_member", (const char *const[]){first, second}, 2U, &members) &&
+           members == 3U;
+}
+
+static bool managed_member(struct uci_context *context, struct uci_package *mwan3,
+                          const char *name, const char *network, const char *metric) {
+    struct uci_section *member = uci_lookup_section(context, mwan3, name);
+    return type_is(member, "member") && value_is(context, member, "interface", network) &&
+           value_is(context, member, "metric", metric) && value_is(context, member, "weight", "1");
+}
+
+static bool managed_mwan_wired(struct uci_context *context, struct uci_package *mwan3) {
+    struct uci_section *globals = uci_lookup_section(context, mwan3, "globals");
+    const char *wired = type_is(globals, "globals")
+        ? uci_lookup_option_string(context, globals, "dtu_wired") : NULL;
+    const bool wan = equals(wired, "wan"), lan = equals(wired, "lan");
+    if (!wan && !lan && !equals(wired, "none"))
+        return false;
+    const char *const trackers[] = {"wan", "lan", "wwan_4g"};
+    const bool enabled[] = {wan, lan, true};
+    for (size_t i = 0; i < 3U; ++i) {
+        struct uci_section *tracker = uci_lookup_section(context, mwan3, trackers[i]);
+        if (!type_is(tracker, "interface") || !value_is(context, tracker, "family", "ipv4") ||
+            !value_is(context, tracker, "enabled", enabled[i] ? "1" : "0"))
+            return false;
+    }
+    return managed_member(context, mwan3, "dtu_wired_m1", lan ? "lan" : "wan", "1") &&
+           managed_member(context, mwan3, "dtu_wired_m2", lan ? "lan" : "wan", "2") &&
+           managed_member(context, mwan3, "dtu_4g_m1", "wwan_4g", "1") &&
+           managed_member(context, mwan3, "dtu_4g_m2", "wwan_4g", "2");
+}
+
+static const char *const uplink_policies[] = {NULL, "dtu_4g_first", "dtu_wired_first"};
+
+static bool managed_policies(struct uci_context *context, struct uci_package *mwan3) {
+    return managed_policy(context, mwan3, uplink_policies[1], "dtu_4g_m1", "dtu_wired_m2") &&
+           managed_policy(context, mwan3, uplink_policies[2], "dtu_wired_m1", "dtu_4g_m2");
+}
+
+static iot_edge_v1_NetworkUplinkPreference uplink_preference(struct uci_context *context,
+    struct uci_package *mwan3) {
+    if (!mwan3 || access(MWAN3_SERVICE, X_OK) != 0 || !managed_mwan_wired(context, mwan3) ||
+        !managed_policies(context, mwan3))
+        return iot_edge_v1_NetworkUplinkPreference_NETWORK_UPLINK_UNSPECIFIED;
+    struct uci_section *rule = uci_lookup_section(context, mwan3, "default_rule_v4");
+    if (type_is(rule, "rule") && only_options(rule, "dest_ip use_policy family") &&
+        value_is(context, rule, "family", "ipv4") && value_is(context, rule, "dest_ip", "0.0.0.0/0"))
+        for (size_t i = 1; i < sizeof(uplink_policies) / sizeof(uplink_policies[0]); ++i)
+            if (value_is(context, rule, "use_policy", uplink_policies[i]))
+                return (iot_edge_v1_NetworkUplinkPreference)i;
+    return iot_edge_v1_NetworkUplinkPreference_NETWORK_UPLINK_UNSPECIFIED;
+}
+
+typedef struct {
+    struct uci_section *retire[3], *lan_dhcp, *retire_dhcp[3];
+    bool active, rebind_mwan3;
+} switch_plan;
+
+static const char *const wan_names[] = {"wan", "wan6", "wan_6"};
+
+static bool option_absent_or(struct uci_context *context, struct uci_section *section,
+                             const char *name, const char *allowed) {
+    return !uci_lookup_option(context, section, name) ||
+           value_is(context, section, name, "") || value_is(context, section, name, allowed);
+}
+
+static bool stock_wan(struct uci_context *context, struct uci_package *network,
+                      const managed_board *board, switch_plan *plan) {
+    for (size_t i = 0; i < sizeof(wan_names) / sizeof(wan_names[0]); ++i) {
+        struct uci_section *section = uci_lookup_section(context, network, wan_names[i]);
+        plan->retire[i] = section;
+        if (!section)
+            continue;
+        if (!type_is(section, "interface") || !board->ports[1])
+            return false;
+        if (i == 0U) {
+            if (!exact_binding(context, section, board->ports[1], NULL) ||
+                !value_is(context, section, "proto", "dhcp") ||
+                !only_options(section, "device ifname type proto metric ipv6 delegate iface6rd") ||
+                !option_absent_or(context, section, "type", ""))
+                return false;
+        } else if (!plan->retire[0] ||
+                   !exact_binding(context, section, board->ports[1], "@wan") ||
+                   !value_is(context, section, "proto", "dhcpv6") ||
+                   !only_options(section, "device ifname proto metric") ||
+                   !option_absent_or(context, section, "metric",
+                        dhcp_option(context, plan->retire[0], "metric", ""))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool switch_dhcp(struct uci_context *context, struct uci_package *dhcp, switch_plan *plan) {
+    if (!dhcp || !unique_dhcp_section(context, dhcp, "lan", &plan->lan_dhcp))
+        return false;
+    for (size_t i = 0; i < sizeof(wan_names) / sizeof(wan_names[0]); ++i)
+        if (!unique_dhcp_section(context, dhcp, wan_names[i], &plan->retire_dhcp[i]))
+            return false;
+    struct uci_element *element;
+    uci_foreach_element(&dhcp->sections, element) {
+        struct uci_section *section = uci_to_section(element);
+        if (!type_is(section, "dhcp"))
+            continue;
+        const network_selection selected = {.names = {"lan", "wan", "wan6", "wan_6"}, .count = 4U};
+        const network_ownership owner = {.selection = &selected};
+        if (section == plan->lan_dhcp ||
+            !option_ownership_conflicts(&owner, uci_lookup_option(context, section, "interface"),
+                                        false, false))
+            continue;
+        bool eligible = false;
+        for (size_t i = 0; i < sizeof(wan_names) / sizeof(wan_names[0]); ++i)
+            eligible |= section == plan->retire_dhcp[i];
+        if (!eligible || !dhcp_ignored(context, section) || !dhcp_ipv6_inactive(context, section) ||
+            !only_options(section, "interface ignore dhcpv4 dhcpv6 ra ndp"))
+            return false;
+    }
+    return true;
+}
+
+static bool references(struct uci_context *context, struct uci_section *section,
+                       const char *key, const network_selection *selection, bool vlan_ports) {
+    const network_ownership owner = {.selection = selection, .descendants = true};
+    return option_ownership_conflicts(&owner, uci_lookup_option(context, section, key),
+                                      false, vlan_ports);
+}
+
+static bool switch_network_conflicts(struct uci_context *context, struct uci_package *network,
+    const managed_board *board, struct uci_section *lan, struct uci_section *bridge,
+    const switch_plan *plan) {
+    network_selection devices = {.names = {board->ports[0], "br-lan"},
+                                 .count = 2U};
+    if (board->ports[1])
+        devices.names[devices.count++] = board->ports[1];
+    if (board->swconfig)
+        devices.names[devices.count++] = "eth0";
+    network_selection aliases = {.names = {"@lan", "@wan", "@wan6", "@wan_6"}, .count = 4U};
+    network_selection logical = {.names = {"lan", "wan", "wan6", "wan_6"}, .count = 4U};
+    struct uci_element *element;
+    uci_foreach_element(&network->sections, element) {
+        struct uci_section *section = uci_to_section(element);
+        if (section == lan || section == bridge || section == plan->retire[0] ||
+            section == plan->retire[1] || section == plan->retire[2])
+            continue;
+        const char *name = type_is(section, "device")
+            ? uci_lookup_option_string(context, section, "name") : NULL;
+        if (name && selection_has_device(&devices, name)) {
+            if (only_options(section, "name macaddr mtu mtu6"))
+                continue; /* Physical-device properties without alternate ownership. */
+            if (board->swconfig && (equals(name, board->ports[0]) ||
+                                    (board->ports[1] && equals(name, board->ports[1]))) &&
+                section_type(context, section, "8021q") &&
+                only_options(section, "name type ifname vid macaddr mtu mtu6"))
+                continue; /* Same parent and VID were verified against stock swconfig. */
+            return true;
+        }
+        const network_selection modem = {.names = {board->modem, "@wwan_4g"}, .count = 2U};
+        const bool modem_interface = type_is(section, "interface") &&
+            (equals(element->name, "wwan_4g") ||
+             ((equals(element->name, "wwan_4g6") || equals(element->name, "wwan_4g_6")) &&
+              value_is(context, section, "proto", "dhcpv6") &&
+              exact_binding(context, section, board->modem, "@wwan_4g")));
+        if (!modem_interface && (references(context, section, "device", &modem, false) ||
+            references(context, section, "ifname", &modem, false) ||
+            references(context, section, "ports", &modem, type_is(section, "bridge-vlan"))))
+            return true;
+        if (references(context, section, "device", &devices, false) ||
+            references(context, section, "ifname", &devices, false) ||
+            references(context, section, "name", &devices, false) ||
+            references(context, section, "ports", &devices, type_is(section, "bridge-vlan")) ||
+            references(context, section, "device", &aliases, false) ||
+            references(context, section, "ifname", &aliases, false) ||
+            references(context, section, "interface", &logical, false) ||
+            references(context, section, "in", &logical, false) ||
+            references(context, section, "out", &logical, false))
+            return true;
+    }
+    return false;
+}
+
+static int optional_package(struct uci_context *context, const char *name, struct uci_package **out) {
+    const int rc = uci_load(context, name, out);
+    return rc == UCI_ERR_NOTFOUND ? UCI_OK : rc;
+}
+
+static bool switch_external_conflicts(struct uci_context *context, const managed_board *board,
+                                      struct uci_package *mwan3, bool managed) {
+    const network_selection wan = {.names = {"wan", "wan6", "wan_6"}, .count = 3U};
+    network_selection devices = {.names = {board->ports[0], "br-lan"}, .count = 2U};
+    if (board->ports[1])
+        devices.names[devices.count++] = board->ports[1];
+    if (mwan3) {
+        const network_selection wired = {.names = {"lan", "wan", "wan6", "wan_6"}, .count = 4U};
+        const network_selection members = {.names = {"dtu_wired_m1", "dtu_wired_m2"}, .count = 2U};
+        const bool policies = managed && managed_policies(context, mwan3);
+        struct uci_element *element;
+        uci_foreach_element(&mwan3->sections, element) {
+            struct uci_section *section = uci_to_section(element);
+            if ((managed && type_is(section, "interface") &&
+                 (equals(element->name, "wan") || equals(element->name, "lan"))) ||
+                (managed && type_is(section, "member") && selection_has_device(&members, element->name)) ||
+                (policies && type_is(section, "policy") &&
+                 (equals(element->name, uplink_policies[1]) || equals(element->name, uplink_policies[2]))))
+                continue;
+            if ((type_is(section, "interface") && selection_has_device(&wired, element->name)) ||
+                references(context, section, "interface", &wired, false) ||
+                references(context, section, "use_member", &members, false) ||
+                references(context, section, "device", &devices, false))
+                return true;
+        }
+    }
+    const char *const packages[] = {"wireless", "firewall"};
+    for (size_t i = 0; i < sizeof(packages) / sizeof(packages[0]); ++i) {
+        struct uci_package *package = NULL;
+        if (optional_package(context, packages[i], &package) != UCI_OK)
+            return true;
+        if (!package)
+            continue;
+        bool conflict = false;
+        struct uci_element *element;
+        uci_foreach_element(&package->sections, element) {
+            struct uci_section *section = uci_to_section(element);
+            const bool wan_zone = i == 1U && type_is(section, "zone") &&
+                                  value_is(context, section, "name", "wan");
+            const bool custom_lan_zone = i == 1U && type_is(section, "zone") &&
+                !value_is(context, section, "name", "lan") &&
+                references(context, section, "network",
+                           &(const network_selection){.names = {"lan"}, .count = 1U}, false);
+            if (custom_lan_zone || (!wan_zone && references(context, section, "network", &wan, false)) ||
+                (i == 1U && references(context, section, "device", &devices, false))) {
+                conflict = true;
+                break;
+            }
+        }
+        uci_unload(context, package);
+        if (conflict)
+            return true;
+    }
+    return false;
+}
+
+static bool plan_switch(struct json_object *metadata, const managed_board *board,
+    struct uci_context *context, struct uci_package *network, struct uci_package *dhcp,
+    struct uci_package *mwan3, const char *protected_name, switch_plan *plan,
+    char *error, size_t error_size) {
+    if (!stock_board_ports(board, metadata, context, network)) {
+        set_error(error, error_size, "switch mode requires the board's stock Ethernet port topology");
+        return false;
+    }
+    struct uci_section *lan = uci_lookup_section(context, network, "lan"), *bridge = NULL;
+    const bool legacy = lan && section_type(context, lan, "bridge");
+    const bool dhcp_client = value_is(context, lan, "proto", "dhcp");
+    const bool bound = lan && exact_binding(context, lan, "br-lan", NULL);
+    unsigned ports = 0U;
+    const size_t port_count = board->ports[1] ? 2U : 1U;
+    for (size_t i = 0; i < port_count; ++i)
+        if (protected_device(board->ports[i], protected_name)) {
+            set_error(error, error_size, "switch mode contains a protected Ethernet device");
+            return false;
+        }
+    if (!type_is(lan, "interface") || !(dhcp_client || value_is(context, lan, "proto", "static")) ||
+        !unique_device_section(context, network, "br-lan", &bridge) ||
+        (bridge && (!bound && !legacy)) ||
+        (bridge && (!section_type(context, bridge, "bridge") ||
+                    !option_absent_or(context, bridge, "vlan_filtering", "0"))) ||
+        (legacy && !option_absent_or(context, lan, "vlan_filtering", "0")) ||
+        !option_absent_or(context, lan, "auto", "1") ||
+        !option_absent_or(context, lan, "defaultroute", "1") ||
+        !(legacy ?
+            option_mask(context, lan, "device", board->ports, port_count, &ports) &&
+            option_mask(context, lan, "ifname", board->ports, port_count, &ports) &&
+            option_mask(context, lan, "ports", board->ports, port_count, &ports) :
+            option_absent_or(context, lan, "type", "") &&
+            !uci_lookup_option(context, lan, "ports") &&
+            (bound ? bridge != NULL :
+             option_mask(context, lan, "device", board->ports, port_count, &ports) &&
+             option_mask(context, lan, "ifname", board->ports, port_count, &ports))) ||
+        (bridge && (!option_mask(context, bridge, "ports", board->ports, port_count, &ports) ||
+                    !option_mask(context, bridge, "ifname", board->ports, port_count, &ports))) ||
+        ports == 0U) {
+        set_error(error, error_size, "LAN has custom, unknown, or protected devices or bridge settings");
+        return false;
+    }
+    if (!stock_wan(context, network, board, plan) || !switch_dhcp(context, dhcp, plan)) {
+        set_error(error, error_size, "switch mode would remove a custom WAN, WAN6, or DHCP configuration");
+        return false;
+    }
+    plan->rebind_mwan3 = mwan3 && access(MWAN3_SERVICE, X_OK) == 0 && managed_mwan_wired(context, mwan3);
+    if (switch_network_conflicts(context, network, board, lan, bridge, plan) ||
+        switch_external_conflicts(context, board, mwan3, plan->rebind_mwan3)) {
+        set_error(error, error_size, "switch mode conflicts with another network owner or custom rule");
+        return false;
+    }
+    plan->active = dhcp_client && bound && !legacy && ports == (1U << port_count) - 1U &&
+                  !plan->retire[0] && !plan->retire[1] && !plan->retire[2] &&
+                  !plan->retire_dhcp[0] && !plan->retire_dhcp[1] && !plan->retire_dhcp[2] &&
+                  value_is(context, lan, "ipv6", "0") && value_is(context, lan, "delegate", "0") &&
+                  value_is(context, lan, "iface6rd", "0") && !uci_lookup_option(context, lan, "ip6assign") &&
+                  plan->lan_dhcp && value_is(context, plan->lan_dhcp, "dhcpv4", "disabled") &&
+                  dhcp_ipv6_inactive(context, plan->lan_dhcp);
+    return true;
+}
+
+bool edge_network_collect_managed(struct uci_context *context, struct uci_package *network,
+    struct uci_package *dhcp, const char *protected_name, iot_edge_v1_ManagedNetworkCapability *out) {
+    struct json_object *metadata = read_board();
+    const managed_board *board = find_managed_board(metadata, context, network);
+    struct uci_package *mwan3 = NULL;
+    if (board && optional_package(context, "mwan3", &mwan3) == UCI_OK) {
+        out->uplink_preference = uplink_preference(context, mwan3);
+        switch_plan plan = {0};
+        if (plan_switch(metadata, board, context, network, dhcp, mwan3, protected_name, &plan, NULL, 0U)) {
+            for (size_t i = 0; i < 2U && board->ports[i]; ++i) {
+                strcpy(out->switch_ports[i], board->ports[i]);
+                ++out->switch_ports_count;
+            }
+            out->switch_mode_active = plan.active;
+        }
+        if (mwan3)
+            uci_unload(context, mwan3);
+    }
+    json_object_put(metadata);
+    return out->uplink_preference != 0 || out->switch_ports_count != 0;
+}
+
+static bool commit_package(struct uci_context *context, struct uci_package **package) {
+    return uci_save(context, *package) == UCI_OK && uci_commit(context, package, false) == UCI_OK;
+}
+
+static void discard_backups(void) {
+    unlink(NETWORK_BACKUP);
+    unlink(DHCP_BACKUP);
+    unlink(MWAN3_BACKUP);
+}
+
+static bool failed_commit(bool switch_mode, char *error, size_t error_size) {
+    if (restore_network_once(switch_mode)) {
+        discard_backups();
+        set_error(error, error_size, "UCI rejected the network configuration");
+    } else {
+        set_error(error, error_size,
+                  "UCI rejected the network configuration; rollback failed, backup retained");
+    }
+    return false;
+}
+
+static bool stage_switch(struct uci_context *context, struct uci_package *network,
+    struct uci_package *dhcp, const managed_board *board, const switch_plan *plan,
+    const char *protected_name, char *error, size_t error_size) {
+    iot_edge_v1_NetworkConfigRequest preset = iot_edge_v1_NetworkConfigRequest_init_zero;
+    iot_edge_v1_NetworkInterfaceConfig *lan = &preset.interfaces[preset.interfaces_count++];
+    lan->operation = iot_edge_v1_NetworkConfigOperation_NETWORK_CONFIG_UPSERT;
+    lan->mode = iot_edge_v1_NetworkAddressMode_NETWORK_ADDRESS_DHCP;
+    lan->bridge = true;
+    strcpy(lan->logical_name, "lan");
+    for (size_t i = 0; i < 2U && board->ports[i]; ++i)
+        strcpy(lan->bridge_ports[lan->bridge_ports_count++], board->ports[i]);
+    for (size_t i = 0; i < sizeof(wan_names) / sizeof(wan_names[0]); ++i)
+        if (plan->retire[i]) {
+            iot_edge_v1_NetworkInterfaceConfig *removed = &preset.interfaces[preset.interfaces_count++];
+            removed->operation = iot_edge_v1_NetworkConfigOperation_NETWORK_CONFIG_DELETE;
+            strcpy(removed->logical_name, wan_names[i]);
+        }
+    network_selection selection = {0};
+    if (!validate_interfaces(context, network, &preset, protected_name, error, error_size, &selection))
+        return false;
+    if (strcmp(selection.bridges[0], "br-lan")) {
+        set_error(error, error_size, "switch mode requires the br-lan device");
+        return false;
+    }
+    for (pb_size_t i = 0; i < preset.interfaces_count; ++i)
+        if (!apply_interface(context, network, &preset.interfaces[i], selection.bridges[i]))
+            goto rejected;
+
+    struct uci_section *lan_network = uci_lookup_section(context, network, "lan");
+    if (!set_option(context, network, lan_network, "ipv6", "0") ||
+        !set_option(context, network, lan_network, "iface6rd", "0") ||
+        !set_option(context, network, lan_network, "delegate", "0") ||
+        !delete_option(context, network, lan_network, "ip6assign"))
+        goto rejected;
+
+    struct uci_section *lan_dhcp = plan->lan_dhcp;
+    if (!lan_dhcp && (uci_add_section(context, dhcp, "dhcp", &lan_dhcp) != UCI_OK ||
+                      !set_option(context, dhcp, lan_dhcp, "interface", "lan")))
+        goto rejected;
+    const char *const services[] = {"dhcpv4", "ra", "dhcpv6", "ndp"};
+    for (size_t i = 0; i < sizeof(services) / sizeof(services[0]); ++i)
+        if (!set_option(context, dhcp, lan_dhcp, services[i], "disabled"))
+            goto rejected;
+    for (size_t i = 0; i < sizeof(wan_names) / sizeof(wan_names[0]); ++i) {
+        struct uci_ptr ptr = {.p = dhcp, .s = plan->retire_dhcp[i]};
+        if (ptr.s && uci_delete(context, &ptr) != UCI_OK)
+            goto rejected;
+    }
+    return true;
+rejected:
+    set_error(error, error_size, "UCI rejected the switch mode configuration");
+    return false;
+}
+
+static bool prepare_managed(struct uci_context *context, struct uci_package *network,
+                            const iot_edge_v1_NetworkConfigRequest *request,
+                            const char *protected_name, char *error, size_t error_size) {
+    struct json_object *metadata = read_board();
+    const managed_board *board = find_managed_board(metadata, context, network);
+    struct uci_package *mwan3 = NULL, *dhcp = NULL;
+    switch_plan plan = {0};
+    bool eligible = false;
+    const bool priority = request->uplink_preference != 0;
+    if (!board) {
+        set_error(error, error_size, "managed networking requires a known board and separate modem uplink");
+    } else if (optional_package(context, "mwan3", &mwan3) != UCI_OK ||
+               (priority && !uplink_preference(context, mwan3))) {
+        set_error(error, error_size, "managed IPv4 uplink policy is unavailable");
+    } else if (request->switch_mode) {
+        if (uci_load(context, "dhcp", &dhcp) != UCI_OK)
+            set_error(error, error_size, "cannot read UCI DHCP configuration");
+        else
+            eligible = plan_switch(metadata, board, context, network, dhcp, mwan3,
+                                   protected_name, &plan, error, error_size);
+    } else {
+        eligible = true;
+    }
+    json_object_put(metadata);
+    if (!eligible)
+        return false;
+
+    /* netifd's switch-mode reload can rebind and commit the managed trackers. */
+    const bool save_mwan3 = priority || plan.rebind_mwan3;
+    if ((request->switch_mode &&
+         (!backup_package(context, network, NETWORK_BACKUP) || !backup_package(context, dhcp, DHCP_BACKUP))) ||
+        (save_mwan3 && !backup_package(context, mwan3, MWAN3_BACKUP))) {
+        discard_backups();
+        set_error(error, error_size, "cannot back up managed network configuration");
+        return false;
+    }
+    if (request->switch_mode && !stage_switch(context, network, dhcp, board, &plan,
+                                             protected_name, error, error_size)) {
+        discard_backups();
+        return false;
+    }
+    if (priority && !set_option(context, mwan3, uci_lookup_section(context, mwan3, "default_rule_v4"),
+                               "use_policy", uplink_policies[request->uplink_preference])) {
+        discard_backups();
+        set_error(error, error_size, "UCI rejected the uplink preference");
+        return false;
+    }
+    if ((request->switch_mode && (!commit_package(context, &network) || !commit_package(context, &dhcp))) ||
+        (priority && !commit_package(context, &mwan3)))
+        return failed_commit(request->switch_mode, error, error_size);
+    return true;
+}
+
+static bool prepare_interfaces(struct uci_context *context, struct uci_package *network,
+    const iot_edge_v1_NetworkConfigRequest *request, const char *protected_name,
+    char *error, size_t error_size) {
+    network_selection selection = {0};
+    if (!validate_interfaces(context, network, request, protected_name, error, error_size, &selection))
+        return false;
+    if (!backup_package(context, network, NETWORK_BACKUP)) {
+        set_error(error, error_size, "cannot back up UCI network configuration");
+        return false;
+    }
+    struct uci_package *dhcp = NULL;
+    bool dhcp_changed = false;
+    if (!stage_dhcp(context, &dhcp, request, &dhcp_changed, error, error_size)) {
+        discard_backups();
+        return false;
+    }
+    for (pb_size_t index = 0; index < request->interfaces_count; ++index)
+        if (!apply_interface(context, network, &request->interfaces[index], selection.bridges[index]))
+            return failed_commit(false, error, error_size);
+    if (!commit_package(context, &network) || (dhcp_changed && !commit_package(context, &dhcp)))
+        return failed_commit(false, error, error_size);
+    return true;
+}
+
 bool edge_network_prepare(const iot_edge_v1_NetworkConfigRequest *request,
                           const char *protected_device_name, char *error,
                           size_t error_size) {
@@ -1239,51 +2194,50 @@ bool edge_network_prepare(const iot_edge_v1_NetworkConfigRequest *request,
         set_error(error, error_size, "another network change is waiting for confirmation");
         return false;
     }
-    if (access(NETWORK_BACKUP, F_OK) == 0) {
+    if (access(NETWORK_BACKUP, F_OK) == 0 || access(DHCP_BACKUP, F_OK) == 0 ||
+        access(MWAN3_BACKUP, F_OK) == 0) {
         set_error(error, error_size, "previous network backup requires recovery");
         return false;
     }
-    network_selection selection = {0};
-    if (!validate_request(request, protected_device_name, error, error_size, &selection))
+    if (!request || request->request_id.size != 16U) {
+        set_error(error, error_size, "network request ID must be 16 bytes");
         return false;
-    if (!backup_network()) {
-        set_error(error, error_size, "cannot back up UCI network configuration");
+    }
+    if (request->rollback_timeout_sec < 30U || request->rollback_timeout_sec > 300U) {
+        set_error(error, error_size, "rollback timeout must be between 30 and 300 seconds");
+        return false;
+    }
+    if ((unsigned)request->uplink_preference >= sizeof(uplink_policies) / sizeof(uplink_policies[0])) {
+        set_error(error, error_size, "uplink preference is invalid");
+        return false;
+    }
+    const bool managed = request->switch_mode || request->uplink_preference != 0;
+    if (managed && request->interfaces_count) {
+        set_error(error, error_size, "managed networking cannot be combined with manual interface edits");
         return false;
     }
     struct uci_context *context = uci_alloc_context();
-    struct uci_package *package = NULL;
-    bool applied = context != NULL && uci_load(context, "network", &package) == UCI_OK;
-    for (pb_size_t index = 0; index < request->interfaces_count && applied; ++index)
-        applied = apply_interface(context, package, &request->interfaces[index],
-                                  selection.bridges[index]);
-    if (applied)
-        applied = uci_save(context, package) == UCI_OK &&
-                  uci_commit(context, &package, false) == UCI_OK;
-    if (package != NULL)
-        uci_unload(context, package);
-    if (context != NULL)
+    struct uci_package *network = NULL;
+    bool ok = false;
+    if (!context || uci_load(context, "network", &network) != UCI_OK)
+        set_error(error, error_size, "cannot read UCI network configuration");
+    else if (managed)
+        ok = prepare_managed(context, network, request, protected_device_name, error, error_size);
+    else
+        ok = prepare_interfaces(context, network, request, protected_device_name, error, error_size);
+    if (context)
         uci_free_context(context);
-    if (!applied) {
-        if (restore_network_once()) {
-            unlink(NETWORK_BACKUP);
-            set_error(error, error_size, "UCI rejected the network configuration");
-        } else {
-            set_error(error, error_size,
-                      "UCI rejected the network configuration; rollback failed, backup retained");
-        }
-        return false;
-    }
-    return true;
+    return ok;
 }
 
-static bool restore_network_once(void) {
-    FILE *input = fopen(NETWORK_BACKUP, "r");
+static bool restore_package(const char *name, const char *backup) {
+    FILE *input = fopen(backup, "r");
     if (input == NULL)
         return false;
     struct uci_context *context = uci_alloc_context();
     struct uci_package *package = NULL;
     bool restored = context != NULL &&
-                    uci_import(context, input, "network", &package, true) == UCI_OK &&
+                    uci_import(context, input, name, &package, true) == UCI_OK &&
                     package != NULL && !ferror(input);
     const bool closed = fclose(input) == 0;
     /* Imported packages have no path or delta backing. Overwrite commit assigns
@@ -1300,28 +2254,50 @@ static bool restore_network_once(void) {
     if (restored) {
         /* A failed prepare commit can leave saved deltas. Drop those too, or
          * the next UCI load would reapply the rejected configuration. */
-        struct uci_ptr ptr = {.package = "network"};
+        struct uci_ptr ptr = {.package = name};
         restored = uci_revert(context, &ptr) == UCI_OK;
         if (ptr.p != NULL)
             uci_unload(context, ptr.p);
     }
     if (context != NULL)
         uci_free_context(context);
-    if (!restored)
+    return restored;
+}
+
+static bool restore_network_once(bool switch_mode) {
+    bool restored = true;
+    if (access(NETWORK_BACKUP, F_OK) == 0)
+        restored &= restore_package("network", NETWORK_BACKUP);
+    if (access(DHCP_BACKUP, F_OK) == 0)
+        restored &= restore_package("dhcp", DHCP_BACKUP);
+    if (access(MWAN3_BACKUP, F_OK) == 0)
+        restored &= restore_package("mwan3", MWAN3_BACKUP);
+    return restored && reload_network(switch_mode, true);
+}
+
+static bool reload_network(bool switch_mode, bool restoring) {
+    const bool mwan_changed = access(MWAN3_BACKUP, F_OK) == 0;
+    const char *mode = !switch_mode ? NULL : !mwan_changed ? "edgenode-switch" :
+        restoring ? "restore-managed-mwan3" : "defer-managed-mwan3";
+    const char *network[] = {"/etc/init.d/network", "reload", mode, NULL};
+    if (access(NETWORK_BACKUP, F_OK) == 0 && edge_process_run(network, -1, -1) != 0)
         return false;
-    return reload_network();
+    if (access(DHCP_BACKUP, F_OK) == 0) {
+        const char *dnsmasq[] = {"/etc/init.d/dnsmasq", "reload", NULL};
+        const char *odhcpd[] = {"/etc/init.d/odhcpd", "reload", NULL};
+        if (edge_process_run(dnsmasq, -1, -1) != 0 ||
+            (access(odhcpd[0], X_OK) == 0 && edge_process_run(odhcpd, -1, -1) != 0))
+            return false;
+    }
+    const char *mwan3[] = {MWAN3_SERVICE, "reload", NULL};
+    return !mwan_changed || edge_process_run(mwan3, -1, -1) == 0;
 }
 
-static bool reload_network(void) {
-    const char *reload[] = {"/etc/init.d/network", "reload", NULL};
-    return edge_process_run(reload, -1, -1) == 0;
-}
-
-static bool restore_network(void) {
+static bool restore_network(bool switch_mode) {
     for (unsigned attempt = 0U; attempt < NETWORK_RESTORE_ATTEMPTS; ++attempt) {
         if (attempt != 0U)
             sleep(1U);
-        if (restore_network_once())
+        if (restore_network_once(switch_mode))
             return true;
     }
     return false;
@@ -1387,7 +2363,7 @@ static bool wait_for_confirmation(int fd, uint32_t timeout_sec) {
 
 static bool finish_rollback(const edge_network_marker *marker, bool restored) {
     if (restored)
-        unlink(NETWORK_BACKUP);
+        discard_backups();
     const bool reported = write_marker(
         restored ? NETWORK_ROLLED_BACK : NETWORK_ROLLBACK_FAILED, marker);
     /* Failed recovery must not gate other mutations forever. The retained
@@ -1397,38 +2373,39 @@ static bool finish_rollback(const edge_network_marker *marker, bool restored) {
 }
 
 bool edge_network_activate(uint32_t rollback_timeout_sec,
+                           bool switch_mode,
                            const uint8_t platform_id[16],
                            const uint8_t request_id[16]) {
     if (rollback_timeout_sec < 30U || rollback_timeout_sec > 300U ||
         platform_id == NULL || request_id == NULL)
         return false;
-    edge_network_transaction transaction = {0};
+    edge_network_transaction transaction = {.switch_mode = switch_mode};
     memcpy(transaction.ids.platform_id, platform_id, 16U);
     memcpy(transaction.ids.request_id, request_id, 16U);
     const int fd = open(NETWORK_PENDING, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0) {
         if (errno != EEXIST)
-            (void)finish_rollback(&transaction.ids, restore_network_once());
+            (void)finish_rollback(&transaction.ids, restore_network_once(switch_mode));
         return false;
     }
     if (!pending_lock(fd, LOCK_EX) ||
         write(fd, &transaction, sizeof(transaction)) != (ssize_t)sizeof(transaction)) {
-        (void)finish_rollback(&transaction.ids, restore_network_once());
+        (void)finish_rollback(&transaction.ids, restore_network_once(switch_mode));
         close(fd);
         return false;
     }
     const int worker = edge_process_detach();
     if (worker < 0)
-        (void)finish_rollback(&transaction.ids, restore_network_once());
+        (void)finish_rollback(&transaction.ids, restore_network_once(switch_mode));
     if (worker == 0) {
         edge_process_close_inherited_fds(fd);
         sleep(1U);
-        if (reload_network() && wait_for_confirmation(fd, rollback_timeout_sec)) {
-            unlink(NETWORK_BACKUP);
+        if (reload_network(switch_mode, false) && wait_for_confirmation(fd, rollback_timeout_sec)) {
+            discard_backups();
             unlink(NETWORK_PENDING);
             _exit(0);
         }
-        _exit(finish_rollback(&transaction.ids, restore_network()) ? 0 : 1);
+        _exit(finish_rollback(&transaction.ids, restore_network(switch_mode)) ? 0 : 1);
     }
     close(fd);
     return worker > 0;
@@ -1445,6 +2422,10 @@ static int open_confirmation(const uint8_t platform_id[16],
         transaction->deadline_ms != NETWORK_CONFIRMED &&
         memcmp(transaction->ids.platform_id, platform_id, 16U) == 0 &&
         fstat(fd, &status) == 0 && status.st_nlink != 0) {
+        if (transaction->switch_mode && !switch_management_ready()) {
+            close(fd);
+            return -1;
+        }
         const uint64_t now_ms = edge_monotonic_ms();
         if (now_ms && now_ms < transaction->deadline_ms)
             return fd;

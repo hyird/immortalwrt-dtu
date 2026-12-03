@@ -41,22 +41,6 @@ commit 4ginfo
 EOF
 fi
 
-# Both physical ports are LAN; the EC200U supplies the routed uplink.
-if [ -f /etc/config/network ]; then
-	uci -q set network.wwan_4g.metric='20'
-	uci -q set network.wwan_4g.ipv6='0'
-	uci -q set network.wwan_4g.delegate='0'
-	uci -q delete network.wwan_4g6
-	uci -q commit network
-fi
-if [ -f /etc/config/firewall ]; then
-	for zone in $(uci -q show firewall | sed -n 's/^\(firewall\.[^.=]*\)=zone$/\1/p'); do
-		[ "$(uci -q get "$zone.name")" = 'wan' ] || continue
-		uci -q del_list "$zone.network=wwan_4g"
-		uci -q add_list "$zone.network=wwan_4g"
-	done
-	uci -q commit firewall
-fi
 [ -x /etc/init.d/4ginfo ] && /etc/init.d/4ginfo enable
 
 exit 0

@@ -12,6 +12,7 @@ on:
       - 'package/**'
       - 'target/**'
       - 'scripts/install-tas-feeds.sh'
+      - 'scripts/mwan3-dtu-last-resort.patch'
       - 'include/**'
       - 'Makefile'
 
@@ -71,7 +72,9 @@ jobs:
           test "${#images[@]}" -gt 0
           mapfile -t expected_boards < <(sed -n 's/^CONFIG_TARGET_DEVICE_.*_DEVICE_\([^=]*\)=y$/\1/p' .config | sort -u)
           test "${#expected_boards[@]}" -gt 0
-          grep -F "edgenode - " "$target_dir/immortalwrt-ramips-mt76x8.manifest"
+          for package in edgenode mwan3 luci-app-mwan3 iptables-nft ip6tables-nft; do
+            grep -E "^${package} - " "$target_dir/immortalwrt-ramips-mt76x8.manifest"
+          done
           for image in "${images[@]}"; do
             python3 - "$image" "$revision" <<'PY'
           import json

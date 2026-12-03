@@ -147,6 +147,12 @@ typedef enum _iot_edge_v1_PlatformConfigOperation {
     iot_edge_v1_PlatformConfigOperation_PLATFORM_CONFIG_DELETE = 2
 } iot_edge_v1_PlatformConfigOperation;
 
+typedef enum _iot_edge_v1_NetworkUplinkPreference {
+    iot_edge_v1_NetworkUplinkPreference_NETWORK_UPLINK_UNSPECIFIED = 0,
+    iot_edge_v1_NetworkUplinkPreference_NETWORK_UPLINK_4G_FIRST = 1,
+    iot_edge_v1_NetworkUplinkPreference_NETWORK_UPLINK_WIRED_FIRST = 2
+} iot_edge_v1_NetworkUplinkPreference;
+
 /* Struct definitions */
 typedef struct _iot_edge_v1_Empty {
     char dummy_field;
@@ -257,6 +263,9 @@ typedef struct _iot_edge_v1_NetworkCapability {
     char ipv4[16];
     uint32_t prefix_length;
     char gateway[16];
+    /* Absent when the node cannot report the DHCPv4 server configuration. */
+    bool has_dhcp_server;
+    bool dhcp_server;
 } iot_edge_v1_NetworkCapability;
 
 typedef struct _iot_edge_v1_SerialCapability {
@@ -272,6 +281,14 @@ typedef struct _iot_edge_v1_VpnCapabilities {
     char agent_version[33];
     char public_key[65];
 } iot_edge_v1_VpnCapabilities;
+
+typedef struct _iot_edge_v1_ManagedNetworkCapability {
+    iot_edge_v1_NetworkUplinkPreference uplink_preference;
+    /* Empty if the current topology cannot safely accept the switch preset. */
+    pb_size_t switch_ports_count;
+    char switch_ports[8][33];
+    bool switch_mode_active;
+} iot_edge_v1_ManagedNetworkCapability;
 
 typedef struct _iot_edge_v1_ExternalIoChannel {
     char channel[17];
@@ -308,6 +325,8 @@ typedef struct _iot_edge_v1_CapabilityReport {
  library, 2: extended library). 0 from older firmware means level 1 when
  supports_derived_points is set. */
     uint32_t derived_function_level;
+    bool has_managed_network;
+    iot_edge_v1_ManagedNetworkCapability managed_network;
 } iot_edge_v1_CapabilityReport;
 
 typedef struct _iot_edge_v1_ExternalIoStatus {
@@ -906,6 +925,9 @@ typedef struct _iot_edge_v1_NetworkInterfaceConfig {
     char logical_name[33];
     char device[33];
     char previous_logical_name[33];
+    /* Absent means keep the DHCPv4 server configuration unchanged. */
+    bool has_dhcp_server;
+    bool dhcp_server;
 } iot_edge_v1_NetworkInterfaceConfig;
 
 typedef PB_BYTES_ARRAY_T(16) iot_edge_v1_NetworkConfigRequest_request_id_t;
@@ -914,6 +936,9 @@ typedef struct _iot_edge_v1_NetworkConfigRequest {
     pb_size_t interfaces_count;
     iot_edge_v1_NetworkInterfaceConfig interfaces[8];
     uint32_t rollback_timeout_sec;
+    iot_edge_v1_NetworkUplinkPreference uplink_preference;
+    /* Apply the switch preset; exclusive with manual interface operations. */
+    bool switch_mode;
 } iot_edge_v1_NetworkConfigRequest;
 
 typedef PB_BYTES_ARRAY_T(16) iot_edge_v1_NetworkConfigResult_request_id_t;
@@ -1374,6 +1399,10 @@ extern "C" {
 #define _iot_edge_v1_PlatformConfigOperation_MAX iot_edge_v1_PlatformConfigOperation_PLATFORM_CONFIG_DELETE
 #define _iot_edge_v1_PlatformConfigOperation_ARRAYSIZE ((iot_edge_v1_PlatformConfigOperation)(iot_edge_v1_PlatformConfigOperation_PLATFORM_CONFIG_DELETE+1))
 
+#define _iot_edge_v1_NetworkUplinkPreference_MIN iot_edge_v1_NetworkUplinkPreference_NETWORK_UPLINK_UNSPECIFIED
+#define _iot_edge_v1_NetworkUplinkPreference_MAX iot_edge_v1_NetworkUplinkPreference_NETWORK_UPLINK_WIRED_FIRST
+#define _iot_edge_v1_NetworkUplinkPreference_ARRAYSIZE ((iot_edge_v1_NetworkUplinkPreference)(iot_edge_v1_NetworkUplinkPreference_NETWORK_UPLINK_WIRED_FIRST+1))
+
 
 #define iot_edge_v1_Hello_sim_state_ENUMTYPE iot_edge_v1_ModemSimState
 
@@ -1383,6 +1412,8 @@ extern "C" {
 #define iot_edge_v1_NetworkCapability_mode_ENUMTYPE iot_edge_v1_NetworkAddressMode
 
 
+
+#define iot_edge_v1_ManagedNetworkCapability_uplink_preference_ENUMTYPE iot_edge_v1_NetworkUplinkPreference
 
 #define iot_edge_v1_CapabilityReport_supported_protocols_ENUMTYPE iot_edge_v1_Protocol
 
@@ -1444,6 +1475,7 @@ extern "C" {
 #define iot_edge_v1_NetworkInterfaceConfig_mode_ENUMTYPE iot_edge_v1_NetworkAddressMode
 #define iot_edge_v1_NetworkInterfaceConfig_operation_ENUMTYPE iot_edge_v1_NetworkConfigOperation
 
+#define iot_edge_v1_NetworkConfigRequest_uplink_preference_ENUMTYPE iot_edge_v1_NetworkUplinkPreference
 
 
 
@@ -1493,10 +1525,11 @@ extern "C" {
 #define iot_edge_v1_HelloAck_init_default        {{0, {0}}, 0, 0, 0, 0, 0, false, 0, 0, 0, 0}
 #define iot_edge_v1_EnrollmentStatus_init_default {"", ""}
 #define iot_edge_v1_InterfaceCapability_init_default {"", "", {0, {0}}, 0, 0, "", 0, "", 0, {"", "", "", "", "", "", "", ""}}
-#define iot_edge_v1_NetworkCapability_init_default {"", _iot_edge_v1_NetworkAddressMode_MIN, "", 0, 0, 0, {"", "", "", "", "", "", "", ""}, "", 0, ""}
+#define iot_edge_v1_NetworkCapability_init_default {"", _iot_edge_v1_NetworkAddressMode_MIN, "", 0, 0, 0, {"", "", "", "", "", "", "", ""}, "", 0, "", false, 0}
 #define iot_edge_v1_SerialCapability_init_default {"", "", 0, 0}
 #define iot_edge_v1_VpnCapabilities_init_default {0, "", "", ""}
-#define iot_edge_v1_CapabilityReport_init_default {0, {iot_edge_v1_InterfaceCapability_init_default, iot_edge_v1_InterfaceCapability_init_default, iot_edge_v1_InterfaceCapability_init_default, iot_edge_v1_InterfaceCapability_init_default, iot_edge_v1_InterfaceCapability_init_default, iot_edge_v1_InterfaceCapability_init_default, iot_edge_v1_InterfaceCapability_init_default, iot_edge_v1_InterfaceCapability_init_default, iot_edge_v1_InterfaceCapability_init_default, iot_edge_v1_InterfaceCapability_init_default, iot_edge_v1_InterfaceCapability_init_default, iot_edge_v1_InterfaceCapability_init_default, iot_edge_v1_InterfaceCapability_init_default, iot_edge_v1_InterfaceCapability_init_default, iot_edge_v1_InterfaceCapability_init_default, iot_edge_v1_InterfaceCapability_init_default}, 0, {iot_edge_v1_SerialCapability_init_default, iot_edge_v1_SerialCapability_init_default, iot_edge_v1_SerialCapability_init_default, iot_edge_v1_SerialCapability_init_default, iot_edge_v1_SerialCapability_init_default, iot_edge_v1_SerialCapability_init_default, iot_edge_v1_SerialCapability_init_default, iot_edge_v1_SerialCapability_init_default}, "", 0, 0, {iot_edge_v1_NetworkCapability_init_default, iot_edge_v1_NetworkCapability_init_default, iot_edge_v1_NetworkCapability_init_default, iot_edge_v1_NetworkCapability_init_default, iot_edge_v1_NetworkCapability_init_default, iot_edge_v1_NetworkCapability_init_default, iot_edge_v1_NetworkCapability_init_default, iot_edge_v1_NetworkCapability_init_default}, false, iot_edge_v1_VpnCapabilities_init_default, 0, {_iot_edge_v1_Protocol_MIN, _iot_edge_v1_Protocol_MIN, _iot_edge_v1_Protocol_MIN, _iot_edge_v1_Protocol_MIN, _iot_edge_v1_Protocol_MIN, _iot_edge_v1_Protocol_MIN, _iot_edge_v1_Protocol_MIN}, 0, 0, 0, 0, {iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default}, 0, 0}
+#define iot_edge_v1_ManagedNetworkCapability_init_default {_iot_edge_v1_NetworkUplinkPreference_MIN, 0, {"", "", "", "", "", "", "", ""}, 0}
+#define iot_edge_v1_CapabilityReport_init_default {0, {iot_edge_v1_InterfaceCapability_init_default, iot_edge_v1_InterfaceCapability_init_default, iot_edge_v1_InterfaceCapability_init_default, iot_edge_v1_InterfaceCapability_init_default, iot_edge_v1_InterfaceCapability_init_default, iot_edge_v1_InterfaceCapability_init_default, iot_edge_v1_InterfaceCapability_init_default, iot_edge_v1_InterfaceCapability_init_default, iot_edge_v1_InterfaceCapability_init_default, iot_edge_v1_InterfaceCapability_init_default, iot_edge_v1_InterfaceCapability_init_default, iot_edge_v1_InterfaceCapability_init_default, iot_edge_v1_InterfaceCapability_init_default, iot_edge_v1_InterfaceCapability_init_default, iot_edge_v1_InterfaceCapability_init_default, iot_edge_v1_InterfaceCapability_init_default}, 0, {iot_edge_v1_SerialCapability_init_default, iot_edge_v1_SerialCapability_init_default, iot_edge_v1_SerialCapability_init_default, iot_edge_v1_SerialCapability_init_default, iot_edge_v1_SerialCapability_init_default, iot_edge_v1_SerialCapability_init_default, iot_edge_v1_SerialCapability_init_default, iot_edge_v1_SerialCapability_init_default}, "", 0, 0, {iot_edge_v1_NetworkCapability_init_default, iot_edge_v1_NetworkCapability_init_default, iot_edge_v1_NetworkCapability_init_default, iot_edge_v1_NetworkCapability_init_default, iot_edge_v1_NetworkCapability_init_default, iot_edge_v1_NetworkCapability_init_default, iot_edge_v1_NetworkCapability_init_default, iot_edge_v1_NetworkCapability_init_default}, false, iot_edge_v1_VpnCapabilities_init_default, 0, {_iot_edge_v1_Protocol_MIN, _iot_edge_v1_Protocol_MIN, _iot_edge_v1_Protocol_MIN, _iot_edge_v1_Protocol_MIN, _iot_edge_v1_Protocol_MIN, _iot_edge_v1_Protocol_MIN, _iot_edge_v1_Protocol_MIN}, 0, 0, 0, 0, {iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default}, 0, 0, false, iot_edge_v1_ManagedNetworkCapability_init_default}
 #define iot_edge_v1_ExternalIoChannel_init_default {"", _iot_edge_v1_ExternalIoKind_MIN, 0, 0, 0, {0}}
 #define iot_edge_v1_ExternalIoStatus_init_default {0, 0, {iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default, iot_edge_v1_ExternalIoChannel_init_default}}
 #define iot_edge_v1_TcpTraffic_init_default      {0, 0, 0, 0}
@@ -1539,8 +1572,8 @@ extern "C" {
 #define iot_edge_v1_CommandProgress_init_default {{0, {0}}, _iot_edge_v1_CommandState_MIN, ""}
 #define iot_edge_v1_CommandResult_init_default   {{0, {0}}, _iot_edge_v1_CommandState_MIN, "", 0, {iot_edge_v1_TelemetryValue_init_default, iot_edge_v1_TelemetryValue_init_default, iot_edge_v1_TelemetryValue_init_default, iot_edge_v1_TelemetryValue_init_default, iot_edge_v1_TelemetryValue_init_default, iot_edge_v1_TelemetryValue_init_default, iot_edge_v1_TelemetryValue_init_default, iot_edge_v1_TelemetryValue_init_default}, 0, 0, {0, {0}}, ""}
 #define iot_edge_v1_CommandResultAck_init_default {{0, {0}}}
-#define iot_edge_v1_NetworkInterfaceConfig_init_default {"", _iot_edge_v1_NetworkAddressMode_MIN, "", 0, "", 0, 0, {"", "", "", "", "", "", "", ""}, 0, _iot_edge_v1_NetworkConfigOperation_MIN, "", "", ""}
-#define iot_edge_v1_NetworkConfigRequest_init_default {{0, {0}}, 0, {iot_edge_v1_NetworkInterfaceConfig_init_default, iot_edge_v1_NetworkInterfaceConfig_init_default, iot_edge_v1_NetworkInterfaceConfig_init_default, iot_edge_v1_NetworkInterfaceConfig_init_default, iot_edge_v1_NetworkInterfaceConfig_init_default, iot_edge_v1_NetworkInterfaceConfig_init_default, iot_edge_v1_NetworkInterfaceConfig_init_default, iot_edge_v1_NetworkInterfaceConfig_init_default}, 0}
+#define iot_edge_v1_NetworkInterfaceConfig_init_default {"", _iot_edge_v1_NetworkAddressMode_MIN, "", 0, "", 0, 0, {"", "", "", "", "", "", "", ""}, 0, _iot_edge_v1_NetworkConfigOperation_MIN, "", "", "", false, 0}
+#define iot_edge_v1_NetworkConfigRequest_init_default {{0, {0}}, 0, {iot_edge_v1_NetworkInterfaceConfig_init_default, iot_edge_v1_NetworkInterfaceConfig_init_default, iot_edge_v1_NetworkInterfaceConfig_init_default, iot_edge_v1_NetworkInterfaceConfig_init_default, iot_edge_v1_NetworkInterfaceConfig_init_default, iot_edge_v1_NetworkInterfaceConfig_init_default, iot_edge_v1_NetworkInterfaceConfig_init_default, iot_edge_v1_NetworkInterfaceConfig_init_default}, 0, _iot_edge_v1_NetworkUplinkPreference_MIN, 0}
 #define iot_edge_v1_NetworkConfigResult_init_default {{0, {0}}, 0, 0, ""}
 #define iot_edge_v1_VpnRoute_init_default        {"", "", "", "", "", 0}
 #define iot_edge_v1_VpnConfigRequest_init_default {{0, {0}}, 0, "", "", 0, "", 0, {iot_edge_v1_VpnRoute_init_default, iot_edge_v1_VpnRoute_init_default, iot_edge_v1_VpnRoute_init_default, iot_edge_v1_VpnRoute_init_default, iot_edge_v1_VpnRoute_init_default, iot_edge_v1_VpnRoute_init_default, iot_edge_v1_VpnRoute_init_default, iot_edge_v1_VpnRoute_init_default, iot_edge_v1_VpnRoute_init_default, iot_edge_v1_VpnRoute_init_default, iot_edge_v1_VpnRoute_init_default, iot_edge_v1_VpnRoute_init_default, iot_edge_v1_VpnRoute_init_default, iot_edge_v1_VpnRoute_init_default, iot_edge_v1_VpnRoute_init_default, iot_edge_v1_VpnRoute_init_default}, 0}
@@ -1580,10 +1613,11 @@ extern "C" {
 #define iot_edge_v1_HelloAck_init_zero           {{0, {0}}, 0, 0, 0, 0, 0, false, 0, 0, 0, 0}
 #define iot_edge_v1_EnrollmentStatus_init_zero   {"", ""}
 #define iot_edge_v1_InterfaceCapability_init_zero {"", "", {0, {0}}, 0, 0, "", 0, "", 0, {"", "", "", "", "", "", "", ""}}
-#define iot_edge_v1_NetworkCapability_init_zero  {"", _iot_edge_v1_NetworkAddressMode_MIN, "", 0, 0, 0, {"", "", "", "", "", "", "", ""}, "", 0, ""}
+#define iot_edge_v1_NetworkCapability_init_zero  {"", _iot_edge_v1_NetworkAddressMode_MIN, "", 0, 0, 0, {"", "", "", "", "", "", "", ""}, "", 0, "", false, 0}
 #define iot_edge_v1_SerialCapability_init_zero   {"", "", 0, 0}
 #define iot_edge_v1_VpnCapabilities_init_zero    {0, "", "", ""}
-#define iot_edge_v1_CapabilityReport_init_zero   {0, {iot_edge_v1_InterfaceCapability_init_zero, iot_edge_v1_InterfaceCapability_init_zero, iot_edge_v1_InterfaceCapability_init_zero, iot_edge_v1_InterfaceCapability_init_zero, iot_edge_v1_InterfaceCapability_init_zero, iot_edge_v1_InterfaceCapability_init_zero, iot_edge_v1_InterfaceCapability_init_zero, iot_edge_v1_InterfaceCapability_init_zero, iot_edge_v1_InterfaceCapability_init_zero, iot_edge_v1_InterfaceCapability_init_zero, iot_edge_v1_InterfaceCapability_init_zero, iot_edge_v1_InterfaceCapability_init_zero, iot_edge_v1_InterfaceCapability_init_zero, iot_edge_v1_InterfaceCapability_init_zero, iot_edge_v1_InterfaceCapability_init_zero, iot_edge_v1_InterfaceCapability_init_zero}, 0, {iot_edge_v1_SerialCapability_init_zero, iot_edge_v1_SerialCapability_init_zero, iot_edge_v1_SerialCapability_init_zero, iot_edge_v1_SerialCapability_init_zero, iot_edge_v1_SerialCapability_init_zero, iot_edge_v1_SerialCapability_init_zero, iot_edge_v1_SerialCapability_init_zero, iot_edge_v1_SerialCapability_init_zero}, "", 0, 0, {iot_edge_v1_NetworkCapability_init_zero, iot_edge_v1_NetworkCapability_init_zero, iot_edge_v1_NetworkCapability_init_zero, iot_edge_v1_NetworkCapability_init_zero, iot_edge_v1_NetworkCapability_init_zero, iot_edge_v1_NetworkCapability_init_zero, iot_edge_v1_NetworkCapability_init_zero, iot_edge_v1_NetworkCapability_init_zero}, false, iot_edge_v1_VpnCapabilities_init_zero, 0, {_iot_edge_v1_Protocol_MIN, _iot_edge_v1_Protocol_MIN, _iot_edge_v1_Protocol_MIN, _iot_edge_v1_Protocol_MIN, _iot_edge_v1_Protocol_MIN, _iot_edge_v1_Protocol_MIN, _iot_edge_v1_Protocol_MIN}, 0, 0, 0, 0, {iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero}, 0, 0}
+#define iot_edge_v1_ManagedNetworkCapability_init_zero {_iot_edge_v1_NetworkUplinkPreference_MIN, 0, {"", "", "", "", "", "", "", ""}, 0}
+#define iot_edge_v1_CapabilityReport_init_zero   {0, {iot_edge_v1_InterfaceCapability_init_zero, iot_edge_v1_InterfaceCapability_init_zero, iot_edge_v1_InterfaceCapability_init_zero, iot_edge_v1_InterfaceCapability_init_zero, iot_edge_v1_InterfaceCapability_init_zero, iot_edge_v1_InterfaceCapability_init_zero, iot_edge_v1_InterfaceCapability_init_zero, iot_edge_v1_InterfaceCapability_init_zero, iot_edge_v1_InterfaceCapability_init_zero, iot_edge_v1_InterfaceCapability_init_zero, iot_edge_v1_InterfaceCapability_init_zero, iot_edge_v1_InterfaceCapability_init_zero, iot_edge_v1_InterfaceCapability_init_zero, iot_edge_v1_InterfaceCapability_init_zero, iot_edge_v1_InterfaceCapability_init_zero, iot_edge_v1_InterfaceCapability_init_zero}, 0, {iot_edge_v1_SerialCapability_init_zero, iot_edge_v1_SerialCapability_init_zero, iot_edge_v1_SerialCapability_init_zero, iot_edge_v1_SerialCapability_init_zero, iot_edge_v1_SerialCapability_init_zero, iot_edge_v1_SerialCapability_init_zero, iot_edge_v1_SerialCapability_init_zero, iot_edge_v1_SerialCapability_init_zero}, "", 0, 0, {iot_edge_v1_NetworkCapability_init_zero, iot_edge_v1_NetworkCapability_init_zero, iot_edge_v1_NetworkCapability_init_zero, iot_edge_v1_NetworkCapability_init_zero, iot_edge_v1_NetworkCapability_init_zero, iot_edge_v1_NetworkCapability_init_zero, iot_edge_v1_NetworkCapability_init_zero, iot_edge_v1_NetworkCapability_init_zero}, false, iot_edge_v1_VpnCapabilities_init_zero, 0, {_iot_edge_v1_Protocol_MIN, _iot_edge_v1_Protocol_MIN, _iot_edge_v1_Protocol_MIN, _iot_edge_v1_Protocol_MIN, _iot_edge_v1_Protocol_MIN, _iot_edge_v1_Protocol_MIN, _iot_edge_v1_Protocol_MIN}, 0, 0, 0, 0, {iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero}, 0, 0, false, iot_edge_v1_ManagedNetworkCapability_init_zero}
 #define iot_edge_v1_ExternalIoChannel_init_zero  {"", _iot_edge_v1_ExternalIoKind_MIN, 0, 0, 0, {0}}
 #define iot_edge_v1_ExternalIoStatus_init_zero   {0, 0, {iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero, iot_edge_v1_ExternalIoChannel_init_zero}}
 #define iot_edge_v1_TcpTraffic_init_zero         {0, 0, 0, 0}
@@ -1626,8 +1660,8 @@ extern "C" {
 #define iot_edge_v1_CommandProgress_init_zero    {{0, {0}}, _iot_edge_v1_CommandState_MIN, ""}
 #define iot_edge_v1_CommandResult_init_zero      {{0, {0}}, _iot_edge_v1_CommandState_MIN, "", 0, {iot_edge_v1_TelemetryValue_init_zero, iot_edge_v1_TelemetryValue_init_zero, iot_edge_v1_TelemetryValue_init_zero, iot_edge_v1_TelemetryValue_init_zero, iot_edge_v1_TelemetryValue_init_zero, iot_edge_v1_TelemetryValue_init_zero, iot_edge_v1_TelemetryValue_init_zero, iot_edge_v1_TelemetryValue_init_zero}, 0, 0, {0, {0}}, ""}
 #define iot_edge_v1_CommandResultAck_init_zero   {{0, {0}}}
-#define iot_edge_v1_NetworkInterfaceConfig_init_zero {"", _iot_edge_v1_NetworkAddressMode_MIN, "", 0, "", 0, 0, {"", "", "", "", "", "", "", ""}, 0, _iot_edge_v1_NetworkConfigOperation_MIN, "", "", ""}
-#define iot_edge_v1_NetworkConfigRequest_init_zero {{0, {0}}, 0, {iot_edge_v1_NetworkInterfaceConfig_init_zero, iot_edge_v1_NetworkInterfaceConfig_init_zero, iot_edge_v1_NetworkInterfaceConfig_init_zero, iot_edge_v1_NetworkInterfaceConfig_init_zero, iot_edge_v1_NetworkInterfaceConfig_init_zero, iot_edge_v1_NetworkInterfaceConfig_init_zero, iot_edge_v1_NetworkInterfaceConfig_init_zero, iot_edge_v1_NetworkInterfaceConfig_init_zero}, 0}
+#define iot_edge_v1_NetworkInterfaceConfig_init_zero {"", _iot_edge_v1_NetworkAddressMode_MIN, "", 0, "", 0, 0, {"", "", "", "", "", "", "", ""}, 0, _iot_edge_v1_NetworkConfigOperation_MIN, "", "", "", false, 0}
+#define iot_edge_v1_NetworkConfigRequest_init_zero {{0, {0}}, 0, {iot_edge_v1_NetworkInterfaceConfig_init_zero, iot_edge_v1_NetworkInterfaceConfig_init_zero, iot_edge_v1_NetworkInterfaceConfig_init_zero, iot_edge_v1_NetworkInterfaceConfig_init_zero, iot_edge_v1_NetworkInterfaceConfig_init_zero, iot_edge_v1_NetworkInterfaceConfig_init_zero, iot_edge_v1_NetworkInterfaceConfig_init_zero, iot_edge_v1_NetworkInterfaceConfig_init_zero}, 0, _iot_edge_v1_NetworkUplinkPreference_MIN, 0}
 #define iot_edge_v1_NetworkConfigResult_init_zero {{0, {0}}, 0, 0, ""}
 #define iot_edge_v1_VpnRoute_init_zero           {"", "", "", "", "", 0}
 #define iot_edge_v1_VpnConfigRequest_init_zero   {{0, {0}}, 0, "", "", 0, "", 0, {iot_edge_v1_VpnRoute_init_zero, iot_edge_v1_VpnRoute_init_zero, iot_edge_v1_VpnRoute_init_zero, iot_edge_v1_VpnRoute_init_zero, iot_edge_v1_VpnRoute_init_zero, iot_edge_v1_VpnRoute_init_zero, iot_edge_v1_VpnRoute_init_zero, iot_edge_v1_VpnRoute_init_zero, iot_edge_v1_VpnRoute_init_zero, iot_edge_v1_VpnRoute_init_zero, iot_edge_v1_VpnRoute_init_zero, iot_edge_v1_VpnRoute_init_zero, iot_edge_v1_VpnRoute_init_zero, iot_edge_v1_VpnRoute_init_zero, iot_edge_v1_VpnRoute_init_zero, iot_edge_v1_VpnRoute_init_zero}, 0}
@@ -1738,6 +1772,7 @@ extern "C" {
 #define iot_edge_v1_NetworkCapability_ipv4_tag   7
 #define iot_edge_v1_NetworkCapability_prefix_length_tag 8
 #define iot_edge_v1_NetworkCapability_gateway_tag 9
+#define iot_edge_v1_NetworkCapability_dhcp_server_tag 10
 #define iot_edge_v1_SerialCapability_path_tag    1
 #define iot_edge_v1_SerialCapability_display_name_tag 2
 #define iot_edge_v1_SerialCapability_available_tag 3
@@ -1746,6 +1781,9 @@ extern "C" {
 #define iot_edge_v1_VpnCapabilities_wireguard_version_tag 2
 #define iot_edge_v1_VpnCapabilities_agent_version_tag 3
 #define iot_edge_v1_VpnCapabilities_public_key_tag 4
+#define iot_edge_v1_ManagedNetworkCapability_uplink_preference_tag 1
+#define iot_edge_v1_ManagedNetworkCapability_switch_ports_tag 2
+#define iot_edge_v1_ManagedNetworkCapability_switch_mode_active_tag 3
 #define iot_edge_v1_ExternalIoChannel_channel_tag 1
 #define iot_edge_v1_ExternalIoChannel_kind_tag   2
 #define iot_edge_v1_ExternalIoChannel_available_tag 3
@@ -1765,6 +1803,7 @@ extern "C" {
 #define iot_edge_v1_CapabilityReport_external_io_channels_tag 11
 #define iot_edge_v1_CapabilityReport_supports_external_io_tag 12
 #define iot_edge_v1_CapabilityReport_derived_function_level_tag 13
+#define iot_edge_v1_CapabilityReport_managed_network_tag 14
 #define iot_edge_v1_ExternalIoStatus_observed_at_ms_tag 1
 #define iot_edge_v1_ExternalIoStatus_channels_tag 2
 #define iot_edge_v1_TcpTraffic_upload_bytes_tag  1
@@ -2123,9 +2162,12 @@ extern "C" {
 #define iot_edge_v1_NetworkInterfaceConfig_logical_name_tag 10
 #define iot_edge_v1_NetworkInterfaceConfig_device_tag 11
 #define iot_edge_v1_NetworkInterfaceConfig_previous_logical_name_tag 12
+#define iot_edge_v1_NetworkInterfaceConfig_dhcp_server_tag 13
 #define iot_edge_v1_NetworkConfigRequest_request_id_tag 1
 #define iot_edge_v1_NetworkConfigRequest_interfaces_tag 2
 #define iot_edge_v1_NetworkConfigRequest_rollback_timeout_sec_tag 3
+#define iot_edge_v1_NetworkConfigRequest_uplink_preference_tag 4
+#define iot_edge_v1_NetworkConfigRequest_switch_mode_tag 5
 #define iot_edge_v1_NetworkConfigResult_request_id_tag 1
 #define iot_edge_v1_NetworkConfigResult_success_tag 2
 #define iot_edge_v1_NetworkConfigResult_rolled_back_tag 3
@@ -2452,7 +2494,8 @@ X(a, STATIC,   SINGULAR, BOOL,     bridge,            5) \
 X(a, STATIC,   REPEATED, STRING,   bridge_ports,      6) \
 X(a, STATIC,   SINGULAR, STRING,   ipv4,              7) \
 X(a, STATIC,   SINGULAR, UINT32,   prefix_length,     8) \
-X(a, STATIC,   SINGULAR, STRING,   gateway,           9)
+X(a, STATIC,   SINGULAR, STRING,   gateway,           9) \
+X(a, STATIC,   OPTIONAL, BOOL,     dhcp_server,      10)
 #define iot_edge_v1_NetworkCapability_CALLBACK NULL
 #define iot_edge_v1_NetworkCapability_DEFAULT NULL
 
@@ -2472,6 +2515,13 @@ X(a, STATIC,   SINGULAR, STRING,   public_key,        4)
 #define iot_edge_v1_VpnCapabilities_CALLBACK NULL
 #define iot_edge_v1_VpnCapabilities_DEFAULT NULL
 
+#define iot_edge_v1_ManagedNetworkCapability_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, UENUM,    uplink_preference,   1) \
+X(a, STATIC,   REPEATED, STRING,   switch_ports,      2) \
+X(a, STATIC,   SINGULAR, BOOL,     switch_mode_active,   3)
+#define iot_edge_v1_ManagedNetworkCapability_CALLBACK NULL
+#define iot_edge_v1_ManagedNetworkCapability_DEFAULT NULL
+
 #define iot_edge_v1_CapabilityReport_FIELDLIST(X, a) \
 X(a, STATIC,   REPEATED, MESSAGE,  interfaces,        1) \
 X(a, STATIC,   REPEATED, MESSAGE,  serial_ports,      2) \
@@ -2485,7 +2535,8 @@ X(a, STATIC,   SINGULAR, BOOL,     supports_dtu,      9) \
 X(a, STATIC,   SINGULAR, BOOL,     supports_derived_points,  10) \
 X(a, STATIC,   REPEATED, MESSAGE,  external_io_channels,  11) \
 X(a, STATIC,   SINGULAR, BOOL,     supports_external_io,  12) \
-X(a, STATIC,   SINGULAR, UINT32,   derived_function_level,  13)
+X(a, STATIC,   SINGULAR, UINT32,   derived_function_level,  13) \
+X(a, STATIC,   OPTIONAL, MESSAGE,  managed_network,  14)
 #define iot_edge_v1_CapabilityReport_CALLBACK NULL
 #define iot_edge_v1_CapabilityReport_DEFAULT NULL
 #define iot_edge_v1_CapabilityReport_interfaces_MSGTYPE iot_edge_v1_InterfaceCapability
@@ -2493,6 +2544,7 @@ X(a, STATIC,   SINGULAR, UINT32,   derived_function_level,  13)
 #define iot_edge_v1_CapabilityReport_networks_MSGTYPE iot_edge_v1_NetworkCapability
 #define iot_edge_v1_CapabilityReport_vpn_MSGTYPE iot_edge_v1_VpnCapabilities
 #define iot_edge_v1_CapabilityReport_external_io_channels_MSGTYPE iot_edge_v1_ExternalIoChannel
+#define iot_edge_v1_CapabilityReport_managed_network_MSGTYPE iot_edge_v1_ManagedNetworkCapability
 
 #define iot_edge_v1_ExternalIoChannel_FIELDLIST(X, a) \
 X(a, STATIC,   SINGULAR, STRING,   channel,           1) \
@@ -3055,14 +3107,17 @@ X(a, STATIC,   SINGULAR, BOOL,     delete_bridge,     8) \
 X(a, STATIC,   SINGULAR, UENUM,    operation,         9) \
 X(a, STATIC,   SINGULAR, STRING,   logical_name,     10) \
 X(a, STATIC,   SINGULAR, STRING,   device,           11) \
-X(a, STATIC,   SINGULAR, STRING,   previous_logical_name,  12)
+X(a, STATIC,   SINGULAR, STRING,   previous_logical_name,  12) \
+X(a, STATIC,   OPTIONAL, BOOL,     dhcp_server,      13)
 #define iot_edge_v1_NetworkInterfaceConfig_CALLBACK NULL
 #define iot_edge_v1_NetworkInterfaceConfig_DEFAULT NULL
 
 #define iot_edge_v1_NetworkConfigRequest_FIELDLIST(X, a) \
 X(a, STATIC,   SINGULAR, BYTES,    request_id,        1) \
 X(a, STATIC,   REPEATED, MESSAGE,  interfaces,        2) \
-X(a, STATIC,   SINGULAR, UINT32,   rollback_timeout_sec,   3)
+X(a, STATIC,   SINGULAR, UINT32,   rollback_timeout_sec,   3) \
+X(a, STATIC,   SINGULAR, UENUM,    uplink_preference,   4) \
+X(a, STATIC,   SINGULAR, BOOL,     switch_mode,       5)
 #define iot_edge_v1_NetworkConfigRequest_CALLBACK NULL
 #define iot_edge_v1_NetworkConfigRequest_DEFAULT NULL
 #define iot_edge_v1_NetworkConfigRequest_interfaces_MSGTYPE iot_edge_v1_NetworkInterfaceConfig
@@ -3501,6 +3556,7 @@ extern const pb_msgdesc_t iot_edge_v1_InterfaceCapability_msg;
 extern const pb_msgdesc_t iot_edge_v1_NetworkCapability_msg;
 extern const pb_msgdesc_t iot_edge_v1_SerialCapability_msg;
 extern const pb_msgdesc_t iot_edge_v1_VpnCapabilities_msg;
+extern const pb_msgdesc_t iot_edge_v1_ManagedNetworkCapability_msg;
 extern const pb_msgdesc_t iot_edge_v1_CapabilityReport_msg;
 extern const pb_msgdesc_t iot_edge_v1_ExternalIoChannel_msg;
 extern const pb_msgdesc_t iot_edge_v1_ExternalIoStatus_msg;
@@ -3590,6 +3646,7 @@ extern const pb_msgdesc_t iot_edge_v1_Envelope_msg;
 #define iot_edge_v1_NetworkCapability_fields &iot_edge_v1_NetworkCapability_msg
 #define iot_edge_v1_SerialCapability_fields &iot_edge_v1_SerialCapability_msg
 #define iot_edge_v1_VpnCapabilities_fields &iot_edge_v1_VpnCapabilities_msg
+#define iot_edge_v1_ManagedNetworkCapability_fields &iot_edge_v1_ManagedNetworkCapability_msg
 #define iot_edge_v1_CapabilityReport_fields &iot_edge_v1_CapabilityReport_msg
 #define iot_edge_v1_ExternalIoChannel_fields &iot_edge_v1_ExternalIoChannel_msg
 #define iot_edge_v1_ExternalIoStatus_fields &iot_edge_v1_ExternalIoStatus_msg
@@ -3680,7 +3737,7 @@ extern const pb_msgdesc_t iot_edge_v1_Envelope_msg;
 /* iot_edge_v1_CommandResult_size depends on runtime parameters */
 /* iot_edge_v1_Envelope_size depends on runtime parameters */
 #define IOT_EDGE_V1_EDGE_PB_H_MAX_SIZE           iot_edge_v1_ModbusGatewayRequest_size
-#define iot_edge_v1_CapabilityReport_size        12040
+#define iot_edge_v1_CapabilityReport_size        12335
 #define iot_edge_v1_CommandProgress_size         215
 #define iot_edge_v1_CommandRequest_size          2755
 #define iot_edge_v1_CommandResultAck_size        18
@@ -3721,6 +3778,7 @@ extern const pb_msgdesc_t iot_edge_v1_Envelope_msg;
 #define iot_edge_v1_LogLine_size                 268
 #define iot_edge_v1_LogRequest_size              52
 #define iot_edge_v1_LogResult_size               13126
+#define iot_edge_v1_ManagedNetworkCapability_size 276
 #define iot_edge_v1_ModbusGatewayOrder_size      13143
 #define iot_edge_v1_ModbusGatewayPoint_size      698
 #define iot_edge_v1_ModbusGatewayRequest_size    13211
@@ -3729,10 +3787,10 @@ extern const pb_msgdesc_t iot_edge_v1_Envelope_msg;
 #define iot_edge_v1_ModbusRegisterConfig_size    332
 #define iot_edge_v1_ModemControlRequest_size     337
 #define iot_edge_v1_ModemControlResult_size      383
-#define iot_edge_v1_NetworkCapability_size       386
-#define iot_edge_v1_NetworkConfigRequest_size    3696
+#define iot_edge_v1_NetworkCapability_size       388
+#define iot_edge_v1_NetworkConfigRequest_size    3716
 #define iot_edge_v1_NetworkConfigResult_size     281
-#define iot_edge_v1_NetworkInterfaceConfig_size  456
+#define iot_edge_v1_NetworkInterfaceConfig_size  458
 #define iot_edge_v1_Ping_size                    11
 #define iot_edge_v1_PlatformConfigRequest_size   350
 #define iot_edge_v1_PlatformConfigResult_size    279
