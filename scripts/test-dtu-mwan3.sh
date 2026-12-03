@@ -122,7 +122,8 @@ expect_absent mwan3.https
 expect_absent mwan3.default_rule_v6
 for iface in wan wwan_4g; do
 	expect_value "mwan3.$iface.initial_state" offline
-	expect_value "mwan3.$iface.reliability" 2
+	expect_value "mwan3.$iface.track_ip" '223.5.5.5 223.6.6.6'
+	expect_value "mwan3.$iface.reliability" 1
 	expect_value "mwan3.$iface.family" ipv4
 done
 
@@ -166,12 +167,42 @@ expect_value mwan3.default_rule_v4.use_policy dtu_wired_first
 if nft list table ip dtu_mwan3 >/dev/null 2>&1; then fail 'routed mode retained switch NAT'; fi
 echo 'PASS routed → switch → rollback uses exactly one wired tracker and preserves preference and saved metrics'
 
+setup_fixture probe_upgrade tastek,it694 usb0
+add_wan
+enroll
+case_uci batch <<'EOF'
+delete mwan3.wwan_4g.track_ip
+add_list mwan3.wwan_4g.track_ip=1.1.1.1
+add_list mwan3.wwan_4g.track_ip=9.9.9.9
+add_list mwan3.wwan_4g.track_ip=208.67.222.222
+set mwan3.wwan_4g.reliability=2
+set mwan3.wwan_4g.timeout=4
+delete mwan3.wan.track_ip
+add_list mwan3.wan.track_ip=192.0.2.53
+add_list mwan3.wan.track_ip=198.51.100.53
+set mwan3.wan.reliability=2
+set mwan3.default_rule_v4.use_policy=dtu_wired_first
+commit mwan3
+EOF
+reload_network
+expect_uplinks wwan_4g wan
+expect_value mwan3.wwan_4g.track_ip '223.5.5.5 223.6.6.6'
+expect_value mwan3.wwan_4g.reliability 1
+expect_value mwan3.wwan_4g.timeout 4
+expect_value mwan3.wan.track_ip '192.0.2.53 198.51.100.53'
+expect_value mwan3.wan.reliability 2
+expect_value mwan3.default_rule_v4.use_policy dtu_wired_first
+expected="$(case_uci export mwan3)"
+reload_network
+[ "$(case_uci export mwan3)" = "$expected" ] || fail 'repeat probe migration rewrote mwan3 config'
+echo 'PASS legacy probe defaults migrate once, leaving custom probes and preference intact'
+
 setup_fixture dynamic tastek,it694 usb0
 add_wan
 enroll
 expect_uplinks wwan_4g wan
 case_uci batch <<'EOF'
-set mwan3.wan.reliability=3
+set mwan3.wan.timeout=4
 set mwan3.default_rule_v4.use_policy=dtu_wired_first
 set mwan3.custom_v6=rule
 set mwan3.custom_v6.family=ipv6
@@ -197,7 +228,7 @@ commit network
 EOF
 reload_network
 expect_uplinks wwan_4g wan fiber
-expect_value mwan3.wan.reliability 3
+expect_value mwan3.wan.timeout 4
 expect_value mwan3.custom_v6.family ipv6
 expect_value mwan3.default_rule_v4.use_policy dtu_wired_first
 case_uci batch <<'EOF'
@@ -229,6 +260,10 @@ config globals 'globals'
 config interface 'wwan_4g'
 	option enabled '1'
 	option family 'ipv4'
+	list track_ip '1.1.1.1'
+	list track_ip '9.9.9.9'
+	list track_ip '208.67.222.222'
+	option reliability '2'
 config interface 'wan'
 	option enabled '1'
 	option family 'ipv4'
@@ -270,6 +305,8 @@ EOF
 enroll
 expect_uplinks wwan_4g wan
 expect_value mwan3.default_rule_v4.use_policy dtu_wired_first
+expect_value mwan3.wwan_4g.track_ip '223.5.5.5 223.6.6.6'
+expect_value mwan3.wwan_4g.reliability 1
 expect_value mwan3.wan.reliability 3
 expect_absent mwan3.dtu_wired_m1
 expect_absent mwan3.dtu_wired_m2

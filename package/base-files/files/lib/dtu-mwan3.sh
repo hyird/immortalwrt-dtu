@@ -238,6 +238,10 @@ $1
 EOF
 }
 
+dtu_mwan3_probe_targets() {
+	printf "\tlist track_ip '223.5.5.5'\n\tlist track_ip '223.6.6.6'\n\toption reliability '1'\n"
+}
+
 dtu_mwan3_tracker() {
 	cat <<EOF
 config interface '$1'
@@ -246,10 +250,7 @@ config interface '$1'
 	option family 'ipv4'
 	option initial_state 'offline'
 	option track_method 'ping'
-	list track_ip '1.1.1.1'
-	list track_ip '9.9.9.9'
-	list track_ip '208.67.222.222'
-	option reliability '2'
+$(dtu_mwan3_probe_targets)
 	option count '1'
 	option timeout '2'
 	option interval '5'
@@ -396,8 +397,26 @@ dtu_mwan3_check_custom() {
 	return 0
 }
 
+dtu_mwan3_render_trackers() {
+	local section
+	for section in $desired_trackers; do
+		if ! list_contains owned_trackers "$section"; then
+			dtu_mwan3_tracker "$section"
+			continue
+		fi
+		[ "$mode" = legacy ] || list_contains probe_upgrades "$section" || continue
+		printf "config interface '%s'\n" "$section"
+		if [ "$mode" = legacy ]; then
+			printf "\toption dtu_managed '1'\n\toption enabled '1'\n"
+		fi
+		if list_contains probe_upgrades "$section"; then
+			dtu_mwan3_probe_targets
+		fi
+	done
+}
+
 dtu_mwan3_render() {
-	local section member iface metric
+	local member iface metric
 	if [ "$mode" = stock ]; then
 		cat <<'EOF'
 config globals 'globals'
@@ -412,13 +431,7 @@ EOF
 	elif [ "$mode" = legacy ]; then
 		printf "config globals 'globals'\n\toption dtu_managed '1'\n"
 	fi
-	for section in $desired_trackers; do
-		if ! list_contains owned_trackers "$section"; then
-			dtu_mwan3_tracker "$section"
-		elif [ "$mode" = legacy ]; then
-			printf "config interface '%s'\n\toption dtu_managed '1'\n\toption enabled '1'\n" "$section"
-		fi
-	done
+	dtu_mwan3_render_trackers
 	while read -r member iface metric; do
 		[ -n "$member" ] || continue
 		printf "config member '%s'\n\toption dtu_managed '1'\n\toption interface '%s'\n\toption metric '%s'\n\toption weight '1'\n" \
@@ -435,6 +448,7 @@ EOF
 dtu_mwan3_plan_config() {
 	local mode="$1" legacy="$2" plan="$3"
 	local owned_trackers= owned_members= desired_trackers= desired_members=
+	local probe_upgrades= targets reliability method
 	local graph first fallback old_graph= old_first old_fallback modem_iface= wired= row iface device member unused
 	if [ "$mode" != stock ]; then
 		LOAD_STATE= CONFIG_APPEND= NO_CALLBACK=1 config_load mwan3 || return 1
@@ -456,13 +470,27 @@ dtu_mwan3_plan_config() {
 $plan
 EOF
 	dtu_mwan3_graph "$modem_iface" "$wired"
+	desired_trackers="$wired"
+	[ -z "$modem_iface" ] || append desired_trackers "$modem_iface"
+	for iface in $desired_trackers; do
+		list_contains owned_trackers "$iface" || continue
+		config_get targets "$iface" track_ip
+		config_get reliability "$iface" reliability
+		config_get method "$iface" track_method ping
+		# Migrate the old default as a unit; keep user-tuned targets and thresholds.
+		[ "$targets" = '1.1.1.1 9.9.9.9 208.67.222.222' ] &&
+			[ "$reliability" = 2 ] && [ "$method" = ping ] || continue
+		append probe_upgrades "$iface"
+		append dtu_mwan3_delete "$iface.track_ip"
+	done
 	if [ "$mode" = managed ] && [ "$graph" = "$old_graph" ]; then
+		if [ -n "$probe_upgrades" ]; then
+			dtu_mwan3_import="$(dtu_mwan3_render_trackers)" || return 1
+		fi
 		dtu_mwan3_mode="$mode"
 		dtu_mwan3_metrics "$plan"
 		return $?
 	fi
-	desired_trackers="$wired"
-	[ -z "$modem_iface" ] || append desired_trackers "$modem_iface"
 	while read -r member unused; do
 		[ -z "$member" ] || append desired_members "$member"
 	done <<EOF
