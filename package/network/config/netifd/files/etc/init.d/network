@@ -11,13 +11,12 @@ fi
 
 prepare_dtu_mwan3() {
 	command -v dtu_mwan3_network_prepare >/dev/null || return 0
-	dtu_mwan3_network_prepare || logger -t dtu-mwan3 'Could not prepare wired failover'
+	dtu_mwan3_network_prepare "$@"
 }
 
 apply_dtu_mwan3() {
-	[ -n "$dtu_mwan3_next" ] || return 0
-	dtu_mwan3_network_apply "$dtu_mwan3_next" ||
-		logger -t dtu-mwan3 'Could not apply wired failover'
+	command -v dtu_mwan3_network_apply >/dev/null || return 0
+	dtu_mwan3_network_apply "$@"
 }
 
 init_switch() {
@@ -28,9 +27,8 @@ init_switch() {
 }
 
 start_service() {
-	local dtu_mwan3_next=
-	prepare_dtu_mwan3
-	apply_dtu_mwan3
+	prepare_dtu_mwan3 enroll && apply_dtu_mwan3 ||
+		logger -t dtu-mwan3 'Could not apply wired failover'
 
 	init_switch
 
@@ -52,28 +50,22 @@ reload_service() {
 			return $?
 			;;
 		defer-managed-mwan3)
-			local dtu_mwan3_next=
-			dtu_mwan3_network_prepare && [ "$dtu_mwan3_next" = lan ] &&
+			prepare_dtu_mwan3 &&
 				ubus call network reload &&
-				dtu_mwan3_network_apply "$dtu_mwan3_next" defer
+				apply_dtu_mwan3 defer
 			return $?
 			;;
 		restore-managed-mwan3)
-			# The transaction restored the exact saved metrics and tracker
-			# bindings already. Restore only the runtime NAT state here.
-			local wired
-			wired="$(uci -q get mwan3.globals.dtu_wired)" || return 1
-			ubus call network reload && dtu_mwan3_lan_nat "$wired"
+			# Rollback must never rewrite the restored UCI packages.
+			ubus call network reload && {
+				! command -v dtu_mwan3_network_restore >/dev/null || dtu_mwan3_network_restore
+			}
 			return $?
 			;;
 	esac
-	local rv=0 dtu_mwan3_next=
-	prepare_dtu_mwan3
-
+	prepare_dtu_mwan3 || return $?
 	init_switch
-	ubus call network reload || rv=1
-	[ "$rv" -ne 0 ] || apply_dtu_mwan3
-	return $rv
+	ubus call network reload && apply_dtu_mwan3
 }
 
 stop_service() {

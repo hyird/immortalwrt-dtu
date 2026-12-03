@@ -1584,21 +1584,21 @@ static bool exact_binding(struct uci_context *context, struct uci_section *secti
            (seen == 1U || seen == 2U);
 }
 
-static const managed_board *find_managed_board(struct json_object *board,
-    struct uci_context *context, struct uci_package *network) {
+static const managed_board *find_managed_board(struct json_object *board) {
     const char *id = board_string(board_field(board, "model"), "id");
-    for (size_t i = 0; i < sizeof(managed_boards) / sizeof(managed_boards[0]); ++i) {
-        const managed_board *candidate = &managed_boards[i];
-        if (!equals(id, candidate->id))
-            continue;
-        struct uci_section *modem = uci_lookup_section(context, network, "wwan_4g");
-        return type_is(modem, "interface") && value_is(context, modem, "proto", "dhcp") &&
-               exact_binding(context, modem, candidate->modem, NULL) &&
-               !uci_lookup_option(context, modem, "ports") &&
-               !section_type(context, modem, "bridge") &&
-               if_nametoindex(candidate->modem) ? candidate : NULL;
-    }
+    for (size_t i = 0; i < sizeof(managed_boards) / sizeof(managed_boards[0]); ++i)
+        if (equals(id, managed_boards[i].id))
+            return &managed_boards[i];
     return NULL;
+}
+
+static bool switch_modem_available(struct uci_context *context, struct uci_package *network,
+                                   const managed_board *board) {
+    struct uci_section *modem = uci_lookup_section(context, network, "wwan_4g");
+    return type_is(modem, "interface") && value_is(context, modem, "proto", "dhcp") &&
+           exact_binding(context, modem, board->modem, NULL) &&
+           !uci_lookup_option(context, modem, "ports") &&
+           !section_type(context, modem, "bridge") && if_nametoindex(board->modem) != 0U;
 }
 
 /* A missing VLAN can be instantiated by netifd from verified board/UCI
@@ -1703,55 +1703,63 @@ static bool stock_board_ports(const managed_board *board, struct json_object *me
     return seen == 3U && if_nametoindex(board->ports[0]) && if_nametoindex(board->ports[1]);
 }
 
-static bool managed_policy(struct uci_context *context, struct uci_package *mwan3,
-                          const char *name, const char *first, const char *second) {
-    struct uci_section *policy = uci_lookup_section(context, mwan3, name);
-    unsigned members = 0U;
-    return type_is(policy, "policy") && only_options(policy, "use_member last_resort dtu_require_online") &&
-           value_is(context, policy, "last_resort", "unreachable") &&
-           value_is(context, policy, "dtu_require_online", "1") &&
-           option_mask(context, policy, "use_member", (const char *const[]){first, second}, 2U, &members) &&
-           members == 3U;
-}
-
-static bool managed_member(struct uci_context *context, struct uci_package *mwan3,
-                          const char *name, const char *network, const char *metric) {
-    struct uci_section *member = uci_lookup_section(context, mwan3, name);
-    return type_is(member, "member") && value_is(context, member, "interface", network) &&
-           value_is(context, member, "metric", metric) && value_is(context, member, "weight", "1");
-}
-
-static bool managed_mwan_wired(struct uci_context *context, struct uci_package *mwan3) {
-    struct uci_section *globals = uci_lookup_section(context, mwan3, "globals");
-    const char *wired = type_is(globals, "globals")
-        ? uci_lookup_option_string(context, globals, "dtu_wired") : NULL;
-    const bool wan = equals(wired, "wan"), lan = equals(wired, "lan");
-    if (!wan && !lan && !equals(wired, "none"))
-        return false;
-    const char *const trackers[] = {"wan", "lan", "wwan_4g"};
-    const bool enabled[] = {wan, lan, true};
-    for (size_t i = 0; i < 3U; ++i) {
-        struct uci_section *tracker = uci_lookup_section(context, mwan3, trackers[i]);
-        if (!type_is(tracker, "interface") || !value_is(context, tracker, "family", "ipv4") ||
-            !value_is(context, tracker, "enabled", enabled[i] ? "1" : "0"))
-            return false;
-    }
-    return managed_member(context, mwan3, "dtu_wired_m1", lan ? "lan" : "wan", "1") &&
-           managed_member(context, mwan3, "dtu_wired_m2", lan ? "lan" : "wan", "2") &&
-           managed_member(context, mwan3, "dtu_4g_m1", "wwan_4g", "1") &&
-           managed_member(context, mwan3, "dtu_4g_m2", "wwan_4g", "2");
-}
-
 static const char *const uplink_policies[] = {NULL, "dtu_4g_first", "dtu_wired_first"};
 
+static bool managed_mwan3(struct uci_context *context, struct uci_package *mwan3) {
+    if (!mwan3)
+        return false;
+    /* Network startup migrates recognized legacy layouts before EdgeNode starts. */
+    struct uci_section *globals = uci_lookup_section(context, mwan3, "globals");
+    return type_is(globals, "globals") && value_is(context, globals, "dtu_managed", "1");
+}
+
+static bool generated_mwan3_section(struct uci_context *context, struct uci_section *section) {
+    return value_is(context, section, "dtu_managed", "1") &&
+           (type_is(section, "interface") || type_is(section, "member") ||
+            (type_is(section, "policy") &&
+             (equals(section->e.name, uplink_policies[1]) ||
+              equals(section->e.name, uplink_policies[2]))));
+}
+
+static bool managed_policy(struct uci_context *context, struct uci_package *mwan3,
+                           const char *name) {
+    struct uci_section *policy = uci_lookup_section(context, mwan3, name);
+    if (!type_is(policy, "policy") || !value_is(context, policy, "dtu_managed", "1") ||
+        !only_options(policy, "dtu_managed use_member last_resort dtu_require_online") ||
+        !value_is(context, policy, "last_resort", "unreachable") ||
+        !value_is(context, policy, "dtu_require_online", "1"))
+        return false;
+
+    struct uci_option *members = uci_lookup_option(context, policy, "use_member");
+    if (members == NULL)
+        return true; /* Preference still applies when eligible uplinks are added. */
+    if (members->type != UCI_TYPE_LIST)
+        return false;
+    struct uci_element *item;
+    uci_foreach_element(&members->v.list, item) {
+        struct uci_section *member = uci_lookup_section(context, mwan3, item->name);
+        uint32_t metric;
+        if (!type_is(member, "member") || !value_is(context, member, "dtu_managed", "1") ||
+            !parse_uint32(uci_lookup_option_string(context, member, "metric"), 10, &metric) ||
+            metric == 0U || !value_is(context, member, "weight", "1"))
+            return false;
+        const char *interface = uci_lookup_option_string(context, member, "interface");
+        struct uci_section *tracker = interface ? uci_lookup_section(context, mwan3, interface) : NULL;
+        if (!type_is(tracker, "interface") || !value_is(context, tracker, "dtu_managed", "1") ||
+            !value_is(context, tracker, "family", "ipv4") || !value_is(context, tracker, "enabled", "1"))
+            return false;
+    }
+    return true;
+}
+
 static bool managed_policies(struct uci_context *context, struct uci_package *mwan3) {
-    return managed_policy(context, mwan3, uplink_policies[1], "dtu_4g_m1", "dtu_wired_m2") &&
-           managed_policy(context, mwan3, uplink_policies[2], "dtu_wired_m1", "dtu_4g_m2");
+    return managed_policy(context, mwan3, uplink_policies[1]) &&
+           managed_policy(context, mwan3, uplink_policies[2]);
 }
 
 static iot_edge_v1_NetworkUplinkPreference uplink_preference(struct uci_context *context,
     struct uci_package *mwan3) {
-    if (!mwan3 || access(MWAN3_SERVICE, X_OK) != 0 || !managed_mwan_wired(context, mwan3) ||
+    if (!managed_mwan3(context, mwan3) || access(MWAN3_SERVICE, X_OK) != 0 ||
         !managed_policies(context, mwan3))
         return iot_edge_v1_NetworkUplinkPreference_NETWORK_UPLINK_UNSPECIFIED;
     struct uci_section *rule = uci_lookup_section(context, mwan3, "default_rule_v4");
@@ -1765,7 +1773,7 @@ static iot_edge_v1_NetworkUplinkPreference uplink_preference(struct uci_context 
 
 typedef struct {
     struct uci_section *retire[3], *lan_dhcp, *retire_dhcp[3];
-    bool active, rebind_mwan3;
+    bool active, sync_mwan3;
 } switch_plan;
 
 static const char *const wan_names[] = {"wan", "wan6", "wan_6"};
@@ -1837,6 +1845,49 @@ static bool references(struct uci_context *context, struct uci_section *section,
                                       false, vlan_ports);
 }
 
+static bool has_token(const char *value, const char *name) {
+    const size_t name_length = strlen(name);
+    size_t length;
+    const char *token;
+    while ((token = next_device_token(&value, &length)) != NULL)
+        if (length == name_length && !memcmp(token, name, length))
+            return true;
+    return false;
+}
+
+static bool mwan3_option_references(const struct uci_option *option, const char *name) {
+    if (option == NULL)
+        return false;
+    if (option->type == UCI_TYPE_STRING)
+        return has_token(option->v.string, name);
+    struct uci_element *item;
+    uci_foreach_element(&option->v.list, item)
+        if (has_token(item->name, name))
+            return true;
+    return false;
+}
+
+static bool mwan3_dependency_conflicts(struct uci_context *context, struct uci_package *mwan3) {
+    struct uci_element *target;
+    uci_foreach_element(&mwan3->sections, target) {
+        struct uci_section *generated = uci_to_section(target);
+        if (!generated_mwan3_section(context, generated))
+            continue;
+        const char *key = type_is(generated, "interface") ? "interface" :
+                          type_is(generated, "member") ? "use_member" : NULL;
+        if (key == NULL)
+            continue; /* The two policy names survive topology changes. */
+        struct uci_element *element;
+        uci_foreach_element(&mwan3->sections, element) {
+            struct uci_section *section = uci_to_section(element);
+            if (!generated_mwan3_section(context, section) &&
+                mwan3_option_references(uci_lookup_option(context, section, key), target->name))
+                return true;
+        }
+    }
+    return false;
+}
+
 static bool switch_network_conflicts(struct uci_context *context, struct uci_package *network,
     const managed_board *board, struct uci_section *lan, struct uci_section *bridge,
     const switch_plan *plan) {
@@ -1903,20 +1954,15 @@ static bool switch_external_conflicts(struct uci_context *context, const managed
         devices.names[devices.count++] = board->ports[1];
     if (mwan3) {
         const network_selection wired = {.names = {"lan", "wan", "wan6", "wan_6"}, .count = 4U};
-        const network_selection members = {.names = {"dtu_wired_m1", "dtu_wired_m2"}, .count = 2U};
-        const bool policies = managed && managed_policies(context, mwan3);
+        if (managed && mwan3_dependency_conflicts(context, mwan3))
+            return true;
         struct uci_element *element;
         uci_foreach_element(&mwan3->sections, element) {
             struct uci_section *section = uci_to_section(element);
-            if ((managed && type_is(section, "interface") &&
-                 (equals(element->name, "wan") || equals(element->name, "lan"))) ||
-                (managed && type_is(section, "member") && selection_has_device(&members, element->name)) ||
-                (policies && type_is(section, "policy") &&
-                 (equals(element->name, uplink_policies[1]) || equals(element->name, uplink_policies[2]))))
+            if (managed && generated_mwan3_section(context, section))
                 continue;
             if ((type_is(section, "interface") && selection_has_device(&wired, element->name)) ||
                 references(context, section, "interface", &wired, false) ||
-                references(context, section, "use_member", &members, false) ||
                 references(context, section, "device", &devices, false))
                 return true;
         }
@@ -1955,6 +2001,10 @@ static bool plan_switch(struct json_object *metadata, const managed_board *board
     struct uci_context *context, struct uci_package *network, struct uci_package *dhcp,
     struct uci_package *mwan3, const char *protected_name, switch_plan *plan,
     char *error, size_t error_size) {
+    if (!switch_modem_available(context, network, board)) {
+        set_error(error, error_size, "switch mode requires the board's separate modem uplink");
+        return false;
+    }
     if (!stock_board_ports(board, metadata, context, network)) {
         set_error(error, error_size, "switch mode requires the board's stock Ethernet port topology");
         return false;
@@ -1997,9 +2047,13 @@ static bool plan_switch(struct json_object *metadata, const managed_board *board
         set_error(error, error_size, "switch mode would remove a custom WAN, WAN6, or DHCP configuration");
         return false;
     }
-    plan->rebind_mwan3 = mwan3 && access(MWAN3_SERVICE, X_OK) == 0 && managed_mwan_wired(context, mwan3);
+    plan->sync_mwan3 = managed_mwan3(context, mwan3) && access(MWAN3_SERVICE, X_OK) == 0;
+    if (plan->sync_mwan3 && !managed_policies(context, mwan3)) {
+        set_error(error, error_size, "managed IPv4 uplink policies cannot be regenerated safely");
+        return false;
+    }
     if (switch_network_conflicts(context, network, board, lan, bridge, plan) ||
-        switch_external_conflicts(context, board, mwan3, plan->rebind_mwan3)) {
+        switch_external_conflicts(context, board, mwan3, plan->sync_mwan3)) {
         set_error(error, error_size, "switch mode conflicts with another network owner or custom rule");
         return false;
     }
@@ -2016,7 +2070,7 @@ static bool plan_switch(struct json_object *metadata, const managed_board *board
 bool edge_network_collect_managed(struct uci_context *context, struct uci_package *network,
     struct uci_package *dhcp, const char *protected_name, iot_edge_v1_ManagedNetworkCapability *out) {
     struct json_object *metadata = read_board();
-    const managed_board *board = find_managed_board(metadata, context, network);
+    const managed_board *board = find_managed_board(metadata);
     struct uci_package *mwan3 = NULL;
     if (board && optional_package(context, "mwan3", &mwan3) == UCI_OK) {
         out->uplink_preference = uplink_preference(context, mwan3);
@@ -2114,13 +2168,13 @@ static bool prepare_managed(struct uci_context *context, struct uci_package *net
                             const iot_edge_v1_NetworkConfigRequest *request,
                             const char *protected_name, char *error, size_t error_size) {
     struct json_object *metadata = read_board();
-    const managed_board *board = find_managed_board(metadata, context, network);
+    const managed_board *board = find_managed_board(metadata);
     struct uci_package *mwan3 = NULL, *dhcp = NULL;
     switch_plan plan = {0};
     bool eligible = false;
     const bool priority = request->uplink_preference != 0;
     if (!board) {
-        set_error(error, error_size, "managed networking requires a known board and separate modem uplink");
+        set_error(error, error_size, "managed networking requires a known board");
     } else if (optional_package(context, "mwan3", &mwan3) != UCI_OK ||
                (priority && !uplink_preference(context, mwan3))) {
         set_error(error, error_size, "managed IPv4 uplink policy is unavailable");
@@ -2137,8 +2191,8 @@ static bool prepare_managed(struct uci_context *context, struct uci_package *net
     if (!eligible)
         return false;
 
-    /* netifd's switch-mode reload can rebind and commit the managed trackers. */
-    const bool save_mwan3 = priority || plan.rebind_mwan3;
+    /* A managed network reload can regenerate and commit trackers. */
+    const bool save_mwan3 = priority || plan.sync_mwan3;
     if ((request->switch_mode &&
          (!backup_package(context, network, NETWORK_BACKUP) || !backup_package(context, dhcp, DHCP_BACKUP))) ||
         (save_mwan3 && !backup_package(context, mwan3, MWAN3_BACKUP))) {
@@ -2169,8 +2223,27 @@ static bool prepare_interfaces(struct uci_context *context, struct uci_package *
     network_selection selection = {0};
     if (!validate_interfaces(context, network, request, protected_name, error, error_size, &selection))
         return false;
+    struct uci_package *mwan3 = NULL;
+    if (access(MWAN3_SERVICE, X_OK) == 0 && optional_package(context, "mwan3", &mwan3) != UCI_OK) {
+        set_error(error, error_size, "cannot read UCI mwan3 configuration");
+        return false;
+    }
+    const bool save_mwan3 = managed_mwan3(context, mwan3);
+    if (save_mwan3 && !managed_policies(context, mwan3)) {
+        set_error(error, error_size, "managed IPv4 uplink policies cannot be regenerated safely");
+        return false;
+    }
+    if (save_mwan3 && mwan3_dependency_conflicts(context, mwan3)) {
+        set_error(error, error_size, "network change conflicts with a custom mwan3 dependency");
+        return false;
+    }
     if (!backup_package(context, network, NETWORK_BACKUP)) {
         set_error(error, error_size, "cannot back up UCI network configuration");
+        return false;
+    }
+    if (save_mwan3 && !backup_package(context, mwan3, MWAN3_BACKUP)) {
+        discard_backups();
+        set_error(error, error_size, "cannot back up UCI mwan3 configuration");
         return false;
     }
     struct uci_package *dhcp = NULL;
@@ -2276,9 +2349,9 @@ static bool restore_network_once(bool switch_mode) {
 }
 
 static bool reload_network(bool switch_mode, bool restoring) {
-    const bool mwan_changed = access(MWAN3_BACKUP, F_OK) == 0;
-    const char *mode = !switch_mode ? NULL : !mwan_changed ? "edgenode-switch" :
-        restoring ? "restore-managed-mwan3" : "defer-managed-mwan3";
+    const bool reload_mwan3 = access(MWAN3_BACKUP, F_OK) == 0;
+    const char *mode = reload_mwan3 ? (restoring ? "restore-managed-mwan3" : "defer-managed-mwan3") :
+                       switch_mode ? "edgenode-switch" : NULL;
     const char *network[] = {"/etc/init.d/network", "reload", mode, NULL};
     if (access(NETWORK_BACKUP, F_OK) == 0 && edge_process_run(network, -1, -1) != 0)
         return false;
@@ -2290,7 +2363,7 @@ static bool reload_network(bool switch_mode, bool restoring) {
             return false;
     }
     const char *mwan3[] = {MWAN3_SERVICE, "reload", NULL};
-    return !mwan_changed || edge_process_run(mwan3, -1, -1) == 0;
+    return !reload_mwan3 || edge_process_run(mwan3, -1, -1) == 0;
 }
 
 static bool restore_network(bool switch_mode) {

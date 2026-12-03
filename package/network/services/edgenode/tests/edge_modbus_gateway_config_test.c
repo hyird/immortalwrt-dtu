@@ -27,6 +27,7 @@ static bool fail_pending, corrupt_backup, restoring;
 static unsigned restore_commit_failures, restore_reload_failures, restore_attempts, sleeps;
 static int detach_result = -1, apply_reload_result, apply_dhcp_reload_result;
 static int apply_mwan_reload_result;
+static bool simulate_mwan_topology;
 static const char *lan_status_proto, *lan_status_address;
 static struct ubus_context lan_status_bus;
 static uint64_t now_ms;
@@ -186,6 +187,15 @@ int __wrap_edge_process_run(const char *const argv[], int input, int output) {
         return !restoring ? apply_mwan_reload_result : 0;
     if (dnsmasq || odhcpd)
         return dnsmasq && !restoring ? apply_dhcp_reload_result : 0;
+    if (simulate_mwan_topology) {
+        assert(argv[2] && !strcmp(argv[2], restoring ? "restore-managed-mwan3" : "defer-managed-mwan3"));
+        if (!restoring) {
+            snprintf(path, sizeof(path), "%s/mwan3", directory);
+            file = __real_fopen(path, "a");
+            assert(file && fputs("\nconfig interface 'newtest'\n option dtu_managed '1'\n", file) >= 0 &&
+                   !fclose(file));
+        }
+    }
     if (!restoring) {
         checkpoint(PAUSE_RELOAD, 'A');
         if (pause_stages & PAUSE_RELOAD)
@@ -376,6 +386,7 @@ static unsigned reload_count(void) {
 
 static void reset_network(void) {
     fail_pending = corrupt_backup = restoring = false;
+    simulate_mwan_topology = false;
     restore_commit_failures = restore_reload_failures = restore_attempts = sleeps = 0U;
     now_ms = 1000U;
     detach_result = -1;
@@ -1014,21 +1025,25 @@ static void managed_fixture(bool routed, const char *extra_network, const char *
                            " list network 'wan6'\n list network 'wwan_4g'\n");
     char mwan3[4096];
     snprintf(mwan3, sizeof(mwan3),
-        "config globals 'globals'\n option dtu_wired '%s'\n"
-        "config interface 'wan'\n option enabled '%u'\n option family 'ipv4'\n"
-        "config interface 'lan'\n option enabled '0'\n option family 'ipv4'\n"
-        "config interface 'wwan_4g'\n option enabled '1'\n option family 'ipv4'\n"
-        "config member 'dtu_wired_m1'\n option interface 'wan'\n option metric '1'\n option weight '1'\n"
-        "config member 'dtu_wired_m2'\n option interface 'wan'\n option metric '2'\n option weight '1'\n"
-        "config member 'dtu_4g_m1'\n option interface 'wwan_4g'\n option metric '1'\n option weight '1'\n"
-        "config member 'dtu_4g_m2'\n option interface 'wwan_4g'\n option metric '2'\n option weight '1'\n"
-        "config policy 'dtu_4g_first'\n list use_member 'dtu_4g_m1'\n list use_member 'dtu_wired_m2'\n"
+        "config globals 'globals'\n option dtu_managed '1'\n"
+        "config interface 'wwan_4g'\n option dtu_managed '1'\n option enabled '1'\n option family 'ipv4'\n"
+        "%s"
+        "config member 'dtu_4g_m1'\n option dtu_managed '1'\n option interface 'wwan_4g'\n"
+        " option metric '1'\n option weight '1'\n"
+        "config member 'dtu_4g_m2'\n option dtu_managed '1'\n option interface 'wwan_4g'\n"
+        " option metric '3'\n option weight '1'\n"
+        "config policy 'dtu_4g_first'\n option dtu_managed '1'\n list use_member 'dtu_4g_m1'\n%s"
         " option last_resort 'unreachable'\n option dtu_require_online '1'\n"
-        "config policy 'dtu_wired_first'\n list use_member 'dtu_wired_m1'\n list use_member 'dtu_4g_m2'\n"
+        "config policy 'dtu_wired_first'\n option dtu_managed '1'\n%s list use_member 'dtu_4g_m2'\n"
         " option last_resort 'unreachable'\n option dtu_require_online '1'\n"
         "config rule 'guest'\n option src_ip '198.51.100.0/24'\n option use_policy 'default'\n"
         "config rule 'default_rule_v4'\n option family 'ipv4'\n option dest_ip '0.0.0.0/0'\n"
-        " option use_policy '%s'\n%s", routed ? "wan" : "none", routed, policy, extra_mwan);
+        " option use_policy '%s'\n%s",
+        routed ? "config interface 'wan'\n option dtu_managed '1'\n option enabled '1'\n option family 'ipv4'\n"
+                 "config member 'dtu_m_wan'\n option dtu_managed '1'\n option interface 'wan'\n"
+                 " option metric '2'\n option weight '1'\n" : "",
+        routed ? " list use_member 'dtu_m_wan'\n" : "",
+        routed ? " list use_member 'dtu_m_wan'\n" : "", policy, extra_mwan);
     config_file("mwan3", mwan3);
 }
 
@@ -1107,6 +1122,25 @@ static void managed_network_checks(void) {
     expect_snapshot("dhcp", dhcp);
     expect_snapshot("mwan3", mwan3);
 
+    /* A manual topology change may rewrite mwan3 during netifd reload. */
+    iot_edge_v1_NetworkConfigRequest manual = network_request();
+    assert(edge_network_prepare(&manual, "eth1", error, sizeof(error)));
+    assert(fixture_exists("mwan3.backup"));
+    simulate_mwan_topology = true;
+    apply_mwan_reload_result = 7;
+    pid_t manual_worker = start_network_worker(owner, manual.request_id.bytes, PAUSE_RESTORE, false);
+    expect_checkpoint('R');
+    char *candidate = uci_snapshot("mwan3");
+    assert(strstr(candidate, "config interface 'newtest'"));
+    free(candidate);
+    resume_worker();
+    finish_worker(manual_worker, 0);
+    expect_rollback(owner, manual.request_id.bytes, true);
+    expect_network(network);
+    expect_snapshot("mwan3", mwan3);
+    simulate_mwan_topology = false;
+    apply_mwan_reload_result = 0;
+
     request.switch_mode = true;
     request.uplink_preference = iot_edge_v1_NetworkUplinkPreference_NETWORK_UPLINK_WIRED_FIRST;
     assert(!edge_network_prepare(&request, "eth0.2", error, sizeof(error)) && strstr(error, "protected"));
@@ -1170,7 +1204,7 @@ static void managed_network_checks(void) {
         assert(!edge_network_prepare(&request, "usb0", error, sizeof(error)));
         assert(!fixture_exists("network.backup") && !fixture_exists("mwan3.backup"));
     }
-    managed_fixture(true, switch_wan6, "config policy 'custom'\n list use_member 'dtu_wired_m1'\n", four_g);
+    managed_fixture(true, switch_wan6, "config policy 'custom'\n list use_member 'dtu_m_wan'\n", four_g);
     assert(!managed_report("usb0").switch_ports_count);
     assert(!edge_network_prepare(&request, "usb0", error, sizeof(error)));
     managed_fixture(true, switch_wan6, "", "custom_default");

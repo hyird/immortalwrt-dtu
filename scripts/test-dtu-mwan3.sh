@@ -39,14 +39,15 @@ expect_value() {
 	[ "$actual" = "$2" ] || fail "$1: expected '$2', got '$actual'"
 }
 expect_absent() { if case_uci -q get "$1" >/dev/null; then fail "$1 should not exist"; fi; }
-expect_wired() {
-	local wan=0 lan=0 member=wan
-	case "$1" in wan) wan=1 ;; lan) lan=1; member=lan ;; esac
-	expect_value mwan3.globals.dtu_wired "$1"
-	expect_value mwan3.wan.enabled "$wan"
-	expect_value mwan3.lan.enabled "$lan"
-	expect_value mwan3.dtu_wired_m1.interface "$member"
-	expect_value mwan3.dtu_wired_m2.interface "$member"
+expect_uplinks() {
+	local config expected trackers members
+	config="$(case_uci show mwan3)"
+	expected="$(for iface in "$@"; do echo "$iface"; done | LC_ALL=C sort)"
+	trackers="$(printf '%s\n' "$config" | awk -F '[.=]' '$3 == "interface" && NF == 3 {print $2}' | LC_ALL=C sort)"
+	members="$(printf '%s\n' "$config" | awk -F "'" '/^mwan3\.[^.]+\.interface=/ {print $2}' | LC_ALL=C sort -u)"
+	[ "$trackers" = "$expected" ] || fail "expected trackers [$expected], got [$trackers]"
+	[ "$members" = "$expected" ] || fail "expected members for [$expected], got [$members]"
+	expect_value mwan3.globals.dtu_managed 1
 }
 
 setup_fixture() {
@@ -113,7 +114,7 @@ EOF
 setup_fixture routed tastek,it694 usb0
 add_wan
 enroll
-expect_wired wan
+expect_uplinks wwan_4g wan
 expect_value network.wan.metric 37
 expect_value network.lan.proto static
 expect_value mwan3.default_rule_v4.use_policy dtu_4g_first
@@ -135,9 +136,9 @@ commit network
 EOF
 # A leftover WAN section pointing into the switch is not a second uplink.
 if UBUS_FAIL=1 reload_network; then fail 'network reload did not propagate the ubus error'; fi
-expect_wired wan
+expect_uplinks wwan_4g wan
 reload_network
-expect_wired lan
+expect_uplinks wwan_4g lan
 expect_value network.lan.metric 20
 expect_value network.wan.metric 37
 expect_value network.wwan_4g.device usb0
@@ -148,11 +149,11 @@ nft list table ip dtu_mwan3 >/dev/null
 case_uci set network.wan.auto=0
 case_uci commit network
 reload_network
-expect_wired lan
+expect_uplinks wwan_4g lan
 case_uci delete network.wan
 case_uci commit network
 reload_network
-expect_wired lan
+expect_uplinks wwan_4g lan
 # Repeat enrollment and reload without overwriting an admin preference.
 expected="$(case_uci export mwan3)"
 enroll
@@ -160,16 +161,125 @@ reload_network
 [ "$(case_uci export mwan3)" = "$expected" ] || fail 'repeat apply rewrote mwan3 config'
 cp "$case_root/routed-network" "$case_root/config/network"
 reload_network
-expect_wired wan
+expect_uplinks wwan_4g wan
 expect_value mwan3.default_rule_v4.use_policy dtu_wired_first
 if nft list table ip dtu_mwan3 >/dev/null 2>&1; then fail 'routed mode retained switch NAT'; fi
 echo 'PASS routed → switch → rollback uses exactly one wired tracker and preserves preference and saved metrics'
+
+setup_fixture dynamic tastek,it694 usb0
+add_wan
+enroll
+expect_uplinks wwan_4g wan
+case_uci batch <<'EOF'
+set mwan3.wan.reliability=3
+set mwan3.default_rule_v4.use_policy=dtu_wired_first
+set mwan3.custom_v6=rule
+set mwan3.custom_v6.family=ipv6
+set mwan3.custom_v6.use_policy=default
+commit mwan3
+set network.fiber=interface
+set network.fiber.device=eth0.42
+set network.fiber.proto=static
+set network.fiber.ipaddr=198.51.100.2/24
+set network.fiber.gateway=198.51.100.1
+set network.office=interface
+set network.office.device=eth0.43
+set network.office.proto=static
+set network.office.ipaddr=203.0.113.1/24
+set network.no_default=interface
+set network.no_default.device=eth0.44
+set network.no_default.proto=dhcp
+set network.no_default.defaultroute=0
+set network.wan6=interface
+set network.wan6.device=@wan
+set network.wan6.proto=dhcpv6
+commit network
+EOF
+reload_network
+expect_uplinks wwan_4g wan fiber
+expect_value mwan3.wan.reliability 3
+expect_value mwan3.custom_v6.family ipv6
+expect_value mwan3.default_rule_v4.use_policy dtu_wired_first
+case_uci batch <<'EOF'
+set network.wan.auto=0
+delete network.wwan_4g
+commit network
+EOF
+reload_network
+expect_uplinks fiber
+expect_value mwan3.default_rule_v4.use_policy dtu_wired_first
+case_uci batch <<'EOF'
+delete network.fiber
+set network.wan.auto=1
+set network.wwan_4g=interface
+set network.wwan_4g.device=usb0
+set network.wwan_4g.proto=dhcp
+commit network
+EOF
+reload_network
+expect_uplinks wwan_4g wan
+echo 'PASS new IPv4 uplinks are added, deleted/disabled uplinks are removed, and custom rules are preserved'
+
+setup_fixture legacy tastek,it694 usb0
+add_wan
+cat > "$case_root/config/mwan3" <<'EOF'
+config globals 'globals'
+	option mmx_mask '0x3F00'
+	option dtu_wired 'wan'
+config interface 'wwan_4g'
+	option enabled '1'
+	option family 'ipv4'
+config interface 'wan'
+	option enabled '1'
+	option family 'ipv4'
+	option reliability '3'
+config interface 'lan'
+	option enabled '0'
+	option family 'ipv4'
+config member 'dtu_4g_m1'
+	option interface 'wwan_4g'
+	option metric '1'
+	option weight '1'
+config member 'dtu_4g_m2'
+	option interface 'wwan_4g'
+	option metric '2'
+	option weight '1'
+config member 'dtu_wired_m1'
+	option interface 'wan'
+	option metric '1'
+	option weight '1'
+config member 'dtu_wired_m2'
+	option interface 'wan'
+	option metric '2'
+	option weight '1'
+config policy 'dtu_4g_first'
+	list use_member 'dtu_4g_m1'
+	list use_member 'dtu_wired_m2'
+	option last_resort 'unreachable'
+	option dtu_require_online '1'
+config policy 'dtu_wired_first'
+	list use_member 'dtu_wired_m1'
+	list use_member 'dtu_4g_m2'
+	option last_resort 'unreachable'
+	option dtu_require_online '1'
+config rule 'default_rule_v4'
+	option dest_ip '0.0.0.0/0'
+	option use_policy 'dtu_wired_first'
+	option family 'ipv4'
+EOF
+enroll
+expect_uplinks wwan_4g wan
+expect_value mwan3.default_rule_v4.use_policy dtu_wired_first
+expect_value mwan3.wan.reliability 3
+expect_absent mwan3.dtu_wired_m1
+expect_absent mwan3.dtu_wired_m2
+echo 'PASS the installed legacy layout migrates without a ghost LAN tracker or lost preference'
 
 for pair in 'tastek,it692 eth1' 'ebyte,ecm30 usb0'; do
 	read -r board modem <<< "$pair"
 	setup_fixture "$board" "$board" "$modem" eth0
 	enroll
-	expect_wired none
+	expect_uplinks wwan_4g
 	expect_absent network.wan
 	case_uci batch <<'EOF'
 set network.lan.proto=dhcp
@@ -177,7 +287,7 @@ set network.lan.metric=10
 commit network
 EOF
 	reload_network
-	expect_wired lan
+	expect_uplinks wwan_4g lan
 	expect_value network.lan.metric 11
 	expect_value network.wwan_4g.metric 10
 	expect_value 'network.@device[0].ports' eth0
@@ -239,24 +349,35 @@ expected="$(case_uci export mwan3)"
 enroll
 reload_network
 [ "$(case_uci export mwan3)" = "$expected" ] || fail 'custom configuration was replaced'
-expect_absent mwan3.globals.dtu_wired
+expect_absent mwan3.globals.dtu_managed
 setup_fixture unrelated generic usb0
 add_wan
 enroll
-expect_absent mwan3.globals.dtu_wired
+expect_absent mwan3.globals.dtu_managed
 echo 'PASS custom config and unrelated boards are not enrolled'
 
 setup_fixture policy tastek,it694 usb0
 add_wan
+case_uci batch <<'EOF'
+set network.wan_backup=interface
+set network.wan_backup.device=eth0.42
+set network.wan_backup.proto=dhcp
+set network.wan_backup.metric=50
+commit network
+EOF
 enroll
 ip link add modem type dummy
 ip link add wired type dummy
+ip link add backup type dummy
 ip link set modem up
 ip link set wired up
+ip link set backup up
 ip addr add 198.51.100.2/24 dev modem
 ip addr add 192.0.2.2/24 dev wired
+ip addr add 203.0.113.2/24 dev backup
 ip route add default via 198.51.100.1 dev modem metric 10
 ip route add default via 192.0.2.1 dev wired metric 37
+ip route add default via 203.0.113.1 dev backup metric 50
 sed "s|\${IPKG_INSTROOT}/usr/share/libubox/jshn.sh|$jshn_sh|; s|\${IPKG_INSTROOT}/lib/mwan3/common.sh|$stock_lib/common.sh|" \
 	"$stock_lib/mwan3.sh" > "$case_root/stock-mwan3.sh"
 fixture_shell '
@@ -265,7 +386,7 @@ fixture_shell '
 	ip() { command "$IPROUTE" "$@"; }
 	network_get_device() {
 		local dev
-		case "$2" in wwan_4g) dev=modem ;; wan) dev=wired ;; *) return 1 ;; esac
+		case "$2" in wwan_4g) dev=modem ;; wan) dev=wired ;; wan_backup) dev=backup ;; *) return 1 ;; esac
 		export "$1=$dev"
 	}
 	uci_toggle_state() { :; }
@@ -277,17 +398,22 @@ fixture_shell '
 	mwan3_set_general_rules
 	mwan3_create_iface_rules wwan_4g modem
 	mwan3_create_iface_rules wan wired
-	ip route add table 1 default via 198.51.100.1 dev modem onlink
-	ip route add table 2 default via 192.0.2.1 dev wired onlink
+	mwan3_create_iface_rules wan_backup backup
+	mwan3_get_iface_id modem_table wwan_4g
+	mwan3_get_iface_id wired_table wan
+	mwan3_get_iface_id backup_table wan_backup
+	ip route add table "$modem_table" default via 198.51.100.1 dev modem onlink
+	ip route add table "$wired_table" default via 192.0.2.1 dev wired onlink
+	ip route add table "$backup_table" default via 203.0.113.1 dev backup onlink
 
 	assert_out() {
 		local policy="$1" expect="$2" mark route
 		# The first mark rule is the one taken by an unmarked packet.
 		mark="$($IPT4 -S "mwan3_policy_$policy" | awk "/--set-xmark/ { print \$NF; exit }")"
 		[ -n "$mark" ] || exit 1
-		route="$(ip -4 route get 203.0.113.7 mark "${mark%/*}" 2>&1)"
+		route="$(ip -4 route get 198.18.1.7 mark "${mark%/*}" 2>&1)"
 		case "$expect:$route" in
-			unreachable:*unreachable*|unreachable:*"No route to host"*|modem:*" dev modem "*|wired:*" dev wired "*) ;;
+			unreachable:*unreachable*|unreachable:*"No route to host"*|modem:*" dev modem "*|wired:*" dev wired "*|backup:*" dev backup "*) ;;
 			*) printf "%s: expected %s, got %s (%s)\n" "$policy" "$expect" "$route" "$mark" >&2; exit 1 ;;
 		esac
 		# A managed chain must never match the initially selected main egress.
@@ -296,6 +422,7 @@ fixture_shell '
 
 	mwan3_set_iface_hotplug_state wwan_4g online
 	mwan3_set_iface_hotplug_state wan online
+	mwan3_set_iface_hotplug_state wan_backup online
 	mwan3_set_policies_iptables
 	assert_out dtu_4g_first modem
 	assert_out dtu_wired_first wired
@@ -304,6 +431,10 @@ fixture_shell '
 	assert_out dtu_4g_first wired
 	assert_out dtu_wired_first wired
 	mwan3_set_iface_hotplug_state wan offline
+	mwan3_set_policies_iptables
+	assert_out dtu_4g_first backup
+	assert_out dtu_wired_first backup
+	mwan3_set_iface_hotplug_state wan_backup offline
 	mwan3_set_policies_iptables
 	assert_out dtu_4g_first unreachable
 	assert_out dtu_wired_first unreachable
