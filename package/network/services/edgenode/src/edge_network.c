@@ -675,9 +675,10 @@ struct edge_network_watch {
     struct ev_loop *loop;
     ev_io io, route_io, file_io;
     struct ubus_context bus;
-    struct ubus_event_handler interface_event, config_event;
+    struct ubus_event_handler interface_event, config_event, uplink_event;
     void (*logical_changed)(void *context, bool available);
     void (*inventory_changed)(void *context);
+    void (*uplink_recovered)(void *context);
     void *context;
     bool bus_open;
     int route_fd;
@@ -690,6 +691,13 @@ static void network_event(struct ubus_context *bus, struct ubus_event_handler *h
     edge_network_watch *watch = container_of(bus, edge_network_watch, bus);
     watch->logical_changed(watch->context, true);
     watch->inventory_changed(watch->context);
+}
+
+static void uplink_event(struct ubus_context *bus, struct ubus_event_handler *handler,
+                         const char *type, struct blob_attr *message) {
+    (void)handler; (void)type; (void)message;
+    edge_network_watch *watch = container_of(bus, edge_network_watch, bus);
+    watch->uplink_recovered(watch->context);
 }
 
 static void network_lost(struct ubus_context *bus) {
@@ -799,7 +807,8 @@ static void open_network_file_watch(edge_network_watch *watch) {
 
 edge_network_watch *edge_network_watch_open(struct ev_loop *loop,
     void (*logical_changed)(void *context, bool available),
-    void (*inventory_changed)(void *context), void *context, bool *ubus_available) {
+    void (*inventory_changed)(void *context), void (*uplink_recovered)(void *context),
+    void *context, bool *ubus_available) {
     *ubus_available = false;
     edge_network_watch *watch = calloc(1U, sizeof(*watch));
     if (!watch)
@@ -807,6 +816,7 @@ edge_network_watch *edge_network_watch_open(struct ev_loop *loop,
     watch->loop = loop;
     watch->logical_changed = logical_changed;
     watch->inventory_changed = inventory_changed;
+    watch->uplink_recovered = uplink_recovered;
     watch->context = context;
     if (ubus_connect_ctx(&watch->bus, NULL) == 0) {
         watch->bus.connection_lost = network_lost;
@@ -819,6 +829,12 @@ edge_network_watch *edge_network_watch_open(struct ev_loop *loop,
             ev_io_init(&watch->io, network_ready, watch->bus.sock.fd, EV_READ);
             watch->io.data = watch;
             ev_io_start(loop, &watch->io);
+            if (watch->uplink_recovered) {
+                watch->uplink_event.cb = uplink_event;
+                if (ubus_register_event_handler(&watch->bus, &watch->uplink_event,
+                                                "edgenode.uplink"))
+                    syslog(LOG_WARNING, "mwan3 uplink recovery events unavailable");
+            }
         }
     }
     watch->route_fd = open_route_watch();

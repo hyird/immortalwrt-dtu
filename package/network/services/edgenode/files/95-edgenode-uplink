@@ -1,0 +1,8 @@
+#!/bin/sh
+
+# Run after 15-mwan3 has applied the recovered interface's routing policy.
+# FIRSTCONNECT is an initial state announcement, not a successful probe.
+[ "$ACTION" = "connected" ] && [ -n "$INTERFACE" ] && [ -n "$DEVICE" ] || exit 0
+[ "$FIRSTCONNECT" != "1" ] && [ "$MWAN3_SHUTDOWN" != "1" ] || exit 0
+
+ubus send edgenode.uplink >/dev/null 2>&1 || :

@@ -294,7 +294,7 @@ static void network_file_events(void) {
     unsigned changes = 0U;
     bool ubus_available;
     edge_network_watch *watch = edge_network_watch_open(loop, logical_changed,
-        inventory_changed, &changes, &ubus_available);
+        inventory_changed, NULL, &changes, &ubus_available);
     assert(watch);
     config_file("watched-config/network", "config interface 'lan'\n");
     ev_run(loop, EVRUN_NOWAIT);

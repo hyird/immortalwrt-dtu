@@ -696,6 +696,16 @@ static void arm_reconnect_timer(edge_ws_session *session) {
     ev_timer_start(session->app->loop, &session->reconnect_timer);
 }
 
+static void uplink_recovered(void *context) {
+    edge_ws_app *app = context;
+    const uint64_t now_ms = monotonic_ms();
+    for (size_t index = 0; index < app->config->platform_count; ++index) {
+        edge_ws_session *session = &app->sessions[index];
+        if (edge_retry_wake(&session->retry, now_ms))
+            arm_reconnect_timer(session);
+    }
+}
+
 static void schedule_reconnect(edge_ws_session *session) {
     edge_ws_vpn_disconnect(session);
     clear_report_snapshots(session);
@@ -2022,7 +2032,7 @@ bool edge_ws_app_init(edge_ws_app *app, struct ev_loop *loop,
         }
     }
     app->network_watch = edge_network_watch_open(loop, gateway_network_changed,
-        network_inventory_changed, app, &app->gateway_network_available);
+        network_inventory_changed, uplink_recovered, app, &app->gateway_network_available);
     if (!app->gateway_error[0])
         gateway_network_changed(app, app->gateway_network_available);
     if (app->gateway_error[0])

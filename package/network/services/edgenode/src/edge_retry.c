@@ -28,9 +28,21 @@ bool edge_retry_should_start(const edge_retry *retry, uint64_t now_ms) {
             (retry->phase == EDGE_RETRY_WAITING && now_ms >= retry->deadline_ms));
 }
 
+bool edge_retry_wake(edge_retry *retry, uint64_t now_ms) {
+    if (retry == NULL || retry->phase != EDGE_RETRY_WAITING ||
+        retry->wake_used || now_ms >= retry->deadline_ms)
+        return false;
+    retry->wake_pending = true;
+    retry->deadline_ms = now_ms;
+    return true;
+}
+
 void edge_retry_attempt_started(edge_retry *retry, uint64_t now_ms) {
     if (retry == NULL)
         return;
+    // After one expedited attempt, wait for an ordinary retry before expediting again.
+    retry->wake_used = retry->wake_pending;
+    retry->wake_pending = false;
     retry->phase = EDGE_RETRY_CONNECTING;
     retry->deadline_ms = add_delay(now_ms, retry->connect_timeout_ms);
 }
@@ -56,8 +68,10 @@ void edge_retry_failed(edge_retry *retry, uint64_t now_ms) {
         return;
     // A stable WS connection resets backoff without requiring application reports.
     if (retry->phase == EDGE_RETRY_CONNECTED && now_ms >= retry->connected_at_ms &&
-        now_ms - retry->connected_at_ms >= 300000U)
+        now_ms - retry->connected_at_ms >= 300000U) {
         retry->next_retry_delay_ms = retry->retry_delay_ms;
+        retry->wake_used = false;
+    }
     const uint32_t maximum = retry->retry_delay_ms > 300000U
                                  ? retry->retry_delay_ms : 300000U;
     const uint32_t delay = retry->next_retry_delay_ms;

@@ -34,7 +34,8 @@ bool edge_network_gateway_migrate(const char *previous, char logical_name[33],
                                    char *error, size_t error_size);
 edge_network_watch *edge_network_watch_open(struct ev_loop *loop,
     void (*logical_changed)(void *context, bool available),
-    void (*inventory_changed)(void *context), void *context, bool *ubus_available);
+    void (*inventory_changed)(void *context), void (*uplink_recovered)(void *context),
+    void *context, bool *ubus_available);
 void edge_network_watch_close(edge_network_watch *watch);
 
 bool edge_network_validate_static(const char *ip, uint32_t prefix_length,

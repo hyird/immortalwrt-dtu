@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=edgenode
-PKG_VERSION:=0.3.96
+PKG_VERSION:=0.3.97
 PKG_RELEASE:=1
 
 NANOPB_VERSION:=0.4.9.1
@@ -110,6 +110,8 @@ define Package/edgenode/install
 	$(INSTALL_BIN) $(CURDIR)/files/edgenode-start $(1)/usr/sbin/edgenode-start
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) $(CURDIR)/files/edgenode.init $(1)/etc/init.d/edgenode
+	$(INSTALL_DIR) $(1)/etc/hotplug.d/iface
+	$(INSTALL_BIN) $(CURDIR)/files/95-edgenode-uplink $(1)/etc/hotplug.d/iface/95-edgenode-uplink
 	$(INSTALL_DIR) $(1)/etc/config
 	$(INSTALL_CONF) $(CURDIR)/files/edgenode.config $(1)/etc/config/edgenode
 	$(INSTALL_CONF) $(CURDIR)/files/edgenode-modbus.map $(1)/etc/edgenode-modbus.map

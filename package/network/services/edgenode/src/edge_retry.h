@@ -17,12 +17,16 @@ typedef struct {
     uint32_t retry_delay_ms;
     uint32_t connect_timeout_ms;
     uint32_t next_retry_delay_ms;
+    bool wake_pending;
+    bool wake_used;
     uint64_t connected_at_ms;
 } edge_retry;
 
 bool edge_retry_init(edge_retry *retry, uint32_t retry_delay_ms,
                      uint32_t connect_timeout_ms);
 bool edge_retry_should_start(const edge_retry *retry, uint64_t now_ms);
+/* Expedite a waiting attempt without resetting exponential backoff. */
+bool edge_retry_wake(edge_retry *retry, uint64_t now_ms);
 void edge_retry_attempt_started(edge_retry *retry, uint64_t now_ms);
 void edge_retry_transport_connected(edge_retry *retry, uint64_t now_ms,
                                     uint32_t application_timeout_ms);
