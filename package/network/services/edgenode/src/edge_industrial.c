@@ -1,4 +1,5 @@
 #include "edge_industrial.h"
+#include "edge_protocol_catalog.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -46,8 +47,8 @@ static uint8_t fins_area(const char *name, bool bit) {
     return 0;
 }
 bool edge_industrial_protocol(iot_edge_v1_Protocol protocol) {
-    return protocol==iot_edge_v1_Protocol_PROTOCOL_MC || protocol==iot_edge_v1_Protocol_PROTOCOL_FINS ||
-           protocol==iot_edge_v1_Protocol_PROTOCOL_DLT645;
+    const edge_acq_protocol_descriptor *info = edge_acq_protocol_info(protocol);
+    return info && info->point_item_tag == iot_edge_v1_ConfigItem_industrial_point_tag;
 }
 size_t edge_industrial_width(const iot_edge_v1_IndustrialPointConfig *p) {
     if (!strcmp(p->data_type,"BOOL")) return 1;

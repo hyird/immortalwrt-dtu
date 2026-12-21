@@ -1,6 +1,27 @@
 #define _GNU_SOURCE
 
 #include "edge_acquisition_internal.h"
+#include "edge_acquisition_driver.h"
+#include "edge_protocol.h"
+#include "edge_util.h"
+#include "log.h"
+#include "pb_encode.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <syslog.h>
+#include <unistd.h>
+
+bool edge_acq_gateway_enabled(const edge_acquisition *acquisition) {
+    return acquisition->gateway_enabled;
+}
+
+void edge_acq_report_command(edge_acquisition_device *device,
+                             const iot_edge_v1_CommandResult *result) {
+    edge_acquisition *owner = device->owner;
+    (void)owner->command(owner->callback_context, device->platform_id, result);
+}
 
 void record_id(uint64_t now_ms, uint8_t output[16]) {
     uint8_t random[10];
@@ -23,6 +44,27 @@ void record_id(uint64_t now_ms, uint8_t output[16]) {
     edge_protocol_uuid_v7(now_ms, random, output);
 }
 
+/* Both callers supply a zero-initialized protobuf field. */
+static void fill_device_status(const edge_acquisition_device *device, iot_edge_v1_DeviceStatus *status) {
+    edge_protocol_set_bytes(&status->device_id, sizeof(status->device_id.bytes),
+                            device->config->device_id.bytes, 16U);
+    const bool connected = device->config->protocol == iot_edge_v1_Protocol_PROTOCOL_EXTERNAL_IO
+        ? device->owner->io_connected : device->link->fd >= 0;
+    const bool ethernet = device->endpoint->transport == iot_edge_v1_Transport_TRANSPORT_ETHERNET;
+    if (connected) {
+        edge_copy_text(status->state, sizeof(status->state), "connected");
+        status->client_count = ethernet ? 1U : 0U;
+    } else if (ethernet && device->endpoint->mode == iot_edge_v1_LinkMode_LINK_MODE_TCP_CLIENT) {
+        edge_copy_text(status->state, sizeof(status->state), "reconnecting");
+    } else {
+        edge_copy_text(status->state, sizeof(status->state), "disconnected");
+    }
+    if (device->has_last_io_result && device->last_io_result != EDGE_IO_OK)
+        edge_copy_text(status->reason, sizeof(status->reason),
+                       device->last_error[0] ? device->last_error : io_result_name(device->last_io_result));
+    status->last_activity_at_ms = device->last_activity_at_ms;
+}
+
 void edge_acq_acquisition_status_local(edge_acquisition *acquisition,
                                        const uint8_t platform_id[16],
                                        iot_edge_v1_DeviceStatusReport *report) {
@@ -35,28 +77,7 @@ void edge_acq_acquisition_status_local(edge_acquisition *acquisition,
         edge_acquisition_device *device = &acquisition->devices[index];
         if (memcmp(device->platform_id, platform_id, 16U) != 0)
             continue;
-        iot_edge_v1_DeviceStatus *status = &report->devices[report->devices_count++];
-        edge_protocol_set_bytes(&status->device_id, sizeof(status->device_id.bytes),
-                                 device->config->device_id.bytes, 16U);
-        const bool connected = device->config->protocol == iot_edge_v1_Protocol_PROTOCOL_EXTERNAL_IO
-            ? acquisition->io_connected : device->link->fd >= 0;
-        if (connected) {
-            edge_copy_text(status->state, sizeof(status->state), "connected");
-            status->client_count =
-                connected && device->endpoint->transport == iot_edge_v1_Transport_TRANSPORT_ETHERNET ? 1U : 0U;
-        } else if (device->endpoint->transport == iot_edge_v1_Transport_TRANSPORT_ETHERNET &&
-                   device->endpoint->mode == iot_edge_v1_LinkMode_LINK_MODE_TCP_CLIENT) {
-            edge_copy_text(status->state, sizeof(status->state), "reconnecting");
-        } else {
-            edge_copy_text(status->state, sizeof(status->state), "disconnected");
-        }
-        if (device->has_last_io_result && device->last_io_result != EDGE_IO_OK)
-            edge_copy_text(status->reason, sizeof(status->reason),
-                      device->last_error[0] != '\0' ? device->last_error
-                                                     : io_result_name(device->last_io_result));
-        else
-            edge_copy_text(status->reason, sizeof(status->reason), "");
-        status->last_activity_at_ms = device->last_activity_at_ms;
+        fill_device_status(device, &report->devices[report->devices_count++]);
     }
 }
 
@@ -115,10 +136,7 @@ void edge_acq_publish_gateway_value(edge_acquisition_device *device,
     sample.value = value->value;
     sample.valid = value->has_value && (!value->quality[0] || !strcmp(value->quality, "good"));
     sample.observed_at_ms = observed_at_ms;
-    if (owner->worker_child) {
-        if (!edge_acq_worker_send(owner, EDGE_ACQUISITION_EVENT_SAMPLE, device->platform_id, &sample, sizeof(sample)))
-            syslog(LOG_WARNING, "Modbus gateway sample not delivered: acquisition backpressure");
-    } else owner->sample_callback(owner->callback_context, device->platform_id, &sample);
+    owner->sample_callback(owner->callback_context, device->platform_id, &sample);
 }
 
 bool edge_acq_update_derived(edge_acquisition_device *device,
@@ -238,6 +256,7 @@ static bool device_report(void *context, const uint8_t platform_id[16],
     edge_acquisition_device *device = context;
     bool queued = false;
     edge_local_report_result result = EDGE_LOCAL_REPORT_ALLOCATION;
+    (void)device_id;
     (void)sample;
     iot_edge_v1_TelemetryRecord record = iot_edge_v1_TelemetryRecord_init_zero;
     const size_t capacity = device->point_count;
@@ -313,12 +332,8 @@ static bool device_report(void *context, const uint8_t platform_id[16],
     edge_copy_text(record.function_code, sizeof(record.function_code), "POLL");
     edge_copy_text(record.function_name, sizeof(record.function_name), "定时采集");
     edge_copy_text(record.direction, sizeof(record.direction), "UP");
-    iot_edge_v1_DeviceStatusReport *status = device->owner->status_scratch;
-    edge_acq_acquisition_status_local(device->owner, platform_id, status);
-    for (pb_size_t i = 0; i < status->devices_count; ++i)
-        if (memcmp(status->devices[i].device_id.bytes, device_id, 16) == 0) {
-            record.has_device_status = true; record.device_status = status->devices[i]; break;
-        }
+    record.has_device_status = true;
+    fill_device_status(device, &record.device_status);
     if (!device->raw_telemetry) {
         edge_derived_values(device->derived, record.values + record.values_count);
         record.values_count += (pb_size_t)edge_derived_count(device->derived);
@@ -364,6 +379,7 @@ static void device_command_complete(void *context, const uint8_t platform_id[16]
                                     edge_command_result result,
                                     const edge_device_sample *actual) {
     edge_acquisition_device *device = context;
+    (void)platform_id;
     (void)device_id;
     iot_edge_v1_CommandResult output = iot_edge_v1_CommandResult_init_zero;
     edge_protocol_set_bytes(&output.command_id, sizeof(output.command_id.bytes),
@@ -403,8 +419,7 @@ static void device_command_complete(void *context, const uint8_t platform_id[16]
             output.actual_values_count = 1U;
         }
     }
-    (void)device->owner->command(device->owner->callback_context,
-                                 platform_id, &output);
+    edge_acq_report_command(device, &output);
 }
 
 static uint64_t device_monotonic_ms(void *context) {

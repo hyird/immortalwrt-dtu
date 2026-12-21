@@ -1,6 +1,34 @@
 #define _GNU_SOURCE
 
-#include "edge_acquisition_internal.h"
+#include "edge_acquisition_driver.h"
+#include "edge_industrial.h"
+#include "edge_s7.h"
+#include "edge_util.h"
+#include "log.h"
+
+#include <errno.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include <syslog.h>
+
+static inline void scalar_bool(iot_edge_v1_ScalarValue *value, bool input) {
+    value->kind = iot_edge_v1_ValueKind_VALUE_BOOL;
+    value->which_value = iot_edge_v1_ScalarValue_bool_value_tag;
+    value->value.bool_value = input;
+}
+
+static inline void scalar_signed(iot_edge_v1_ScalarValue *value, int64_t input) {
+    value->kind = iot_edge_v1_ValueKind_VALUE_SIGNED;
+    value->which_value = iot_edge_v1_ScalarValue_signed_value_tag;
+    value->value.signed_value = input;
+}
+
+static inline void scalar_unsigned(iot_edge_v1_ScalarValue *value, uint64_t input) {
+    value->kind = iot_edge_v1_ValueKind_VALUE_UNSIGNED;
+    value->which_value = iot_edge_v1_ScalarValue_unsigned_value_tag;
+    value->value.unsigned_value = input;
+}
 
 uint8_t edge_acq_modbus_function(const char *type) {
     if (strcmp(type, "COIL") == 0)
@@ -393,7 +421,7 @@ void edge_acq_fill_point_value(edge_acquisition_device *device, edge_acquisition
         ++response->references;
     edge_acq_release_response(point->response);
     point->response = response;
-    if (!device->owner->gateway_enabled && device->raw_telemetry && device->acquisition_active &&
+    if (!edge_acq_gateway_enabled(device->owner) && device->raw_telemetry && device->acquisition_active &&
         device->runtime.write_count == 0) {
         point->valid = response != NULL;
         return;
@@ -791,7 +819,7 @@ static edge_io_result write_acquisition(void *context,
 }
 
 static void update_derived_samples(edge_acquisition_device *device) {
-    if (!device->derived || (device->raw_telemetry && !device->owner->gateway_enabled)) return;
+    if (!device->derived || (device->raw_telemetry && !edge_acq_gateway_enabled(device->owner))) return;
     iot_edge_v1_TelemetryValue *values = calloc(device->point_count ? device->point_count : 1, sizeof(*values));
     if (!values) {
         syslog(LOG_ERR, "cannot allocate derived input snapshot");
@@ -820,8 +848,8 @@ edge_io_result edge_acq_device_read(void *context, edge_device_sample *sample) {
     } else {
         update_derived_samples(device);
     }
-    for (size_t index = 0; result != EDGE_IO_DEFERRED && device->owner->gateway_enabled &&
-                           index < device->point_count; ++index) {
+    const bool publish_invalid = result != EDGE_IO_DEFERRED && edge_acq_gateway_enabled(device->owner);
+    for (size_t index = 0; publish_invalid && index < device->point_count; ++index) {
         edge_acquisition_point *point = &device->points[index];
         if (point->valid) continue;
         iot_edge_v1_TelemetryValue invalid = iot_edge_v1_TelemetryValue_init_zero;
@@ -864,23 +892,15 @@ static bool writable_point(const edge_acquisition_point *point) {
                    ? point->item->item.industrial_point.writable : point->item->item.s7_area.writable;
 }
 
-bool edge_acq_build_write_command(edge_acquisition *acquisition,
-                         const uint8_t platform_id[16],
-                         const iot_edge_v1_CommandRequest *request,
-                         uint64_t start_before_monotonic_ms,
-                         uint64_t mapping_valid_until_monotonic_ms,
-                         uint32_t command_clock_generation,
-                         edge_acquisition_device **output_device,
-                         edge_write_command *output_command,
-                         char *error, size_t error_size) {
-    if (acquisition == NULL || platform_id == NULL || request == NULL ||
-        request->command_id.size != 16U ||
-        request->device_id.size != 16U || request->values_count != 1U) {
+bool edge_acq_build_write_command(edge_acquisition_device *device,
+                                  const edge_acq_command *input,
+                                  edge_write_command *output_command,
+                                  char *error, size_t error_size) {
+    const iot_edge_v1_CommandRequest *request = input->request;
+    if (request->command_id.size != 16U || request->device_id.size != 16U || request->values_count != 1U) {
         edge_set_error(error, error_size, "edge command requires one device and one value");
         return false;
     }
-    edge_acquisition_device *device =
-        edge_acq_find_device(acquisition, platform_id, request->device_id.bytes);
     if (device == NULL) {
         edge_set_error(error, error_size, "edge device is not active in this platform config");
         return false;
@@ -905,9 +925,9 @@ bool edge_acq_build_write_command(edge_acquisition *acquisition,
     command.fast_read_interval_sec = request->fast_read_interval_sec != 0U
                                          ? request->fast_read_interval_sec
                                          : device->config->command_fast_read_interval_sec;
-    command.start_before_monotonic_ms = start_before_monotonic_ms;
-    command.mapping_valid_until_monotonic_ms = mapping_valid_until_monotonic_ms;
-    command.command_clock_generation = command_clock_generation;
+    command.start_before_monotonic_ms = input->start_before_monotonic_ms;
+    command.mapping_valid_until_monotonic_ms = input->mapping_valid_until_monotonic_ms;
+    command.command_clock_generation = input->command_clock_generation;
     if (command.fast_read_duration_sec > 3600U ||
         command.fast_read_interval_sec > 3600U) {
         edge_set_error(error, error_size, "command fast-read policy is invalid");
@@ -920,7 +940,6 @@ bool edge_acq_build_write_command(edge_acquisition *acquisition,
         edge_set_error(error, error_size, "command value cannot be encoded for the configured type");
         return false;
     }
-    *output_device = device;
     *output_command = command;
     return true;
 }

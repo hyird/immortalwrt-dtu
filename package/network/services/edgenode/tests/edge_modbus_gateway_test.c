@@ -42,7 +42,7 @@ static void test_drag_permutation(void) {
     edge_acquisition_source sources[] = {{.platform_id = platform, .config = &config},
                                         {.platform_id = foreign, .config = &config}};
     edge_modbus_gateway *gateway = edge_modbus_gateway_prepare(path, sources, 2);
-    CHECK(gateway);
+    CHECK(gateway && edge_modbus_gateway_commit(gateway, path));
     edge_acquisition_sample sample = {0};
     sample.device_id[0] = 4;
     strcpy(sample.element_id, "point-4");
@@ -116,7 +116,7 @@ static void test_native_types(void) {
     edge_runtime_config config = {.items = items, .item_count = 12};
     edge_acquisition_source source = {.platform_id = platform, .config = &config};
     edge_modbus_gateway *gateway = edge_modbus_gateway_prepare(path, &source, 1);
-    CHECK(gateway);
+    CHECK(gateway && edge_modbus_gateway_commit(gateway, path));
     uint8_t response[260];
     for (unsigned i = 0; i < 10; ++i) {
         edge_acquisition_sample sample = {0}; sample.device_id[0] = 4;
@@ -247,6 +247,7 @@ static void test_cross_platform_reorder(void) {
                                         {.platform_id = foreign, .config = &prefix},
                                         {.platform_id = platform, .config = &full}};
     edge_modbus_gateway *gateway = edge_modbus_gateway_prepare(path, sources, 3); CHECK(gateway);
+    CHECK(edge_modbus_gateway_commit(gateway, path));
     edge_acquisition_sample sample = {.valid = true};
     memcpy(sample.device_id, device, 16); strcpy(sample.element_id, "wide");
     sample.value.which_value = iot_edge_v1_ScalarValue_unsigned_value_tag;
@@ -343,7 +344,8 @@ static void test_compact_lifecycle(void) {
     edge_acquisition_source sources[] = {{.platform_id = platform, .config = &config},
                                         {.platform_id = foreign, .config = &config}};
     gateway = edge_modbus_gateway_prepare(path, sources, 2);
-    CHECK(gateway); check_zero_space(gateway);
+    CHECK(gateway && edge_modbus_gateway_commit(gateway, path));
+    check_zero_space(gateway);
     iot_edge_v1_ModbusGatewayPoint point = iot_edge_v1_ModbusGatewayPoint_init_zero;
     CHECK(edge_modbus_gateway_describe(gateway, foreign, device, "life-0", &point, 1));
     CHECK(point.address == 40 && point.value_address == 3 && point.has_mapping);
@@ -370,6 +372,7 @@ static void test_compact_lifecycle(void) {
     strcpy(changed[2].item.modbus_register.data_type, "UINT64");
     first.items = changed; sources[0].config = &first;
     gateway = edge_modbus_gateway_prepare(path, sources, 2); CHECK(gateway);
+    CHECK(!edge_modbus_gateway_dirty(gateway));
     CHECK(edge_modbus_gateway_describe(gateway, foreign, device, "life-0", &point, 1));
     CHECK(point.address == 40 && point.value_address == 6 && point.value_words == 1);
     uint8_t current[32]; CHECK(edge_modbus_gateway_digest(gateway, foreign, current));
@@ -463,6 +466,7 @@ static void test_write_plans(void) {
     edge_runtime_config config = {.items = items, .item_count = 11};
     edge_acquisition_source source = {.platform_id = platform, .config = &config};
     edge_modbus_gateway *gateway = edge_modbus_gateway_prepare(path, &source, 1); CHECK(gateway);
+    CHECK(edge_modbus_gateway_commit(gateway, path));
     uint8_t request[260], response[260];
     const uint8_t values[][8] = {
         {0xff,0xff}, {0,1,0,2}, {0x3f,0xc0,0,0},
@@ -558,6 +562,7 @@ static void test_write_plans(void) {
     items[2].item.external_io.kind = iot_edge_v1_ExternalIoKind_EXTERNAL_IO_DO;
     config.item_count = 3;
     gateway = edge_modbus_gateway_prepare(path, &source, 1); CHECK(gateway);
+    CHECK(edge_modbus_gateway_commit(gateway, path));
     size = write_adu(request, 5, 0, 1, on); check_write_reply(gateway, request, size, 0);
     cursor = 0;
     CHECK(edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write) == 1 &&
@@ -805,7 +810,7 @@ static void test_derived_lifecycle(void) {
     edge_runtime_config config = {.items = items, .item_count = 6};
     edge_acquisition_source source = {.platform_id = platform, .config = &config};
     edge_modbus_gateway *gateway = edge_modbus_gateway_prepare(path, &source, 1);
-    CHECK(gateway);
+    CHECK(gateway && edge_modbus_gateway_commit(gateway, path));
     iot_edge_v1_ModbusGatewayRequest request = {.limit = 8};
     iot_edge_v1_ModbusGatewayResult result = iot_edge_v1_ModbusGatewayResult_init_zero;
     CHECK(edge_modbus_gateway_points(gateway, platform, &config, true, true, &request, &result, 1));
@@ -966,7 +971,39 @@ int main(void) {
     edge_runtime_config config = {.items = items, .item_count = 5};
     edge_acquisition_source sources[] = {{.platform_id = platform, .config = &config},
                                         {.platform_id = foreign, .config = &config}};
-    edge_modbus_gateway *gateway = edge_modbus_gateway_prepare(path, sources, 2); CHECK(gateway);
+    /* Discarding a candidate must neither create a map nor reserve addresses. */
+    CHECK(!edge_modbus_gateway_dirty(NULL));
+    edge_modbus_gateway *gateway = edge_modbus_gateway_prepare(path, sources + 1, 1);
+    CHECK(gateway && edge_modbus_gateway_dirty(gateway));
+    edge_modbus_gateway_free(gateway);
+    CHECK(!fopen(path, "rb"));
+    gateway = edge_modbus_gateway_prepare("no-such-directory/map", sources, 2);
+    CHECK(gateway && !edge_modbus_gateway_commit(gateway, "no-such-directory/map"));
+    edge_modbus_gateway_free(gateway);
+    gateway = edge_modbus_gateway_prepare(path, sources, 1);
+    CHECK(gateway && edge_modbus_gateway_commit(gateway, path));
+    edge_modbus_gateway_free(gateway);
+
+    /* A failed commit leaves the previous order readable and the new identities
+     * available for retry, without requiring another configuration snapshot. */
+    gateway = edge_modbus_gateway_prepare(path, sources, 2);
+    CHECK(gateway && edge_modbus_gateway_dirty(gateway));
+    CHECK(!edge_modbus_gateway_commit(gateway, "no-such-directory/map"));
+    CHECK(edge_modbus_gateway_dirty(gateway));
+    edge_modbus_gateway *saved = edge_modbus_gateway_load(path);
+    iot_edge_v1_ModbusGatewayPoint persisted = iot_edge_v1_ModbusGatewayPoint_init_zero;
+    CHECK(saved && edge_modbus_gateway_describe(saved, platform, device, "counter", &persisted, 0));
+    CHECK(persisted.address == 10);
+    CHECK(!edge_modbus_gateway_describe(saved, foreign, device, "counter", &persisted, 0));
+    edge_modbus_gateway_free(saved);
+    CHECK(edge_modbus_gateway_commit(gateway, path));
+    CHECK(!edge_modbus_gateway_dirty(gateway));
+    CHECK(edge_modbus_gateway_commit(gateway, "no-such-directory/map"));
+    saved = edge_modbus_gateway_load(path);
+    CHECK(saved && edge_modbus_gateway_describe(saved, foreign, device, "counter", &persisted, 0));
+    CHECK(persisted.address == 30);
+    edge_modbus_gateway_free(saved);
+
     edge_acquisition_sample sample = {.valid = true, .observed_at_ms = 1760000000123LL};
     memcpy(sample.device_id, device, 16); strcpy(sample.element_id, "counter");
     sample.value.which_value = iot_edge_v1_ScalarValue_unsigned_value_tag;
@@ -1026,7 +1063,6 @@ int main(void) {
     FILE *file = fopen(path, "ab"); CHECK(file);
     CHECK(fputs("corrupt\n", file) >= 0 && fclose(file) == 0);
     CHECK(!edge_modbus_gateway_prepare(path, sources, 2));
-    CHECK(!edge_modbus_gateway_prepare("no-such-directory/map", sources, 2));
     CHECK(read_native(gateway, 3, 4, 4, response) == 17 && word(response+9) == 0xffff);
     edge_modbus_gateway_free(gateway); remove(path);
     puts("Modbus gateway checks passed");

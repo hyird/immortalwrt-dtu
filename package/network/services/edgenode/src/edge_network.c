@@ -1,10 +1,27 @@
-#include "edge_network_internal.h"
+#include "edge_network.h"
 
-#include <sys/file.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
+#include <unistd.h>
+
+#include <uci.h>
+
+#include "edge_network_internal.h"
+#include "edge_network_stage.h"
+#include "edge_paths.h"
+#include "edge_process.h"
+#include "edge_util.h"
+
+#define NETWORK_CONFIRMED UINT64_MAX
+#define NETWORK_RESTORE_ATTEMPTS 3U
 
 typedef struct {
     uint8_t platform_id[16];
@@ -21,635 +38,18 @@ static bool reload_network(bool switch_mode, bool restoring);
 static bool restore_network_once(bool switch_mode);
 
 bool edge_network_pending(void) {
-    return access(NETWORK_PENDING, F_OK) == 0;
+    return access(EDGE_NETWORK_PENDING_PATH, F_OK) == 0;
 }
 
-static bool request_modifies(const iot_edge_v1_NetworkConfigRequest *request,
-                             const char *logical_name) {
-    for (pb_size_t index = 0; index < request->interfaces_count; ++index) {
-        const iot_edge_v1_NetworkInterfaceConfig *config = &request->interfaces[index];
-        if (strcmp(config->logical_name, logical_name) == 0 ||
-            (config->previous_logical_name[0] != '\0' &&
-             strcmp(config->previous_logical_name, logical_name) == 0))
-            return true;
-    }
-    return false;
+static void edge_net_discard_backups(void) {
+    unlink(EDGE_NETWORK_BACKUP_PATH);
+    unlink(EDGE_DHCP_BACKUP_PATH);
+    unlink(EDGE_MWAN3_BACKUP_PATH);
 }
 
-static bool match_selected_vlan(const char *name, void *data) {
-    edge_net_selection *selection = data;
-    for (size_t index = 0; index < selection->count; ++index)
-        if (!selection->present[index] && strcmp(selection->names[index], name) == 0) {
-            selection->present[index] = true;
-            return --selection->missing != 0U;
-        }
-    return true;
-}
-
-static bool validate_devices(const iot_edge_v1_NetworkConfigRequest *request,
-                             const char *protected_name, char *error, size_t error_size,
-                             edge_net_selection *selection) {
-    for (pb_size_t index = 0; index < request->interfaces_count; ++index) {
-        const iot_edge_v1_NetworkInterfaceConfig *config = &request->interfaces[index];
-        if (config->operation != iot_edge_v1_NetworkConfigOperation_NETWORK_CONFIG_UPSERT)
-            continue;
-        const pb_size_t count = config->bridge ? config->bridge_ports_count : 1U;
-        for (pb_size_t item = 0; item < count; ++item) {
-            const char *device = config->bridge ? config->bridge_ports[item] : config->device;
-            if (!edge_net_valid_device_name(device) ||
-                edge_network_protected_device(device, protected_name)) {
-                edge_net_set_error(error, error_size,
-                                   "network request contains an invalid or protected 4G device");
-                return false;
-            }
-            if (edge_interface_is_ap_device(device)) {
-                /* Old reports included hotplug APs as bridge members. */
-                if (config->bridge)
-                    continue;
-                edge_net_set_error(error, error_size,
-                                   "AP devices are attached by wireless configuration");
-                return false;
-            }
-            if (edge_net_selection_has_device(selection, device)) {
-                edge_net_set_error(error, error_size,
-                                   "one device cannot be assigned to multiple interfaces");
-                return false;
-            }
-            const bool present = if_nametoindex(device) != 0U;
-            selection->missing += !present;
-            selection->names[selection->count] = device;
-            selection->present[selection->count++] = present;
-        }
-    }
-    return true;
-}
-
-static bool resolve_bridge_name(struct uci_context *context, struct uci_package *package,
-    const iot_edge_v1_NetworkInterfaceConfig *config, char name[IFNAMSIZ]) {
-    const char *source = config->previous_logical_name[0] != '\0'
-        ? config->previous_logical_name : config->logical_name;
-    struct uci_section *section = uci_lookup_section(context, package, source);
-    struct uci_section *existing;
-    if (section != NULL && strcmp(section->type, "interface") == 0) {
-        char legacy_name[IFNAMSIZ];
-        const char *device = NULL;
-        if (edge_net_section_type(context, section, "bridge")) {
-            if (strlen(source) <= IFNAMSIZ - 4U) {
-                snprintf(legacy_name, sizeof(legacy_name), "br-%.*s", IFNAMSIZ - 4, source);
-                device = legacy_name;
-            }
-        } else {
-            device = uci_lookup_option_string(context, section, "device");
-            if (device == NULL)
-                device = uci_lookup_option_string(context, section, "ifname");
-        }
-        if (device != NULL) {
-            if (!edge_net_unique_device_section(context, package, device, &existing))
-                return false;
-            if (existing != NULL && edge_net_section_type(context, existing, "bridge")) {
-                if (strlen(device) >= IFNAMSIZ || !edge_net_valid_device_name(device))
-                    return false;
-                strcpy(name, device);
-                return true;
-            }
-        }
-    }
-    snprintf(name, IFNAMSIZ, "br-%.*s", IFNAMSIZ - 4, config->logical_name);
-    return edge_net_unique_device_section(context, package, name, &existing) &&
-           (existing == NULL || edge_net_section_type(context, existing, "bridge"));
-}
-
-static bool ownership_conflicts(const edge_net_ownership *owner, const char *device) {
-    if (owner->modified)
-        return edge_network_protected_device(device, owner->protected_name);
-    if (edge_net_selection_has_device(owner->selection, device) ||
-        edge_net_selection_has_bridge(owner->selection, device))
-        return true;
-    if (owner->descendants)
-        for (size_t i = 0; i < owner->selection->count; ++i) {
-            const char *parent = owner->selection->names[i];
-            const size_t length = strlen(parent);
-            if (!strncmp(parent, device, length) &&
-                (device[length] == '.' || device[length] == ':'))
-                return true;
-        }
-    return false;
-}
-
-static bool bridge_ownership_conflicts(const edge_net_ownership *owner, const char *device) {
-    struct uci_element *element;
-    uci_foreach_element(&owner->package->sections, element) {
-        struct uci_section *section = uci_to_section(element);
-        const bool vlan = strcmp(section->type, "bridge-vlan") == 0;
-        if (!vlan && (strcmp(section->type, "device") != 0 ||
-                      !edge_net_section_type(owner->context, section, "bridge")))
-            continue;
-        const char *name = uci_lookup_option_string(owner->context, section,
-                                                   vlan ? "device" : "name");
-        if (name == NULL || name[0] == '\0')
-            continue;
-        const size_t length = strlen(name);
-        if (strncmp(name, device, length) != 0 ||
-            (device[length] != '\0' && device[length] != '.'))
-            continue;
-        if (ownership_conflicts(owner, name))
-            return true;
-        struct uci_option *ports = uci_lookup_option(owner->context, section, "ports");
-        if (ports == NULL && !vlan)
-            ports = uci_lookup_option(owner->context, section, "ifname");
-        if (edge_net_option_ownership_conflicts(owner, ports, false, vlan))
-            return true;
-    }
-    return false;
-}
-
-static bool token_ownership_conflicts(const edge_net_ownership *owner, const char *value,
-                                      bool follow_bridge, bool vlan_ports) {
-    size_t length;
-    const char *token;
-    while ((token = edge_net_next_device_token(&value, &length)) != NULL) {
-        if (vlan_ports) {
-            const char *flags = memchr(token, ':', length);
-            if (flags != NULL)
-                length = (size_t)(flags - token);
-        }
-        char name[33];
-        if (length == 0U || length >= sizeof(name))
-            continue;
-        memcpy(name, token, length);
-        name[length] = '\0';
-        if (ownership_conflicts(owner, name) ||
-            (follow_bridge && bridge_ownership_conflicts(owner, name)))
-            return true;
-    }
-    return false;
-}
-
-bool edge_net_option_ownership_conflicts(const edge_net_ownership *owner,
-    const struct uci_option *option, bool follow_bridge, bool vlan_ports) {
-    if (option == NULL)
-        return false;
-    if (option->type == UCI_TYPE_STRING)
-        return token_ownership_conflicts(owner, option->v.string, follow_bridge, vlan_ports);
-    if (option->type == UCI_TYPE_LIST) {
-        struct uci_element *item;
-        uci_foreach_element(&option->v.list, item)
-            if (token_ownership_conflicts(owner, item->name, follow_bridge, vlan_ports))
-                return true;
-    }
-    return false;
-}
-
-static bool validate_existing_ownership(
-    struct uci_context *context, struct uci_package *package,
-    const iot_edge_v1_NetworkConfigRequest *request, const char *protected_name,
-    char *error, size_t error_size, edge_net_selection *selection) {
-    bool valid = false;
-    if (selection->missing != 0U) {
-        edge_net_visit_configured_vlans(context, package, match_selected_vlan, selection);
-        if (selection->missing != 0U) {
-            edge_net_set_error(error, error_size, "network request contains an unknown device");
-            goto done;
-        }
-    }
-    for (pb_size_t index = 0; index < request->interfaces_count; ++index) {
-        const iot_edge_v1_NetworkInterfaceConfig *config = &request->interfaces[index];
-        if (config->operation != iot_edge_v1_NetworkConfigOperation_NETWORK_CONFIG_UPSERT ||
-            !config->bridge)
-            continue;
-        char name[IFNAMSIZ];
-        if (!resolve_bridge_name(context, package, config, name) ||
-            edge_network_protected_device(name, protected_name) ||
-            edge_net_selection_has_device(selection, name) ||
-            edge_net_selection_has_bridge(selection, name)) {
-            edge_net_set_error(error, error_size,
-                               "network request conflicts with a configured bridge name");
-            goto done;
-        }
-        strcpy(selection->bridges[index], name);
-    }
-
-    edge_net_ownership owner = { .context = context, .package = package,
-        .selection = selection, .protected_name = protected_name };
-    struct uci_element *element;
-    uci_foreach_element(&package->sections, element) {
-        struct uci_section *section = uci_to_section(element);
-        if (strcmp(section->type, "interface") != 0)
-            continue;
-        owner.modified = request_modifies(request, element->name);
-        const bool legacy = edge_net_section_type(context, section, "bridge");
-        struct uci_option *binding = uci_lookup_option(context, section, "device");
-        if (binding == NULL)
-            binding = uci_lookup_option(context, section, "ifname");
-        bool conflict = edge_net_option_ownership_conflicts(&owner, binding, true, false);
-        if (legacy && !conflict) {
-            struct uci_option *ports = uci_lookup_option(context, section, "ports");
-            if (ports == NULL)
-                ports = uci_lookup_option(context, section, "ifname");
-            conflict = edge_net_option_ownership_conflicts(&owner, ports, false, false);
-        }
-        if (conflict) {
-            edge_net_set_error(error, error_size, owner.modified
-                ? "logical interface owns the protected 4G uplink"
-                : "device is already owned by another UCI logical interface");
-            goto done;
-        }
-    }
-    valid = true;
-done:
-    return valid;
-}
-
-bool edge_net_validate_interfaces(struct uci_context *context, struct uci_package *package,
-                                  const iot_edge_v1_NetworkConfigRequest *request,
-                                  const char *protected_name, char *error, size_t error_size,
-                                  edge_net_selection *selection) {
-    if (request->interfaces_count == 0U || request->interfaces_count > 8U) {
-        edge_net_set_error(error, error_size,
-                           "network request must contain between one and eight interfaces");
-        return false;
-    }
-    for (pb_size_t index = 0; index < request->interfaces_count; ++index) {
-        const iot_edge_v1_NetworkInterfaceConfig *config = &request->interfaces[index];
-        if (!edge_net_valid_section_name(config->logical_name) ||
-            strcmp(config->logical_name, "loopback") == 0) {
-            edge_net_set_error(error, error_size, "UCI logical interface name is invalid");
-            return false;
-        }
-        if (config->previous_logical_name[0] != '\0' &&
-            (config->operation !=
-                 iot_edge_v1_NetworkConfigOperation_NETWORK_CONFIG_UPSERT ||
-             !edge_net_valid_section_name(config->previous_logical_name) ||
-             strcmp(config->previous_logical_name, "loopback") == 0 ||
-             strcmp(config->previous_logical_name, config->logical_name) == 0)) {
-            edge_net_set_error(error, error_size, "previous UCI logical interface name is invalid");
-            return false;
-        }
-        for (pb_size_t previous = 0; previous < index; ++previous)
-            if (strcmp(request->interfaces[previous].logical_name,
-                       config->logical_name) == 0) {
-                edge_net_set_error(error, error_size, "logical interface is duplicated");
-                return false;
-            }
-        for (pb_size_t previous = 0; previous < index; ++previous)
-            if (config->previous_logical_name[0] != '\0' &&
-                strcmp(request->interfaces[previous].previous_logical_name,
-                       config->previous_logical_name) == 0) {
-                edge_net_set_error(error, error_size, "previous logical interface is duplicated");
-                return false;
-            }
-        if (config->operation ==
-            iot_edge_v1_NetworkConfigOperation_NETWORK_CONFIG_DELETE) {
-            if (config->has_dhcp_server) {
-                edge_net_set_error(error, error_size,
-                                   "DHCPv4 server setting requires an interface upsert");
-                return false;
-            }
-            continue;
-        }
-        if (config->operation !=
-            iot_edge_v1_NetworkConfigOperation_NETWORK_CONFIG_UPSERT) {
-            edge_net_set_error(error, error_size, "network operation is invalid");
-            return false;
-        }
-        if (config->mode !=
-                iot_edge_v1_NetworkAddressMode_NETWORK_ADDRESS_DHCP &&
-            config->mode !=
-                iot_edge_v1_NetworkAddressMode_NETWORK_ADDRESS_STATIC) {
-            edge_net_set_error(error, error_size, "address mode must be DHCP or static");
-            return false;
-        }
-        if (config->has_dhcp_server && config->dhcp_server &&
-            config->mode != iot_edge_v1_NetworkAddressMode_NETWORK_ADDRESS_STATIC) {
-            edge_net_set_error(error, error_size, "DHCPv4 server requires static IPv4");
-            return false;
-        }
-        if (config->bridge) {
-            if (strlen(config->logical_name) > 12U || config->device[0] != '\0' ||
-                config->bridge_ports_count == 0U ||
-                config->bridge_ports_count > 8U) {
-                edge_net_set_error(error, error_size, "bridge interface or member list is invalid");
-                return false;
-            }
-        } else if (config->device[0] == '\0' ||
-                   config->bridge_ports_count != 0U) {
-            edge_net_set_error(error, error_size, "non-bridge interface must use one device");
-            return false;
-        }
-        if (config->mode ==
-            iot_edge_v1_NetworkAddressMode_NETWORK_ADDRESS_STATIC) {
-            if (!edge_network_validate_static(config->ip, config->prefix_length,
-                                              config->gateway, error, error_size))
-                return false;
-        } else if (config->ip[0] != '\0' || config->prefix_length != 0U ||
-                   config->gateway[0] != '\0') {
-            edge_net_set_error(error, error_size, "DHCP interface cannot contain a static address");
-            return false;
-        }
-    }
-    return validate_devices(request, protected_name, error, error_size, selection) &&
-           validate_existing_ownership(context, package, request, protected_name,
-                                       error, error_size, selection);
-}
-
-/* Stage changes without saving a delta. Retarget an existing section on
- * rename; on deletion remove its binding so a reused name cannot serve it. */
-static bool stage_dhcp(struct uci_context *context, struct uci_package **package,
-                       const iot_edge_v1_NetworkConfigRequest *request, bool *changed,
-                       char *error, size_t error_size) {
-    bool attempted_load = false;
-    int loaded = UCI_ERR_NOTFOUND;
-    for (pb_size_t index = 0; index < request->interfaces_count; ++index) {
-        const iot_edge_v1_NetworkInterfaceConfig *config = &request->interfaces[index];
-        const bool deleting =
-            config->operation == iot_edge_v1_NetworkConfigOperation_NETWORK_CONFIG_DELETE;
-        const bool renaming = config->previous_logical_name[0] != '\0';
-        if (!deleting && !renaming && !config->has_dhcp_server)
-            continue;
-        if (!attempted_load) {
-            loaded = uci_load(context, "dhcp", package);
-            attempted_load = true;
-        }
-        if (loaded != UCI_OK) {
-            if (loaded == UCI_ERR_NOTFOUND && !config->has_dhcp_server)
-                continue;
-            edge_net_set_error(error, error_size, "cannot read UCI DHCP configuration");
-            return false;
-        }
-
-        struct uci_section *section, *target;
-        const char *source = renaming ? config->previous_logical_name : config->logical_name;
-        if (!edge_net_unique_dhcp_section(context, *package, source, &section) ||
-            (renaming && (!edge_net_unique_dhcp_section(context, *package, config->logical_name, &target) ||
-                          target != NULL))) {
-            edge_net_set_error(error, error_size,
-                               "UCI DHCP section is ambiguous or rename target is in use");
-            return false;
-        }
-
-        const bool enable = config->has_dhcp_server && config->dhcp_server;
-        const bool clear_ignore = enable && edge_net_dhcp_ignored(context, section);
-        if (clear_ignore && !edge_net_dhcp_ipv6_inactive(context, section)) {
-            edge_net_set_error(error, error_size,
-                               "cannot enable DHCPv4 on an ignored section with IPv6 services");
-            return false;
-        }
-        if (enable && !edge_net_dhcp_pool_usable(context, section, config)) {
-            edge_net_set_error(error, error_size, "DHCPv4 lease pool has no usable addresses");
-            return false;
-        }
-        const char *desired = enable ? "server" : "disabled";
-        const char *mode = edge_net_dhcp_option(context, section, "dhcpv4", "");
-        const bool set_mode = config->has_dhcp_server && (section != NULL || enable) &&
-                              (mode == NULL || strcmp(mode, desired) != 0);
-        if (!set_mode && !clear_ignore && !(section != NULL && (deleting || renaming)))
-            continue;
-
-        if (!*changed) {
-            if (!edge_net_backup_package(context, *package, DHCP_BACKUP)) {
-                edge_net_set_error(error, error_size, "cannot back up UCI DHCP configuration");
-                return false;
-            }
-            *changed = true;
-        }
-        if (deleting) {
-            struct uci_ptr ptr = {.p = *package, .s = section};
-            if (uci_delete(context, &ptr) == UCI_OK)
-                continue;
-            goto rejected;
-        }
-        const bool creating = section == NULL;
-        if ((creating && uci_add_section(context, *package, "dhcp", &section) != UCI_OK) ||
-            ((creating || renaming) &&
-             !edge_net_set_option(context, *package, section, "interface", config->logical_name)) ||
-            (clear_ignore && !edge_net_delete_option(context, *package, section, "ignore")) ||
-            (set_mode && !edge_net_set_option(context, *package, section, "dhcpv4", desired)))
-            goto rejected;
-    }
-    return true;
-
-rejected:
-    edge_net_set_error(error, error_size, "UCI rejected the DHCP configuration");
-    return false;
-}
-
-static bool migrate_legacy_bridge_options(struct uci_context *context,
-    struct uci_package *package, struct uci_section *interface, struct uci_section *bridge) {
-    /* netifd used to read bridge/device settings from the logical section.
-     * Preserve them on the new device without overriding an existing device option. */
-    static const char *const options[] = {
-        "stp", "forward_delay", "priority", "ageing_time", "hello_time", "max_age",
-        "igmp_snooping", "bridge_empty", "multicast_querier", "hash_max", "robustness",
-        "query_interval", "query_response_interval", "last_member_interval",
-        "vlan_filtering", "stp_kernel", "stp_proto",
-        "mtu", "mtu6", "macaddr", "txqueuelen", "enabled", "ipv6", "ip6segmentrouting",
-        "promisc", "rpfilter", "acceptlocal", "igmpversion", "mldversion",
-        "neighreachabletime", "neighgcstaletime", "dadtransmits", "multicast_to_unicast",
-        "multicast_router", "multicast_fast_leave", "multicast", "learning", "unicast_flood",
-        "sendredirects", "neighlocktime", "isolate", "drop_v4_unicast_in_l2_multicast",
-        "drop_v6_unicast_in_l2_multicast", "drop_gratuitous_arp", "drop_unsolicited_na",
-        "arp_accept", "auth", "auth_vlan", "speed", "duplex", "vlan", "pause", "asym_pause",
-        "rxpause", "txpause", "autoneg", "gro", "conduit", "eee", "tags",
-    };
-    for (size_t i = 0; i < sizeof(options) / sizeof(options[0]); ++i) {
-        struct uci_option *option = uci_lookup_option(context, interface, options[i]);
-        if (option == NULL || uci_lookup_option(context, bridge, options[i]) != NULL)
-            continue;
-        if (option->type == UCI_TYPE_STRING &&
-            !edge_net_set_option(context, package, bridge, options[i], option->v.string))
-            return false;
-        if (option->type == UCI_TYPE_LIST) {
-            struct uci_element *item;
-            uci_foreach_element(&option->v.list, item)
-                if (!edge_net_add_list_option(context, package, bridge, options[i], item->name))
-                    return false;
-        }
-    }
-    return true;
-}
-
-static bool apply_bridge(struct uci_context *context, struct uci_package *package,
-    struct uci_section *interface, const iot_edge_v1_NetworkInterfaceConfig *config,
-    const char *name) {
-    struct uci_section *bridge;
-    if (!edge_net_unique_device_section(context, package, name, &bridge))
-        return false;
-    if (bridge == NULL) {
-        if (uci_add_section(context, package, "device", &bridge) != UCI_OK ||
-            !edge_net_set_option(context, package, bridge, "name", name) ||
-            !edge_net_set_option(context, package, bridge, "type", "bridge"))
-            return false;
-    } else if (!edge_net_section_type(context, bridge, "bridge")) {
-        return false;
-    }
-    if (edge_net_section_type(context, interface, "bridge") &&
-        !migrate_legacy_bridge_options(context, package, interface, bridge))
-        return false;
-    if (!edge_net_delete_option(context, package, bridge, "ports") ||
-        !edge_net_delete_option(context, package, bridge, "ifname"))
-        return false;
-    for (pb_size_t index = 0; index < config->bridge_ports_count; ++index) {
-        const char *port = config->bridge_ports[index];
-        if (!edge_interface_is_ap_device(port) &&
-            !edge_net_add_list_option(context, package, bridge, "ports", port))
-            return false;
-    }
-    return true;
-}
-
-bool edge_net_apply_interface(struct uci_context *context,
-                              struct uci_package *package,
-                              const iot_edge_v1_NetworkInterfaceConfig *config,
-                              const char *bridge_name) {
-    if (config->operation ==
-        iot_edge_v1_NetworkConfigOperation_NETWORK_CONFIG_DELETE) {
-        struct uci_section *existing =
-            uci_lookup_section(context, package, config->logical_name);
-        if (existing != NULL) {
-            struct uci_ptr ptr = {.p = package, .s = existing};
-            if (uci_delete(context, &ptr) != UCI_OK)
-                return false;
-        }
-        return true;
-    }
-
-    if (config->previous_logical_name[0] != '\0') {
-        struct uci_section *previous =
-            uci_lookup_section(context, package, config->previous_logical_name);
-        if (previous == NULL || strcmp(previous->type, "interface") != 0 ||
-            uci_lookup_section(context, package, config->logical_name) != NULL)
-            return false;
-        struct uci_ptr rename_ptr = {
-            .p = package,
-            .s = previous,
-            .value = config->logical_name,
-        };
-        if (uci_rename(context, &rename_ptr) != UCI_OK)
-            return false;
-    }
-
-    struct uci_ptr section_ptr = {
-        .package = "network",
-        .p = package,
-        .section = config->logical_name,
-        .value = "interface",
-    };
-    if (uci_set(context, &section_ptr) != UCI_OK)
-        return false;
-    struct uci_section *section =
-        uci_lookup_section(context, package, config->logical_name);
-    if (section == NULL)
-        return false;
-
-    const char *protocol =
-        config->mode == iot_edge_v1_NetworkAddressMode_NETWORK_ADDRESS_STATIC
-            ? "static"
-            : "dhcp";
-    const bool was_legacy_bridge = edge_net_section_type(context, section, "bridge");
-    bool applied = (!config->bridge || apply_bridge(context, package, section, config, bridge_name)) &&
-                   edge_net_set_option(context, package, section, "proto", protocol) &&
-                   edge_net_set_option(context, package, section, "device",
-                                       config->bridge ? bridge_name : config->device) &&
-                   edge_net_delete_option(context, package, section, "ifname") &&
-                   edge_net_delete_option(context, package, section, "type") &&
-                   (!was_legacy_bridge || edge_net_delete_option(context, package, section, "ports"));
-    if (config->mode ==
-        iot_edge_v1_NetworkAddressMode_NETWORK_ADDRESS_STATIC) {
-        char netmask[16];
-        edge_net_prefix_to_mask(config->prefix_length, netmask);
-        applied = applied &&
-                  edge_net_set_option(context, package, section, "ipaddr", config->ip) &&
-                  edge_net_set_option(context, package, section, "netmask", netmask);
-        applied = applied &&
-                  (config->gateway[0] != '\0'
-                       ? edge_net_set_option(context, package, section, "gateway", config->gateway)
-                       : edge_net_delete_option(context, package, section, "gateway"));
-    } else {
-        applied = applied &&
-                  edge_net_delete_option(context, package, section, "ipaddr") &&
-                  edge_net_delete_option(context, package, section, "netmask") &&
-                  edge_net_delete_option(context, package, section, "gateway");
-    }
-    return applied;
-}
-
-void edge_net_discard_backups(void) {
-    unlink(NETWORK_BACKUP);
-    unlink(DHCP_BACKUP);
-    unlink(MWAN3_BACKUP);
-}
-
-static bool failed_commit(bool switch_mode, char *error, size_t error_size) {
-    if (restore_network_once(switch_mode)) {
-        edge_net_discard_backups();
-        edge_net_set_error(error, error_size, "UCI rejected the network configuration");
-    } else {
-        edge_net_set_error(error, error_size,
-                           "UCI rejected the network configuration; rollback failed, backup retained");
-    }
-    return false;
-}
-
-bool edge_net_commit_changes(struct uci_context *context, struct uci_package *network,
-                             struct uci_package *dhcp, struct uci_package *mwan3,
-                             bool switch_mode, int guard_fd, char *error, size_t error_size) {
-    /* No save (including UCI deltas) until the owner knows all backups are complete. */
-    if (guard_fd >= 0 && send(guard_fd, "C", 1, MSG_NOSIGNAL) != 1)
-        return false;
-    if ((!network || edge_net_commit_package(context, &network)) &&
-        (!dhcp || edge_net_commit_package(context, &dhcp)) &&
-        (!mwan3 || edge_net_commit_package(context, &mwan3)))
-        return true;
-    if (guard_fd < 0)
-        return failed_commit(switch_mode, error, error_size);
-    edge_net_set_error(error, error_size, "UCI rejected the network configuration");
-    return false; /* The owner restores even if this process is killed. */
-}
-
-static bool prepare_interfaces(struct uci_context *context, struct uci_package *network,
-    const iot_edge_v1_NetworkConfigRequest *request, const char *protected_name,
-    int guard_fd, char *error, size_t error_size) {
-    edge_net_selection selection = {0};
-    if (!edge_net_validate_interfaces(context, network, request, protected_name, error, error_size, &selection))
-        return false;
-    struct uci_package *mwan3 = NULL;
-    if (access(MWAN3_SERVICE, X_OK) == 0 && edge_net_optional_package(context, "mwan3", &mwan3) != UCI_OK) {
-        edge_net_set_error(error, error_size, "cannot read UCI mwan3 configuration");
-        return false;
-    }
-    const bool save_mwan3 = edge_net_managed_mwan3(context, mwan3);
-    if (save_mwan3 && !edge_net_managed_policies(context, mwan3)) {
-        edge_net_set_error(error, error_size, "managed IPv4 uplink policies cannot be regenerated safely");
-        return false;
-    }
-    if (save_mwan3 && edge_net_mwan3_dependency_conflicts(context, mwan3)) {
-        edge_net_set_error(error, error_size, "network change conflicts with a custom mwan3 dependency");
-        return false;
-    }
-    if (!edge_net_backup_package(context, network, NETWORK_BACKUP)) {
-        edge_net_set_error(error, error_size, "cannot back up UCI network configuration");
-        return false;
-    }
-    if (save_mwan3 && !edge_net_backup_package(context, mwan3, MWAN3_BACKUP)) {
-        edge_net_discard_backups();
-        edge_net_set_error(error, error_size, "cannot back up UCI mwan3 configuration");
-        return false;
-    }
-    struct uci_package *dhcp = NULL;
-    bool dhcp_changed = false;
-    if (!stage_dhcp(context, &dhcp, request, &dhcp_changed, error, error_size)) {
-        edge_net_discard_backups();
-        return false;
-    }
-    for (pb_size_t index = 0; index < request->interfaces_count; ++index)
-        if (!edge_net_apply_interface(context, network, &request->interfaces[index], selection.bridges[index])) {
-            if (guard_fd < 0)
-                return failed_commit(false, error, error_size);
-            edge_net_set_error(error, error_size, "UCI rejected the network configuration");
-            return false;
-        }
-    return edge_net_commit_changes(context, network, dhcp_changed ? dhcp : NULL, NULL,
-                                   false, guard_fd, error, error_size);
+static bool edge_net_commit_package(struct uci_context *context, struct uci_package *package) {
+    return !package || (uci_save(context, package) == UCI_OK &&
+                        uci_commit(context, &package, false) == UCI_OK);
 }
 
 static bool validate_request(const iot_edge_v1_NetworkConfigRequest *request,
@@ -658,8 +58,8 @@ static bool validate_request(const iot_edge_v1_NetworkConfigRequest *request,
         edge_net_set_error(error, error_size, "another network change is waiting for confirmation");
         return false;
     }
-    if (access(NETWORK_BACKUP, F_OK) == 0 || access(DHCP_BACKUP, F_OK) == 0 ||
-        access(MWAN3_BACKUP, F_OK) == 0) {
+    if (access(EDGE_NETWORK_BACKUP_PATH, F_OK) == 0 || access(EDGE_DHCP_BACKUP_PATH, F_OK) == 0 ||
+        access(EDGE_MWAN3_BACKUP_PATH, F_OK) == 0) {
         edge_net_set_error(error, error_size, "previous network backup requires recovery");
         return false;
     }
@@ -691,17 +91,51 @@ static bool prepare_request(const iot_edge_v1_NetworkConfigRequest *request,
     const bool managed = request->switch_mode || request->uplink_preference != 0;
     struct uci_context *context = uci_alloc_context();
     struct uci_package *network = NULL;
-    bool ok = false;
-    if (!context || uci_load(context, "network", &network) != UCI_OK)
+    if (!context || uci_load(context, "network", &network) != UCI_OK) {
         edge_net_set_error(error, error_size, "cannot read UCI network configuration");
-    else if (managed)
-        ok = edge_net_prepare_managed(context, network, request, protected_device_name,
-                                      guard_fd, error, error_size);
-    else
-        ok = prepare_interfaces(context, network, request, protected_device_name,
-                                guard_fd, error, error_size);
-    if (context)
-        uci_free_context(context);
+        if (context)
+            uci_free_context(context);
+        return false;
+    }
+
+    edge_net_changes changes;
+    const edge_net_stage_result stage = managed
+        ? edge_net_stage_managed(context, network, request, protected_device_name,
+                                 &changes, error, error_size)
+        : edge_net_stage_interfaces(context, network, request, protected_device_name,
+                                    &changes, error, error_size);
+    bool ok = false;
+    switch (stage) {
+    case EDGE_NET_STAGE_INVALID:
+        break;
+    case EDGE_NET_STAGE_ABORT:
+        edge_net_discard_backups();
+        break;
+    case EDGE_NET_STAGE_READY:
+        /* No save (including UCI deltas) until the owner knows all backups are complete. */
+        if (guard_fd >= 0 && send(guard_fd, "C", 1, MSG_NOSIGNAL) != 1)
+            break;
+        ok = edge_net_commit_package(context, changes.network) &&
+             edge_net_commit_package(context, changes.dhcp) &&
+             edge_net_commit_package(context, changes.mwan3);
+        if (ok)
+            break;
+        /* fall through */
+    case EDGE_NET_STAGE_REJECTED:
+        /* Supervised recovery belongs to the detached owner, even if this
+         * writer dies. A direct caller must restore before returning. */
+        if (guard_fd < 0) {
+            if (!restore_network_once(request->switch_mode)) {
+                edge_net_set_error(error, error_size,
+                    "UCI rejected the network configuration; rollback failed, backup retained");
+                break;
+            }
+            edge_net_discard_backups();
+        }
+        edge_net_set_error(error, error_size, "UCI rejected the network configuration");
+        break;
+    }
+    uci_free_context(context);
     return ok;
 }
 
@@ -748,23 +182,23 @@ static bool restore_package(const char *name, const char *backup) {
 
 static bool restore_network_once(bool switch_mode) {
     bool restored = true;
-    if (access(NETWORK_BACKUP, F_OK) == 0)
-        restored &= restore_package("network", NETWORK_BACKUP);
-    if (access(DHCP_BACKUP, F_OK) == 0)
-        restored &= restore_package("dhcp", DHCP_BACKUP);
-    if (access(MWAN3_BACKUP, F_OK) == 0)
-        restored &= restore_package("mwan3", MWAN3_BACKUP);
+    if (access(EDGE_NETWORK_BACKUP_PATH, F_OK) == 0)
+        restored &= restore_package("network", EDGE_NETWORK_BACKUP_PATH);
+    if (access(EDGE_DHCP_BACKUP_PATH, F_OK) == 0)
+        restored &= restore_package("dhcp", EDGE_DHCP_BACKUP_PATH);
+    if (access(EDGE_MWAN3_BACKUP_PATH, F_OK) == 0)
+        restored &= restore_package("mwan3", EDGE_MWAN3_BACKUP_PATH);
     return restored && reload_network(switch_mode, true);
 }
 
 static bool reload_network(bool switch_mode, bool restoring) {
-    const bool reload_mwan3 = access(MWAN3_BACKUP, F_OK) == 0;
+    const bool reload_mwan3 = access(EDGE_MWAN3_BACKUP_PATH, F_OK) == 0;
     const char *mode = reload_mwan3 ? (restoring ? "restore-managed-mwan3" : "defer-managed-mwan3") :
                        switch_mode ? "edgenode-switch" : NULL;
     const char *network[] = {"/etc/init.d/network", "reload", mode, NULL};
-    if (access(NETWORK_BACKUP, F_OK) == 0 && edge_process_run(network, -1, -1) != 0)
+    if (access(EDGE_NETWORK_BACKUP_PATH, F_OK) == 0 && edge_process_run(network, -1, -1) != 0)
         return false;
-    if (access(DHCP_BACKUP, F_OK) == 0) {
+    if (access(EDGE_DHCP_BACKUP_PATH, F_OK) == 0) {
         const char *dnsmasq[] = {"/etc/init.d/dnsmasq", "reload", NULL};
         const char *odhcpd[] = {"/etc/init.d/odhcpd", "reload", NULL};
         if (edge_process_run(dnsmasq, -1, -1) != 0 ||
@@ -847,20 +281,20 @@ static bool finish_rollback(const edge_network_marker *marker, bool restored) {
     if (restored)
         edge_net_discard_backups();
     const bool reported = write_marker(
-        restored ? NETWORK_ROLLED_BACK : NETWORK_ROLLBACK_FAILED, marker);
+        restored ? EDGE_NETWORK_ROLLED_BACK_PATH : EDGE_NETWORK_ROLLBACK_FAILED_PATH, marker);
     /* Failed recovery must not gate other mutations forever. The retained
      * backup independently prevents another network apply from replacing it. */
-    unlink(NETWORK_PENDING);
+    unlink(EDGE_NETWORK_PENDING_PATH);
     return restored && reported;
 }
 
 static int reserve_transaction(const edge_network_transaction *transaction) {
-    const int fd = open(NETWORK_PENDING, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    const int fd = open(EDGE_NETWORK_PENDING_PATH, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0)
         return -1;
     if (!pending_lock(fd, LOCK_EX) ||
         write(fd, transaction, sizeof(*transaction)) != (ssize_t)sizeof(*transaction)) {
-        unlink(NETWORK_PENDING);
+        unlink(EDGE_NETWORK_PENDING_PATH);
         close(fd);
         errno = EIO;
         return -1;
@@ -873,7 +307,7 @@ static _Noreturn void watch_transaction(int fd, const edge_network_transaction *
     sleep(1U);
     if (reload_network(transaction->switch_mode, false) && wait_for_confirmation(fd, timeout_sec)) {
         edge_net_discard_backups();
-        unlink(NETWORK_PENDING);
+        unlink(EDGE_NETWORK_PENDING_PATH);
         _exit(0);
     }
     _exit(finish_rollback(&transaction->ids, restore_network(transaction->switch_mode)) ? 0 : 1);
@@ -981,7 +415,7 @@ bool edge_network_start(const iot_edge_v1_NetworkConfigRequest *request,
          * already have admitted another mutation. Do not start new writes. */
         char unused;
         if (recv(notify_fd, &unused, 1, MSG_PEEK | MSG_DONTWAIT) == 0) {
-            unlink(NETWORK_PENDING);
+            unlink(EDGE_NETWORK_PENDING_PATH);
             _exit(1);
         }
         const bool committing = prepare_supervised(request, protected_device_name, &reply);
@@ -990,7 +424,7 @@ bool edge_network_start(const iot_edge_v1_NetworkConfigRequest *request,
                 (void)finish_rollback(&transaction.ids, restore_network(request->switch_mode));
             else {
                 edge_net_discard_backups();
-                unlink(NETWORK_PENDING);
+                unlink(EDGE_NETWORK_PENDING_PATH);
             }
             if (!reply.message[0])
                 edge_net_set_error(reply.message, sizeof(reply.message),
@@ -1009,7 +443,7 @@ bool edge_network_start(const iot_edge_v1_NetworkConfigRequest *request,
 
 static int open_confirmation(const uint8_t platform_id[16],
                              edge_network_transaction *transaction) {
-    const int fd = open(NETWORK_PENDING, O_RDWR | O_CLOEXEC);
+    const int fd = open(EDGE_NETWORK_PENDING_PATH, O_RDWR | O_CLOEXEC);
     if (fd < 0)
         return -1;
     struct stat status;
@@ -1061,10 +495,10 @@ bool edge_network_take_rollback(uint8_t platform_id[16],
         edge_network_pending())
         return false;
     edge_network_marker marker;
-    const bool succeeded = read_marker(NETWORK_ROLLED_BACK, &marker);
-    if (!succeeded && !read_marker(NETWORK_ROLLBACK_FAILED, &marker))
+    const bool succeeded = read_marker(EDGE_NETWORK_ROLLED_BACK_PATH, &marker);
+    if (!succeeded && !read_marker(EDGE_NETWORK_ROLLBACK_FAILED_PATH, &marker))
         return false;
-    if (unlink(succeeded ? NETWORK_ROLLED_BACK : NETWORK_ROLLBACK_FAILED) != 0)
+    if (unlink(succeeded ? EDGE_NETWORK_ROLLED_BACK_PATH : EDGE_NETWORK_ROLLBACK_FAILED_PATH) != 0)
         return false;
     memcpy(platform_id, marker.platform_id, 16U);
     memcpy(request_id, marker.request_id, 16U);

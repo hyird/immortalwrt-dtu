@@ -1,0 +1,15 @@
+#pragma once
+
+#include "edge_spool.h"
+
+/* Startup validates each source before replacing any recovered state. */
+bool edge_spool_restore_config(edge_spool *spool, const char *uuid);
+bool edge_spool_restore_outbox(edge_spool *spool, size_t maximum_bytes);
+
+/* Global retention consults live priority metadata before reading cold files. */
+void edge_spool_register(edge_spool *spool);
+void edge_spool_unregister(edge_spool *spool);
+bool edge_spool_reserve(size_t incoming_bytes);
+bool edge_spool_write(const char *directory, const char *name,
+                      const uint8_t *data, size_t size);
+bool edge_spool_parse_id(const char *name, uint8_t id[16]);

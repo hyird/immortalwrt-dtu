@@ -1,9 +1,69 @@
 #define _GNU_SOURCE
 
-#include "edge_acquisition_internal.h"
+#include "edge_acquisition_driver.h"
+#include "edge_industrial.h"
+#include "edge_protocol_catalog.h"
+#include "edge_s7.h"
 #include "edge_serial.h"
+#include "edge_util.h"
+#include "log.h"
 
-void edge_acq_device_detail(const edge_acquisition_device *device, const char *operation,
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifdef __linux__
+#include <linux/serial.h>
+#endif
+
+#define EDGE_TCP_HEARTBEAT_DRAIN_MS 20U
+#define EDGE_LINK_EVENT_BUFFER_SIZE 8192U
+#define EDGE_MODBUS_TCP_RESYNC_BYTES 1024U
+#define EDGE_MODBUS_TCP_MAX_DROPPED_FRAMES 4U
+
+static inline const char *protocol_name(const edge_acquisition_device *device) {
+    return edge_acq_protocol_info(device->config->protocol)->name;
+}
+
+static inline const char *log_source(const edge_acquisition_device *device) {
+    return edge_acq_protocol_info(device->config->protocol)->log_source;
+}
+
+static inline const char *mode_name(iot_edge_v1_LinkMode mode) {
+    switch (mode) {
+    case iot_edge_v1_LinkMode_LINK_MODE_TCP_SERVER:
+        return "tcp-server";
+    case iot_edge_v1_LinkMode_LINK_MODE_TCP_CLIENT:
+        return "tcp-client";
+    case iot_edge_v1_LinkMode_LINK_MODE_SERIAL:
+        return "serial";
+    default:
+        return "unknown";
+    }
+}
+
+static inline const char *device_label(const edge_acquisition_device *device) {
+    if (device->config->device_code[0] != '\0')
+        return device->config->device_code;
+    if (device->config->name[0] != '\0')
+        return device->config->name;
+    return "unknown";
+}
+
+static void edge_acq_device_detail(const edge_acquisition_device *device, const char *operation,
                    char *detail, size_t size) {
     if (device->endpoint->transport == iot_edge_v1_Transport_TRANSPORT_SERIAL) {
         snprintf(detail, size, "device=%.32s operation=%.16s protocol=%.12s serial=%.64s",
@@ -152,11 +212,12 @@ static bool link_event_matches_device(const edge_acquisition_device *device,
     return size > 0 && (size_t)size < sizeof(path) && access(path, F_OK) == 0;
 }
 
-static void handle_link_state(edge_acquisition *acquisition, const char *name, bool up) {
-    if (acquisition == NULL || name == NULL || name[0] == '\0')
+static void handle_link_state(edge_acquisition_device *devices, size_t count,
+                              const char *name, bool up) {
+    if (name[0] == '\0')
         return;
-    for (size_t index = 0U; index < acquisition->device_count; ++index) {
-        edge_acquisition_device *device = &acquisition->devices[index];
+    for (size_t index = 0U; index < count; ++index) {
+        edge_acquisition_device *device = &devices[index];
         if (device->endpoint->transport != iot_edge_v1_Transport_TRANSPORT_ETHERNET ||
             !link_event_matches_device(device, name))
             continue;
@@ -190,7 +251,7 @@ static void handle_link_state(edge_acquisition *acquisition, const char *name, b
     }
 }
 
-void edge_acq_drain_link_events(edge_acquisition *acquisition, int link_fd) {
+void edge_acq_drain_link_events(edge_acquisition_device *devices, size_t count, int link_fd) {
     uint8_t buffer[EDGE_LINK_EVENT_BUFFER_SIZE];
     for (;;) {
         const ssize_t size = recv(link_fd, buffer, sizeof(buffer), MSG_DONTWAIT);
@@ -207,7 +268,7 @@ void edge_acq_drain_link_events(edge_acquisition *acquisition, int link_fd) {
             char name[IFNAMSIZ] = {0};
             bool up = false;
             if (parse_link_event(message, name, &up))
-                handle_link_state(acquisition, name, up);
+                handle_link_state(devices, count, name, up);
         }
     }
 }

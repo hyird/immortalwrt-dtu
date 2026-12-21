@@ -6,14 +6,19 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 /* Exercise the production local-command adapter and result consumer without
  * starting remote platform sessions. Unused application sections are discarded. */
-#include "edge_ws_internal.h"
+#include "edge_app_internal.h"
+#include "edge_util.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 typedef struct {
-    edge_ws_app *app;
+    edge_app *app;
     struct ev_loop *loop;
     int plc_listener, plc_fd;
     uint16_t plc_port, gateway_port;
@@ -234,13 +239,13 @@ static void store_sample(void *context, const uint8_t platform[16],
             ++current_fixture->samples;
         }
     }
-    edge_ws_acquisition_sample(context, platform, sample);
+    edge_gateway_sample(context, platform, sample);
 }
 
 static bool store_result(void *context, const uint8_t platform[16],
                           const iot_edge_v1_CommandResult *result) {
     ++current_fixture->results;
-    assert(edge_ws_consume_gateway_result(context, platform, result));
+    assert(edge_gateway_consume_result(context, platform, result));
     return true; /* Local IDs never enter any platform outbox. */
 }
 
@@ -252,10 +257,7 @@ static void id(void *field, unsigned value) {
 }
 
 static unsigned pending_count(const fixture *test) {
-    unsigned count = 0U;
-    for (size_t i = 0U; i < 8U; ++i)
-        count += test->app->gateway_commands[i].active ? 1U : 0U;
-    return count;
+    return test->app->gateway.pending.active ? 1U : 0U;
 }
 
 static void setup(fixture *test, bool short_period, bool external_io, bool derived, bool raw,
@@ -356,12 +358,12 @@ static void setup(fixture *test, bool short_period, bool external_io, bool deriv
     }
     edge_acquisition_source source = {.platform_id = test->platform, .config = &test->config,
         .external_io = external_io, .raw_telemetry = raw};
-    test->app->gateway = edge_modbus_gateway_prepare(test->map_path, &source, 1U);
-    assert(test->app->gateway != NULL);
-    test->app->gateway_server = edge_modbus_gateway_listen(test->loop, test->app->gateway,
+    test->app->gateway.map = edge_modbus_gateway_prepare(test->map_path, &source, 1U);
+    assert(test->app->gateway.map && edge_modbus_gateway_commit(test->app->gateway.map, test->map_path));
+    test->app->gateway.server = edge_modbus_gateway_listen(test->loop, test->app->gateway.map,
         "lo", test->gateway_port);
-    assert(test->app->gateway_server != NULL);
-    edge_modbus_gateway_set_writer(test->app->gateway_server, edge_ws_gateway_write, test->app);
+    assert(test->app->gateway.server != NULL);
+    edge_modbus_gateway_set_writer(test->app->gateway.server, edge_gateway_write, test->app);
     current_fixture = test;
     test->app->acquisition = edge_acquisition_create(store_record, store_result, test->app);
     assert(test->app->acquisition != NULL);
@@ -385,11 +387,11 @@ static void setup(fixture *test, bool short_period, bool external_io, bool deriv
 }
 
 static void teardown(fixture *test) {
-    edge_modbus_gateway_close(test->app->gateway_server);
-    test->app->gateway_server = NULL;
+    edge_modbus_gateway_close(test->app->gateway.server);
+    test->app->gateway.server = NULL;
     edge_acquisition_destroy(test->app->acquisition);
-    edge_ws_gateway_commands_stopped(test->app);
-    edge_modbus_gateway_free(test->app->gateway);
+    edge_gateway_commands_stopped(test->app);
+    edge_modbus_gateway_free(test->app->gateway.map);
     if (test->plc_fd >= 0)
         close(test->plc_fd);
     close(test->plc_listener);
@@ -538,9 +540,9 @@ static void verify_write_chain(void) {
     iot_edge_v1_CommandResult foreign = iot_edge_v1_CommandResult_init_zero;
     foreign.command_id.size = foreign.device_id.size = 16U;
     foreign.device_id.bytes[0] = 2U;
-    memcpy(foreign.command_id.bytes, test.app->gateway_commands[0].command_id, 16U);
+    memcpy(foreign.command_id.bytes, test.app->gateway.pending.command_id, 16U);
     foreign.state = iot_edge_v1_CommandState_COMMAND_STATE_SUCCEEDED;
-    assert(!edge_ws_consume_gateway_result(test.app, (const uint8_t[16]){9U}, &foreign));
+    assert(!edge_gateway_consume_result(test.app, (const uint8_t[16]){9U}, &foreign));
     assert(pending_count(&test) == 1U);
     const uint16_t before[] = {0x1122U, 0x3344U};
     expect_read(&test, reader, 7U, 1U, 2U, before);
@@ -616,9 +618,9 @@ static void verify_write_chain(void) {
     edge_modbus_gateway *replacement = edge_modbus_gateway_prepare(test.map_path, &replacement_source, 1U);
     assert(replacement && edge_modbus_gateway_set_unit_id(replacement, 247U));
     const unsigned map_replace_writes = test.writes;
-    edge_modbus_gateway_replace(test.app->gateway_server, replacement);
-    edge_modbus_gateway_free(test.app->gateway);
-    test.app->gateway = replacement;
+    edge_modbus_gateway_replace(test.app->gateway.server, replacement);
+    edge_modbus_gateway_free(test.app->gateway.map);
+    test.app->gateway.map = replacement;
     north_unit = 247U;
     close(first); close(second); close(reader);
     first = connect_north(&test);
@@ -646,11 +648,11 @@ static void verify_write_chain(void) {
     request(second, 17U, 16U, 1U, 3U, batch, sizeof(batch));
     wait_held(&test);
     const unsigned replacing_writes = test.writes;
-    edge_modbus_gateway_close(test.app->gateway_server);
-    test.app->gateway_server = edge_modbus_gateway_listen(test.loop, test.app->gateway,
+    edge_modbus_gateway_close(test.app->gateway.server);
+    test.app->gateway.server = edge_modbus_gateway_listen(test.loop, test.app->gateway.map,
         "lo", test.gateway_port);
-    assert(test.app->gateway_server != NULL && pending_count(&test) == 1U);
-    edge_modbus_gateway_set_writer(test.app->gateway_server, edge_ws_gateway_write, test.app);
+    assert(test.app->gateway.server != NULL && pending_count(&test) == 1U);
+    edge_modbus_gateway_set_writer(test.app->gateway.server, edge_gateway_write, test.app);
     close(first); close(second); close(reader);
     first = connect_north(&test);
     request(first, 24U, 6U, 2U, 0xffffU, NULL, 0U);
@@ -713,7 +715,7 @@ static void verify_derived_gateway(bool raw) {
     const uint16_t invalid[] = {0, 0, 0, 0};
     expect_read(&test, north, 109U, 4U, 4U, invalid);
     iot_edge_v1_ModbusGatewayPoint point = iot_edge_v1_ModbusGatewayPoint_init_zero;
-    assert(edge_modbus_gateway_describe(test.app->gateway, test.platform,
+    assert(edge_modbus_gateway_describe(test.app->gateway.map, test.platform,
         test.items[1].item.device.device_id.bytes, "derived-number", &point, edge_monotonic_ms()));
     assert(point.quality == 2U && !point.value[0] && test.derived_samples &&
         test.derived_failures && test.writes > writes);
@@ -781,7 +783,7 @@ static void verify_scaled_write_readback(void) {
     strcpy(raw.element_id, "word");
     strcpy(raw.value, "250");
     uint8_t command_id[16];
-    assert(edge_ws_gateway_write(test.app, &raw, command_id, edge_monotonic_ms() + 3000U) == 0U);
+    assert(edge_gateway_write(test.app, &raw, command_id, edge_monotonic_ms() + 3000U) == 0U);
     const uint64_t until = edge_monotonic_ms() + 3000U;
     while (pending_count(&test) && edge_monotonic_ms() < until)
         step(&test);
@@ -792,13 +794,66 @@ static void verify_scaled_write_readback(void) {
     teardown(&test);
 }
 
+/* Fail the settings commit after map publication and listener preparation. */
+bool edge_config_save_modbus_gateway(const edge_app_config *config) {
+    assert(config->modbus_gateway && config->modbus_gateway_port == fault_port);
+    return false;
+}
+
+static void verify_settings_rollback(void) {
+    fixture test;
+    setup(&test, false, false, false, false, 1.0);
+    edge_app *app = test.app;
+    app->config = &app->config_storage;
+    app->config_storage.modbus_gateway = true;
+    app->config_storage.modbus_gateway_port = test.gateway_port;
+    app->config_storage.platform_count = 1;
+    app->gateway.network_available = true;
+    strcpy(app->gateway.device, "lo");
+    /* New identity needs a sorting token, but must not keep it on rejection. */
+    app->config_storage.platforms[0].id[0] = 8;
+    app->sessions[0].platform.config = &app->config_storage.platforms[0];
+    app->sessions[0].platform.runtime_config = test.config;
+    int original = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    assert(original >= 0 && chdir(test.directory) == 0);
+    struct stat before, after;
+    assert(stat("map", &before) == 0);
+    int north = connect_north(&test);
+    const uint16_t expected[] = {7U};
+    expect_read(&test, north, 1U, 0U, 1U, expected);
+
+    int reserve = listener(&fault_port);
+    close(reserve);
+    iot_edge_v1_ModbusGatewaySettings settings = {.enabled = true, .port = fault_port};
+    strcpy(settings.interface_name, "lan");
+    char error[257] = {0};
+    block_gateway_bind = true;
+    assert(!edge_gateway_settings(app, &settings, error, sizeof(error)));
+    assert(strstr(error, "绑定") && stat("map", &after) == 0 && after.st_ino == before.st_ino);
+    block_gateway_bind = false;
+    assert(!edge_gateway_settings(app, &settings, error, sizeof(error)));
+    assert(strstr(error, "保存网关配置"));
+    assert(stat("map", &after) == 0 && after.st_ino == before.st_ino);
+    assert(access("map.previous", F_OK) != 0 && errno == ENOENT);
+    assert(rename("map", "saved") == 0);
+    assert(!edge_gateway_settings(app, &settings, error, sizeof(error)));
+    assert(strstr(error, "保存网关配置") && access("map", F_OK) != 0 && errno == ENOENT);
+    assert(rename("saved", "map") == 0);
+    assert(app->config->modbus_gateway_port == test.gateway_port);
+    expect_read(&test, north, 2U, 0U, 1U, expected);
+    close(north);
+    assert(fchdir(original) == 0);
+    close(original);
+    teardown(&test);
+}
+
 static void verify_same_interface_event_preserves_recovery(void) {
     fixture test;
     setup(&test, false, false, false, false, 1.0);
     test.app->config_storage.modbus_gateway = true;
     test.app->config_storage.modbus_gateway_port = test.gateway_port;
     strcpy(test.app->config_storage.modbus_gateway_interface, "lan");
-    strcpy(test.app->gateway_device, "lo");
+    strcpy(test.app->gateway.device, "lo");
     test.app->config = &test.app->config_storage;
     const int existing = connect_north(&test);
     const uint16_t expected[] = {7U};
@@ -810,17 +865,17 @@ static void verify_same_interface_event_preserves_recovery(void) {
     const uint64_t until = edge_monotonic_ms() + 2000U;
     while (damage_gateway_listener && edge_monotonic_ms() < until)
         step(&test);
-    assert(!damage_gateway_listener && !edge_modbus_gateway_listening(test.app->gateway_server));
+    assert(!damage_gateway_listener && !edge_modbus_gateway_listening(test.app->gateway.server));
     close(trigger);
 
     block_gateway_bind = true;
-    edge_ws_gateway_network_changed(test.app, true);
+    edge_gateway_network_changed(test.app, true);
     expect_read(&test, existing, 2U, 0U, 1U, expected);
     block_gateway_bind = false;
     const uint64_t retry_until = edge_monotonic_ms() + 2000U;
-    while (!edge_modbus_gateway_listening(test.app->gateway_server) && edge_monotonic_ms() < retry_until)
+    while (!edge_modbus_gateway_listening(test.app->gateway.server) && edge_monotonic_ms() < retry_until)
         step(&test);
-    assert(edge_modbus_gateway_listening(test.app->gateway_server));
+    assert(edge_modbus_gateway_listening(test.app->gateway.server));
     const int reopened = connect_north(&test);
     expect_read(&test, reopened, 3U, 0U, 1U, expected);
     close(reopened);
@@ -829,6 +884,7 @@ static void verify_same_interface_event_preserves_recovery(void) {
 }
 
 int main(void) {
+    verify_settings_rollback();
     verify_same_interface_event_preserves_recovery();
     verify_derived_gateway(false);
     verify_derived_gateway(true);

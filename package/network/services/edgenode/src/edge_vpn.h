@@ -22,8 +22,15 @@ bool edge_vpn_init(edge_vpn_session *session, const uint8_t platform_id[16], siz
 bool edge_vpn_recover_resources(void);
 /* Commands below run only inside the supervised VPN job process group. */
 bool edge_vpn_collect_capability(edge_vpn_session *session, iot_edge_v1_VpnCapabilities *capability);
-bool edge_vpn_apply(edge_vpn_session *session, const iot_edge_v1_VpnConfigRequest *request,
-                    char *error, size_t error_size);
+typedef enum {
+    EDGE_VPN_FAILED,
+    EDGE_VPN_APPLIED,
+    EDGE_VPN_STALE,
+} edge_vpn_result;
+
+edge_vpn_result edge_vpn_apply(edge_vpn_session *session,
+                               const iot_edge_v1_VpnConfigRequest *request,
+                               char *error, size_t error_size);
 void edge_vpn_shutdown(edge_vpn_session *session);
 bool edge_vpn_refresh(edge_vpn_session *session);
 /* Reporting/ACKs use cached counters only; they never execute a command. */

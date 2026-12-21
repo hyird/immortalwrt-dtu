@@ -1,4 +1,5 @@
 #include "edge_ws_transport.h"
+#include <libwebsockets.h>
 
 #include <stdio.h>
 #include <stdlib.h>

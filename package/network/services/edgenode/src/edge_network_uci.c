@@ -1,4 +1,21 @@
+#include "edge_network_uci.h"
+
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <net/if.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <json-c/json.h>
+#include <uci.h>
+
+#include "edge_interface.h"
 #include "edge_network_internal.h"
+#include "edge_util.h"
 
 void edge_net_set_error(char *output, size_t capacity, const char *message) {
     edge_set_error(output, capacity, message != NULL ? message : "network error");
@@ -88,20 +105,6 @@ bool edge_network_protected_device(const char *name, const char *protected_name)
     return strcmp(name, protected_name) == 0 ||
            (strncmp(name, protected_name, length) == 0 &&
             (name[length] == '.' || name[length] == ':'));
-}
-
-bool edge_net_selection_has_device(const edge_net_selection *selection, const char *name) {
-    for (size_t index = 0; index < selection->count; ++index)
-        if (strcmp(selection->names[index], name) == 0)
-            return true;
-    return false;
-}
-
-bool edge_net_selection_has_bridge(const edge_net_selection *selection, const char *name) {
-    for (size_t index = 0; index < sizeof(selection->bridges) / sizeof(selection->bridges[0]); ++index)
-        if (selection->bridges[index][0] != '\0' && strcmp(selection->bridges[index], name) == 0)
-            return true;
-    return false;
 }
 
 const char *edge_net_next_device_token(const char **value, size_t *length) {
@@ -495,11 +498,6 @@ bool edge_network_interface_device(struct uci_context *context, struct uci_secti
     return edge_net_valid_device_name(device);
 }
 
-void edge_net_prefix_to_mask(uint32_t prefix, char output[16]) {
-    const uint32_t mask = htonl(0xFFFFFFFFU << (32U - prefix));
-    (void)inet_ntop(AF_INET, &mask, output, 16U);
-}
-
 bool edge_net_set_option(struct uci_context *context, struct uci_package *package,
                          struct uci_section *section, const char *option,
                          const char *value) {
@@ -526,43 +524,8 @@ bool edge_net_delete_option(struct uci_context *context, struct uci_package *pac
     return uci_delete(context, &ptr) == UCI_OK;
 }
 
-bool edge_net_add_list_option(struct uci_context *context, struct uci_package *package,
-                              struct uci_section *section, const char *option,
-                              const char *value) {
-    struct uci_ptr ptr = {
-        .p = package,
-        .s = section,
-        .option = option,
-        .value = value,
-    };
-    return uci_add_list(context, &ptr) == UCI_OK;
-}
-
 int edge_net_optional_package(struct uci_context *context, const char *name,
                               struct uci_package **out) {
     const int rc = uci_load(context, name, out);
     return rc == UCI_ERR_NOTFOUND ? UCI_OK : rc;
-}
-
-bool edge_net_backup_package(struct uci_context *context, struct uci_package *package,
-                             const char *path) {
-    const int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    FILE *output = fd >= 0 ? fdopen(fd, "w") : NULL;
-    if (output == NULL) {
-        if (fd >= 0) {
-            close(fd);
-            unlink(path);
-        }
-        return false;
-    }
-    const bool exported = uci_export(context, output, package, true) == UCI_OK &&
-                          fflush(output) == 0 && fsync(fileno(output)) == 0;
-    const bool closed = fclose(output) == 0;
-    if (!exported || !closed)
-        unlink(path);
-    return exported && closed;
-}
-
-bool edge_net_commit_package(struct uci_context *context, struct uci_package **package) {
-    return uci_save(context, *package) == UCI_OK && uci_commit(context, package, false) == UCI_OK;
 }

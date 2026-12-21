@@ -4,7 +4,13 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-#include "edge_ws_internal.h"
+#include "edge_app_internal.h"
+#include "edge_ws_handlers.h"
+#include "edge_firmware.h"
+#include "log.h"
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
 
 static bool blocked;
 static unsigned delivered;
@@ -38,14 +44,14 @@ int main(void) {
     char directory[] = "/tmp/edgenode-ws-firmware-XXXXXX";
     const int original = open(".", O_RDONLY | O_DIRECTORY);
     assert(original >= 0 && mkdtemp(directory) && chdir(directory) == 0);
-    edge_ws_app *app = calloc(1U, sizeof(*app));
+    edge_app *app = calloc(1U, sizeof(*app));
     assert(app);
     app->loop = ev_loop_new(0);
     assert(app->loop);
-    edge_ws_session *session = &app->sessions[0];
+    edge_session *session = &app->sessions[0];
     const edge_platform_config config = {.id = {1U}};
     session->app = app;
-    session->config = &config;
+    session->platform.config = &config;
     session->websocket_open = session->enrolled = true;
     edge_ws_firmware_init(session);
     ev_timer_set(&session->firmware_timer, 0., .5);

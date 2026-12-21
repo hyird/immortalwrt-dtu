@@ -17,9 +17,11 @@ with tempfile.TemporaryDirectory(prefix='edgenode-dtu-') as directory:
     shutil.rmtree(root / 'spool')
     run('read', 2)
     checkpoint = next((root / 'checkpoints').iterdir())
-    checkpoint.write_bytes(b'corrupt')
-    shutil.rmtree(root / 'spool')
-    run('read', 0)
+    saved = checkpoint.read_bytes()
+    for invalid in (b'corrupt', saved[:-1], saved + b'trailing', saved[:-1] + bytes([saved[-1] ^ 1])):
+        checkpoint.write_bytes(invalid)
+        shutil.rmtree(root / 'spool')
+        run('read', 0)
     checkpoint.unlink()
     (root / 'checkpoints').rmdir()
     (root / 'checkpoints').write_text('blocks directory creation')
@@ -28,4 +30,23 @@ with tempfile.TemporaryDirectory(prefix='edgenode-dtu-') as directory:
     run('retry', 4)
     shutil.rmtree(root / 'checkpoints')
     run('read', 4)
-print('PASS checkpoint reboot, empty replacement, corruption rejection and failed write retry')
+
+    # An interrupted tmpfs promotion must not destroy the previous snapshot.
+    platform = next((root / 'spool').iterdir())
+    active, previous = platform / 'active', platform / 'active.previous'
+    active.rename(previous)
+    run('read', 4)
+    active.rename(previous)
+    active.mkdir()
+    (active / 'begin.pb').write_bytes(b'broken replacement')
+    run('read', 4)
+
+    # Fail at the final publication, after all checkpoint bytes can be written.
+    checkpoint.mkdir(parents=True)
+    run('reject', 5)
+    run('read', 4)
+    run('retry_publish', 6)
+    run('read', 6)
+    shutil.rmtree(root / 'spool')
+    run('read', 6)
+print('PASS config validation, checkpoint reboot, empty replacement, corruption, rollback and retry')

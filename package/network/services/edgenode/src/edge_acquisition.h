@@ -5,18 +5,10 @@
 #include <stdint.h>
 
 #include "edge.pb.h"
-#include "edge_runtime_config.h"
+#include "edge_acquisition_model.h"
 #include "edge_external_io.h"
 
 typedef struct edge_acquisition edge_acquisition;
-/* Pointer-free local sample; independent of platform telemetry negotiation. */
-typedef struct {
-    uint8_t device_id[16];
-    char element_id[65];
-    iot_edge_v1_ScalarValue value;
-    bool valid;
-    int64_t observed_at_ms;
-} edge_acquisition_sample;
 typedef void (*edge_acquisition_sample_callback)(void *context,
     const uint8_t platform_id[16], const edge_acquisition_sample *sample);
 /* NULL sample invalidates that platform's cache when the worker exits. */
@@ -47,15 +39,6 @@ bool edge_acquisition_serial_request(edge_acquisition *acquisition, const uint8_
 typedef bool (*edge_acquisition_command_callback)(
     void *context, const uint8_t platform_id[16],
     const iot_edge_v1_CommandResult *result);
-
-typedef struct {
-    const uint8_t *platform_id;
-    uint16_t priority;
-    bool bootstrap;
-    bool raw_telemetry;
-    bool external_io;
-    const edge_runtime_config *config;
-} edge_acquisition_source;
 
 edge_acquisition *edge_acquisition_create(
     edge_acquisition_telemetry_callback telemetry,

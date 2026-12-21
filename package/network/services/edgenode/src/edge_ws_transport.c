@@ -1,5 +1,6 @@
-#include "edge_ws_transport.h"
+#include "edge_ws_transport_internal.h"
 #include "edge_process.h"
+#include <libwebsockets.h>
 #include <signal.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
@@ -19,7 +20,6 @@
 #error "EdgeNode requires libwebsockets permessage-deflate and built-in libev support"
 #endif
 
-typedef struct edge_ws_packet edge_ws_packet;
 typedef struct {
     struct lws_context *context;
     struct lws *socket;
@@ -49,14 +49,7 @@ typedef struct {
 static void native_destroy(edge_native_transport *transport);
 static void worker_sent(void *user, size_t size);
 
-#define EDGE_WS_QUEUE_LIMIT (256U * 1024U)
 #define EDGE_WS_UNACKNOWLEDGED_TIMEOUT_MS 10000U
-
-struct edge_ws_packet {
-    edge_ws_packet *next;
-    size_t size;
-    unsigned char bytes[];
-};
 
 static void disconnected(edge_native_transport *transport, int code, const char *reason) {
     transport->socket = NULL;
@@ -295,11 +288,9 @@ static void native_destroy(edge_native_transport *transport) {
  * SOCK_SEQPACKET preserves envelopes and bounds kernel buffering. Both sides
  * use nonblocking I/O; a stalled peer cannot hold the shared application loop.
  * The parent services at most four inbound messages per 10 ms per platform. */
-#define EDGE_WS_IPC_MESSAGE_LIMIT 16384U
 #define EDGE_WS_IPC_BATCH 4U
 #define EDGE_WS_IPC_EVENTS 64U
 #define EDGE_WS_IPC_INTERVAL 0.01
-#define EDGE_WS_QUEUE_PACKETS 256U
 
 enum { IPC_OPEN = 1, IPC_BINARY, IPC_TEXT, IPC_CLOSE, IPC_PROGRESS, IPC_SENT };
 typedef struct {
@@ -309,40 +300,9 @@ typedef struct {
     unsigned char bytes[EDGE_WS_IPC_MESSAGE_LIMIT];
 } edge_ws_ipc;
 
-typedef struct {
+struct edge_ws_ipc_buffers {
     edge_ws_ipc rx;
     edge_ws_ipc tx;
-} edge_ws_ipc_buffers;
-
-struct edge_ws_bridge {
-    struct ev_loop *loop;
-    struct ev_io io;
-    struct ev_timer timer;
-    struct ev_timer watchdog;
-    pid_t pid;
-    int fd;
-    int socket_fd;
-    size_t limit;
-    edge_ws_packet *head;
-    edge_ws_packet *tail;
-    size_t bytes;
-    size_t packets;
-    ev_tstamp last_progress;
-    edge_ws_ipc_buffers *ipc;
-    bool connected;
-    bool closing;
-    bool close_sent;
-    bool notified;
-    bool polling;
-    bool retired;
-    bool cooldown;
-    uint16_t close_code;
-    char close_reason[124];
-    void *user;
-    void (*opened)(void *);
-    void (*writable)(void *);
-    void (*received)(void *, void *, size_t, bool);
-    void (*closed)(void *, int, const char *);
 };
 
 typedef struct {

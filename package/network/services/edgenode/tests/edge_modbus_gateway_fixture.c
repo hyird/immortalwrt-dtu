@@ -191,8 +191,14 @@ int main(int argc, char **argv) {
         !strcmp(mode, "empty") ? NULL : &source, !strcmp(mode, "empty") ? 0 : 1);
     if (!gateway)
         return 3;
-    if (!edge_modbus_gateway_set_unit_id(gateway, !strcmp(mode, "unit247") ? 247U : 0U))
+    if (!edge_modbus_gateway_set_unit_id(gateway, !strcmp(mode, "unit247") ? 247U : 0U)) {
+        edge_modbus_gateway_free(gateway);
         return 8;
+    }
+    if (!edge_modbus_gateway_commit(gateway, "network.map")) {
+        edge_modbus_gateway_free(gateway);
+        return 3;
+    }
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now)) return 7;
     const uint64_t received_at = (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;

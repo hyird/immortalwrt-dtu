@@ -1,4 +1,18 @@
+#include "edge_network_stage.h"
+
+#include <fcntl.h>
+#include <net/if.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <json-c/json.h>
+#include <uci.h>
+
+#include "edge_network_interfaces.h"
 #include "edge_network_internal.h"
+#include "edge_network_uci.h"
+#include "edge_paths.h"
 
 typedef struct {
     const char *id, *modem;
@@ -223,7 +237,7 @@ static bool stock_board_ports(const managed_board *board, struct json_object *me
     return seen == 3U && if_nametoindex(board->ports[0]) && if_nametoindex(board->ports[1]);
 }
 
-bool edge_net_managed_mwan3(struct uci_context *context, struct uci_package *mwan3) {
+static bool edge_net_managed_mwan3(struct uci_context *context, struct uci_package *mwan3) {
     if (!mwan3)
         return false;
     /* Network startup migrates recognized legacy layouts before EdgeNode starts. */
@@ -270,7 +284,7 @@ static bool managed_policy(struct uci_context *context, struct uci_package *mwan
     return true;
 }
 
-bool edge_net_managed_policies(struct uci_context *context, struct uci_package *mwan3) {
+static bool edge_net_managed_policies(struct uci_context *context, struct uci_package *mwan3) {
     return managed_policy(context, mwan3, edge_net_uplink_policies[1]) &&
            managed_policy(context, mwan3, edge_net_uplink_policies[2]);
 }
@@ -386,7 +400,7 @@ static bool mwan3_option_references(const struct uci_option *option, const char 
     return false;
 }
 
-bool edge_net_mwan3_dependency_conflicts(struct uci_context *context, struct uci_package *mwan3) {
+static bool edge_net_mwan3_dependency_conflicts(struct uci_context *context, struct uci_package *mwan3) {
     struct uci_element *target;
     uci_foreach_element(&mwan3->sections, target) {
         struct uci_section *generated = uci_to_section(target);
@@ -405,6 +419,30 @@ bool edge_net_mwan3_dependency_conflicts(struct uci_context *context, struct uci
         }
     }
     return false;
+}
+
+bool edge_net_mwan3_for_reload(struct uci_context *context, struct uci_package **out,
+                               char *error, size_t error_size) {
+    *out = NULL;
+    if (access(MWAN3_SERVICE, X_OK) != 0)
+        return true;
+    struct uci_package *mwan3 = NULL;
+    if (edge_net_optional_package(context, "mwan3", &mwan3) != UCI_OK) {
+        edge_net_set_error(error, error_size, "cannot read UCI mwan3 configuration");
+        return false;
+    }
+    if (!edge_net_managed_mwan3(context, mwan3))
+        return true;
+    if (!edge_net_managed_policies(context, mwan3)) {
+        edge_net_set_error(error, error_size, "managed IPv4 uplink policies cannot be regenerated safely");
+        return false;
+    }
+    if (edge_net_mwan3_dependency_conflicts(context, mwan3)) {
+        edge_net_set_error(error, error_size, "network change conflicts with a custom mwan3 dependency");
+        return false;
+    }
+    *out = mwan3;
+    return true;
 }
 
 static bool switch_network_conflicts(struct uci_context *context, struct uci_package *network,
@@ -656,9 +694,9 @@ rejected:
     return false;
 }
 
-bool edge_net_prepare_managed(struct uci_context *context, struct uci_package *network,
-                              const iot_edge_v1_NetworkConfigRequest *request,
-                              const char *protected_name, int guard_fd, char *error, size_t error_size) {
+edge_net_stage_result edge_net_stage_managed(struct uci_context *context,
+    struct uci_package *network, const iot_edge_v1_NetworkConfigRequest *request,
+    const char *protected_name, edge_net_changes *changes, char *error, size_t error_size) {
     struct json_object *metadata = read_board();
     const managed_board *board = find_managed_board(metadata);
     struct uci_package *mwan3 = NULL, *dhcp = NULL;
@@ -681,32 +719,31 @@ bool edge_net_prepare_managed(struct uci_context *context, struct uci_package *n
     }
     json_object_put(metadata);
     if (!eligible)
-        return false;
+        return EDGE_NET_STAGE_INVALID;
 
     /* A managed network reload can regenerate and commit trackers. */
     const bool save_mwan3 = priority || plan.sync_mwan3;
     if ((request->switch_mode &&
-         (!edge_net_backup_package(context, network, NETWORK_BACKUP) ||
-          !edge_net_backup_package(context, dhcp, DHCP_BACKUP))) ||
-        (save_mwan3 && !edge_net_backup_package(context, mwan3, MWAN3_BACKUP))) {
-        edge_net_discard_backups();
+         (!edge_net_backup_package(context, network, EDGE_NETWORK_BACKUP_PATH) ||
+          !edge_net_backup_package(context, dhcp, EDGE_DHCP_BACKUP_PATH))) ||
+        (save_mwan3 && !edge_net_backup_package(context, mwan3, EDGE_MWAN3_BACKUP_PATH))) {
         edge_net_set_error(error, error_size, "cannot back up managed network configuration");
-        return false;
+        return EDGE_NET_STAGE_ABORT;
     }
     if (request->switch_mode && !stage_switch(context, network, dhcp, board, &plan,
-                                              protected_name, error, error_size)) {
-        edge_net_discard_backups();
-        return false;
-    }
+                                              protected_name, error, error_size))
+        return EDGE_NET_STAGE_ABORT;
     if (priority && !edge_net_set_option(context, mwan3,
                                          uci_lookup_section(context, mwan3, "default_rule_v4"),
                                          "use_policy",
                                          edge_net_uplink_policies[request->uplink_preference])) {
-        edge_net_discard_backups();
         edge_net_set_error(error, error_size, "UCI rejected the uplink preference");
-        return false;
+        return EDGE_NET_STAGE_ABORT;
     }
-    return edge_net_commit_changes(context, request->switch_mode ? network : NULL, dhcp,
-                                   priority ? mwan3 : NULL, request->switch_mode,
-                                   guard_fd, error, error_size);
+    *changes = (edge_net_changes){
+        .network = request->switch_mode ? network : NULL,
+        .dhcp = dhcp,
+        .mwan3 = priority ? mwan3 : NULL,
+    };
+    return EDGE_NET_STAGE_READY;
 }

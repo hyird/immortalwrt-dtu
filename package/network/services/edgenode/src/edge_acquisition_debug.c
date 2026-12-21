@@ -1,6 +1,11 @@
 #define _GNU_SOURCE
 
 #include "edge_acquisition_internal.h"
+#include "edge_acquisition_driver.h"
+#include "edge_util.h"
+
+#include <stdlib.h>
+#include <string.h>
 
 static bool debug_packets_enabled(const edge_acquisition_device *device) {
     return automatic_debug_enabled(device) &&

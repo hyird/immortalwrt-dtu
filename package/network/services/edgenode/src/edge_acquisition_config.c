@@ -1,15 +1,23 @@
 #define _GNU_SOURCE
 
 #include "edge_acquisition_internal.h"
+#include "edge_acquisition_driver.h"
+#include "edge_protocol.h"
+#include "edge_protocol_catalog.h"
+#include "edge_util.h"
+#include "log.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 
 static void free_devices(edge_acquisition_device *devices, size_t count) {
     if (devices == NULL)
         return;
     for (size_t index = 0U; index < count; ++index) {
         if (devices[index].sl651) {
-            edge_sl651_destroy(devices[index].sl651->session);
-            free(devices[index].sl651->request);
-            free(devices[index].sl651);
+            edge_acq_sl651_destroy(devices[index].sl651);
         } else {
             edge_device_runtime_close(&devices[index].runtime);
         }
@@ -18,11 +26,7 @@ static void free_devices(edge_acquisition_device *devices, size_t count) {
             edge_acq_release_response(devices[index].points[point].response);
         edge_acq_release_response(devices[index].read_response);
         free(devices[index].debug_request);
-        if (devices[index].extio) {
-            free(devices[index].extio->pending);
-            free(devices[index].extio->result);
-            free(devices[index].extio);
-        }
+        edge_acq_extio_destroy(devices[index].extio);
         edge_acq_clear_derived_pending(&devices[index]);
         edge_derived_free(devices[index].derived);
         free(devices[index].points);
@@ -211,47 +215,6 @@ static void sort_acquisition_sources(const edge_acquisition_source *sources,
     }
 }
 
-static bool configure_device_extio(const edge_runtime_config *config,
-                                   edge_acquisition_device *devices,
-                                   size_t output, uint64_t now_ms,
-                                   char *error, size_t error_size) {
-    edge_acquisition_device *runtime = &devices[output];
-    const iot_edge_v1_DeviceConfig *device = runtime->config;
-    for (uint32_t io_index = 0U; io_index < config->item_count; ++io_index) {
-        const iot_edge_v1_ConfigItem *entry = &config->items[io_index];
-        if (entry->which_item != iot_edge_v1_ConfigItem_external_io_tag ||
-            memcmp(entry->item.external_io.device_id.bytes, device->device_id.bytes, 16U) != 0)
-            continue;
-        if (!runtime->extio) {
-            runtime->extio = calloc(1U, sizeof(*runtime->extio));
-            if (!runtime->extio) {
-                edge_set_error(error, error_size, "external IO memory allocation failed");
-                return false;
-            }
-            runtime->extio->next_ms = now_ms;
-        }
-        const iot_edge_v1_ExternalIoPointConfig *point = &entry->item.external_io;
-        if (runtime->extio->count == 15U ||
-            (runtime->extio->count != 0U &&
-             memcmp(runtime->extio->points[0]->model_id.bytes, point->model_id.bytes, 16U) != 0)) {
-            edge_set_error(error, error_size, "invalid external IO model or point count");
-            return false;
-        }
-        if (point->kind == iot_edge_v1_ExternalIoKind_EXTERNAL_IO_DO) {
-            for (size_t previous = 0U; previous < output; ++previous)
-                for (size_t p = 0U; devices[previous].extio && p < devices[previous].extio->count; ++p)
-                    if (devices[previous].extio->points[p]->kind == iot_edge_v1_ExternalIoKind_EXTERNAL_IO_DO &&
-                        strcmp(devices[previous].extio->points[p]->channel, point->channel) == 0) {
-                        edge_set_error(error, error_size,
-                                  "external IO output belongs to another device or platform");
-                        return false;
-                    }
-        }
-        runtime->extio->points[runtime->extio->count++] = point;
-    }
-    return true;
-}
-
 static bool configure_device_points(const edge_runtime_config *config,
                                     edge_acquisition_device *runtime,
                                     char *error, size_t error_size) {
@@ -302,72 +265,6 @@ static bool configure_device_points(const edge_runtime_config *config,
     return true;
 }
 
-static bool configure_sl651_device(edge_acquisition_device *devices, size_t output,
-                                   char *error, size_t error_size) {
-    edge_acquisition_device *runtime = &devices[output];
-    const iot_edge_v1_DeviceConfig *device = runtime->config;
-    const iot_edge_v1_EndpointConfig *endpoint = runtime->endpoint;
-    uint8_t station[5];
-    const char *code = device->device_code;
-    const size_t size = strlen(code);
-    if (size == 0U || size > 10U) {
-        edge_set_error(error, error_size, "SL651 requires a BCD station address");
-        return false;
-    }
-    char padded[11] = "0000000000";
-    memcpy(padded + 10U - size, code, size);
-    for (size_t i = 0U; i < 10U; ++i) {
-        if (padded[i] < '0' || padded[i] > '9') {
-            edge_set_error(error, error_size, "SL651 station address must be decimal");
-            return false;
-        }
-    }
-    for (size_t i = 0U; i < 5U; ++i)
-        station[i] = (uint8_t)((padded[i * 2U] - '0') * 16 + padded[i * 2U + 1U] - '0');
-
-    runtime->sl651 = calloc(1U, sizeof(*runtime->sl651));
-    if (!runtime->sl651) {
-        edge_set_error(error, error_size, "SL651 state allocation failed");
-        return false;
-    }
-    const edge_sl651_callbacks callbacks = {
-        edge_acq_sl651_send, edge_acq_sl651_report,
-        edge_acq_sl651_command_result, edge_acq_sl651_trace,
-        edge_acq_sl651_diagnostic,
-    };
-    runtime->sl651->session =
-        edge_sl651_create(device->sl651_response_mode, station, callbacks, runtime);
-    if (!runtime->sl651->session) {
-        edge_set_error(error, error_size, "SL651 session allocation failed");
-        return false;
-    }
-    memcpy(runtime->sl651->station, station, 5U);
-    runtime->sl651->transmitter = true;
-
-    for (size_t i = 0U; i < output; ++i) {
-        if (devices[i].link != runtime->link)
-            continue;
-        if (!devices[i].sl651 ||
-            (endpoint->transport == iot_edge_v1_Transport_TRANSPORT_SERIAL &&
-             memcmp(&endpoint->serial, &devices[i].endpoint->serial,
-                    sizeof(endpoint->serial)) != 0)) {
-            edge_set_error(error, error_size,
-                      "SL651 passive stream requires matching exclusive serial settings");
-            return false;
-        }
-        if (memcmp(devices[i].sl651->station, runtime->sl651->station, 5U) == 0) {
-            const unsigned previous_mode = devices[i].config->sl651_response_mode;
-            const unsigned current_mode = device->sl651_response_mode;
-            if ((previous_mode ? previous_mode : 1U) != (current_mode ? current_mode : 1U)) {
-                edge_set_error(error, error_size, "shared SL651 station response modes conflict");
-                return false;
-            }
-            runtime->sl651->transmitter = false;
-        }
-    }
-    return true;
-}
-
 static bool configure_single_device(edge_acquisition *acquisition,
                                     const edge_acquisition_source *source,
                                     const iot_edge_v1_DeviceConfig *device,
@@ -380,11 +277,7 @@ static bool configure_single_device(edge_acquisition *acquisition,
     const iot_edge_v1_EndpointConfig *endpoint =
         edge_runtime_config_endpoint(config, device->endpoint_id.bytes);
     if (endpoint == NULL || !endpoint->enabled ||
-        (device->protocol != iot_edge_v1_Protocol_PROTOCOL_MODBUS &&
-         device->protocol != iot_edge_v1_Protocol_PROTOCOL_S7 &&
-         device->protocol != iot_edge_v1_Protocol_PROTOCOL_SL651 &&
-         device->protocol != iot_edge_v1_Protocol_PROTOCOL_EXTERNAL_IO &&
-         !edge_industrial_protocol(device->protocol))) {
+        !edge_protocol_supported(device->protocol)) {
         edge_set_error(error, error_size, "endpoint protocol is not supported");
         return false;
     }
@@ -439,7 +332,7 @@ static bool configure_single_device(edge_acquisition *acquisition,
         /* Cached configurations load before platform negotiation. IO
          * remains gated by external_io_enabled until the HelloAck. */
         if (endpoint->transport != iot_edge_v1_Transport_TRANSPORT_EXTERNAL_IO ||
-            !runtime->extio || !runtime->extio->count || runtime->point_count) {
+            !runtime->extio || runtime->point_count) {
             edge_set_error(error, error_size, "invalid standalone external IO device");
             return false;
         }

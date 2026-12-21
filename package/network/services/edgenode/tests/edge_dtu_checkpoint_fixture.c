@@ -1,35 +1,25 @@
 #include "edge_protocol.h"
 #include "edge_spool.h"
 #include "edge.pb.h"
-#include "edge_config.h"
+#include "edge_util.h"
 #include "edge_sha256.h"
 #include <pb_encode.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* UUID conversion is the only UCI-owned dependency of the spool under test. */
-bool edge_config_parse_uuid(const char *text, uint8_t output[16]) {
-    unsigned value;
-    for (size_t i = 0, pos = 0; i < 16; ++i) {
-        if (text[pos] == '-') ++pos;
-        if (sscanf(text + pos, "%2x", &value) != 1) return false;
-        output[i] = (uint8_t)value;
-        pos += 2;
-    }
-    return true;
-}
-void edge_config_format_uuid(const uint8_t value[16], char output[37]) {
-    size_t pos = 0;
-    for (size_t i = 0; i < 16; ++i) {
-        if (i == 4 || i == 6 || i == 8 || i == 10) output[pos++] = '-';
-        snprintf(output + pos, 3, "%02x", value[i]);
-        pos += 2;
-    }
-}
 static void require(bool ok, const char *reason) {
     if (!ok) { fprintf(stderr, "%s\n", reason); exit(1); }
 }
+
+static void sign_item(iot_edge_v1_ConfigItem *item, uint8_t wire[EDGENODE_MAX_WS_MESSAGE]) {
+    item->sha256.size = 0;
+    pb_ostream_t output = pb_ostream_from_buffer(wire, EDGENODE_MAX_WS_MESSAGE);
+    require(pb_encode(&output, iot_edge_v1_ConfigItem_fields, item), "encode failed");
+    require(!edge_sha256(wire, output.bytes_written, item->sha256.bytes, 0), "hash failed");
+    item->sha256.size = 32;
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) return 2;
     uint8_t id[16] = {1};
@@ -57,30 +47,52 @@ int main(int argc, char **argv) {
     item.item.dtu.max_clients = 3;
     item.item.dtu.queue_bytes = 4096;
     uint8_t wire[EDGENODE_MAX_WS_MESSAGE], digest[32];
-    pb_ostream_t output = pb_ostream_from_buffer(wire, sizeof(wire));
-    require(pb_encode(&output, iot_edge_v1_ConfigItem_fields, &item), "encode failed");
-    require(!edge_sha256(wire, output.bytes_written, item.sha256.bytes, 0), "hash failed");
-    item.sha256.size = 32;
+    sign_item(&item, wire);
     require(!edge_sha256(item.sha256.bytes, empty ? 0 : 32, digest, 0), "snapshot hash failed");
     require(edge_spool_config_begin(&spool, revision, empty ? 0 : 1, digest), "begin failed");
+    const uint64_t previous = spool.active_config.revision;
     if (!empty) {
+        require(!edge_spool_config_valid(&spool, revision, digest), "incomplete snapshot accepted");
         item.sha256.bytes[0] ^= 1U;
         require(!edge_spool_config_put(&spool, &item, wire, sizeof(wire)), "corrupt item accepted");
         item.sha256.bytes[0] ^= 1U;
         require(edge_spool_config_put(&spool, &item, wire, sizeof(wire)), "put failed");
+        require(edge_spool_config_valid(&spool, revision, digest), "valid item not ready");
+
+        /* A replacement can be internally valid but differ from ConfigBegin. */
+        ++item.item.dtu.north_port;
+        sign_item(&item, wire);
+        require(edge_spool_config_put(&spool, &item, wire, sizeof(wire)), "replacement failed");
+        require(!edge_spool_config_valid(&spool, revision, digest), "stale preflight accepted");
+        require(!edge_spool_config_commit(&spool, revision, digest), "unexpected snapshot accepted");
+        --item.item.dtu.north_port;
+        sign_item(&item, wire);
+        require(edge_spool_config_put(&spool, &item, wire, sizeof(wire)), "correction failed");
     }
-    const uint64_t previous = spool.active_config.revision;
+    require(!edge_spool_config_valid(&spool, revision + 1, digest), "wrong revision accepted");
     digest[0] ^= 1U;
+    require(!edge_spool_config_valid(&spool, revision, digest), "wrong commit digest accepted");
     require(!edge_spool_config_commit(&spool, revision, digest), "corrupt digest accepted");
     digest[0] ^= 1U;
+    require(edge_spool_config_valid(&spool, revision, digest), "snapshot not ready after correction");
+    require(spool.active_config.revision == previous, "preflight changed active config");
     bool committed = edge_spool_config_commit(&spool, revision, digest);
-    const bool retry = !strcmp(argv[1], "retry");
+    const bool retry_publish = !strcmp(argv[1], "retry_publish");
+    const bool retry = !strcmp(argv[1], "retry") || retry_publish;
     require(committed == (strcmp(argv[1], "reject") != 0 && !retry), "unexpected commit result");
     if (!committed)
-        require(spool.active_config.revision == previous && spool.staging_config.revision == revision,
+        require(spool.active_config.revision == previous &&
+                edge_spool_config_valid(&spool, revision, digest),
                 "failed checkpoint changed active config or lost staging");
     if (retry) {
-        require(remove("checkpoints") == 0, "cannot unblock checkpoint directory");
+        if (retry_publish) {
+            char uuid[37], path[192];
+            edge_format_uuid_bytes(id, uuid);
+            snprintf(path, sizeof(path), "%s/%s", EDGE_DTU_CONFIG_ROOT, uuid);
+            require(remove(path) == 0, "cannot unblock checkpoint publication");
+        } else {
+            require(remove(EDGE_DTU_CONFIG_ROOT) == 0, "cannot unblock checkpoint directory");
+        }
         require(edge_spool_config_commit(&spool, revision, digest), "checkpoint retry failed");
     }
     edge_spool_free(&spool);

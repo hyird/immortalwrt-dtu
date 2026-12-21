@@ -1,9 +1,18 @@
 /* Exercise the real main-loop reload, with config storage and sessions stubbed. */
 #include <assert.h>
 
-#define main edgenode_main
-#include "../src/main.c"
-#undef main
+#include "edge_app.h"
+#include "log.h"
+#include <stdio.h>
+#include <string.h>
+#include <signal.h>
+#include <ev.h>
+
+int edgenode_main(int argc, char **argv);
+struct edge_app {
+    struct ev_loop *loop;
+    const edge_app_config *config;
+};
 
 static unsigned loads, starts, stops, progress;
 static unsigned unavailable_reads;
@@ -25,11 +34,11 @@ bool edge_config_load(edge_app_config *config, char *error, size_t error_size) {
     return true;
 }
 
-bool edge_ws_app_init(edge_ws_app *app, struct ev_loop *loop,
-                      const edge_app_config *config) {
-    app->loop = loop;
-    app->config = config;
-    return true;
+edge_app *edge_app_create(struct ev_loop *loop, const edge_app_config *config) {
+    static edge_app app;
+    app.loop = loop;
+    app.config = config;
+    return &app;
 }
 
 static void finish_loop(struct ev_loop *loop, struct ev_timer *timer, int events) {
@@ -41,7 +50,7 @@ static void finish_loop(struct ev_loop *loop, struct ev_timer *timer, int events
         ev_break(loop, EVBREAK_ALL);
 }
 
-void edge_ws_app_start(edge_ws_app *app) {
+void edge_app_start(edge_app *app) {
     ++starts;
     assert(app->config->platform_count == 2);
     assert(app->config->platforms[0].id[0] == 1);
@@ -51,7 +60,7 @@ void edge_ws_app_start(edge_ws_app *app) {
     ev_timer_start(app->loop, &finish);
 }
 
-void edge_ws_app_stop(edge_ws_app *app) {
+void edge_app_destroy(edge_app *app) {
     ++stops;
     ev_timer_stop(app->loop, &finish);
 }

@@ -1,12 +1,28 @@
-#include "edge_network_internal.h"
+#include "edge_network.h"
 
+#include <errno.h>
+#include <net/if.h>
 #include <linux/rtnetlink.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/inotify.h>
 #include <sys/socket.h>
+#include <syslog.h>
+#include <unistd.h>
 
 #include <ev.h>
 #include <libubox/blobmsg.h>
 #include <libubus.h>
+#include <uci.h>
+
+#include "edge_network_internal.h"
+#include "edge_paths.h"
+
+typedef struct {
+    char device[33], l3_device[33];
+    bool up, dhcp, ipv4;
+} edge_net_status;
 
 static bool has_management_ipv4(struct blob_attr *addresses) {
     static const struct blobmsg_policy policy = {.name = "address", .type = BLOBMSG_TYPE_STRING};
@@ -237,7 +253,7 @@ static void network_file_ready(struct ev_loop *loop, ev_io *io, int events) {
                 !strcmp(event->name, "mwan3") || !strcmp(event->name, "firewall") ||
                 !strcmp(event->name, "wireless"))) ||
               (event->wd == watch->transaction_watch &&
-               !strcmp(event->name, NETWORK_PENDING_NAME))))) {
+               !strcmp(event->name, EDGE_NETWORK_PENDING_NAME))))) {
             watch->inventory_changed(watch->context);
             return;
         }
@@ -251,7 +267,7 @@ static void open_network_file_watch(edge_network_watch *watch) {
     if (watch->file_fd >= 0) {
         watch->config_watch = inotify_add_watch(watch->file_fd, "/etc/config",
                                                IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM);
-        watch->transaction_watch = inotify_add_watch(watch->file_fd, NETWORK_STATE_DIR,
+        watch->transaction_watch = inotify_add_watch(watch->file_fd, EDGE_NETWORK_STATE_DIR,
                                                     IN_DELETE | IN_MOVED_FROM);
     }
     if (watch->config_watch < 0 || watch->transaction_watch < 0)

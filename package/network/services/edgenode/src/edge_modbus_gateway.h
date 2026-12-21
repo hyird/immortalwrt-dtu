@@ -1,6 +1,6 @@
 #pragma once
 
-#include "edge_acquisition.h"
+#include "edge_acquisition_model.h"
 
 /* FC03/04 share compact configured non-Bool values, packed from word address 0
  * at widths 1/2/4; FC01/02 share Bool bits packed from bit address 0.
@@ -36,11 +36,15 @@ int edge_modbus_gateway_next_write(const edge_modbus_gateway *gateway,
     const uint8_t *request, size_t size, uint32_t *cursor,
     edge_modbus_gateway_write *write);
 
-/* Prepare and validate compact views before configuration commit. Removed
- * identities retain only internal sorting tokens, not primary addresses.
- * Failure leaves the current live map untouched. */
+/* Read the saved order and prepare compact views without modifying the file.
+ * Removed identities retain only sorting tokens, not primary addresses.
+ * The candidate owns its data; abort with edge_modbus_gateway_free(). */
 edge_modbus_gateway *
 edge_modbus_gateway_prepare(const char *path, const edge_acquisition_source *sources, size_t count);
+/* Only new identities change the persistent map during preparation. Commit
+ * replaces it atomically, or leaves the candidate dirty for retry on failure. */
+bool edge_modbus_gateway_dirty(const edge_modbus_gateway *gateway);
+bool edge_modbus_gateway_commit(edge_modbus_gateway *gateway, const char *path);
 void edge_modbus_gateway_free(edge_modbus_gateway *gateway);
 /* Apply an explicitly confirmed permutation atomically. A stale snapshot,
  * duplicate, inactive or foreign-platform token is rejected. Samples move with

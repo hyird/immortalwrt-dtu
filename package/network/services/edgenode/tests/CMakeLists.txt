@@ -5,7 +5,8 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS ON)
 
-set(EDGENODE_ROOT "${CMAKE_CURRENT_LIST_DIR}/..")
+get_filename_component(EDGENODE_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+include(sources.cmake)
 add_compile_definitions(PB_ENABLE_MALLOC)
 if(MSVC)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -30,7 +31,6 @@ else()
 endif()
 
 if(MSVC)
-    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
     # Flexible array members are standard C99, but MSVC reports C4200.
     add_compile_options(/W4 /WX /permissive- /wd4200 /utf-8)
@@ -55,10 +55,7 @@ else()
 endif()
 
 add_executable(edge_modbus_gateway_test edge_modbus_gateway_test.c
-    "${EDGENODE_ROOT}/src/edge_modbus_gateway.c"
-    "${EDGENODE_ROOT}/src/edge_runtime_config.c"
-    "${EDGENODE_ROOT}/src/edge_industrial.c"
-    "${EDGENODE_ROOT}/src/edge_derived.c")
+    ${EDGENODE_GATEWAY_SRCS} ${EDGENODE_MODEL_SRCS})
 target_include_directories(edge_modbus_gateway_test PRIVATE "${EDGENODE_ROOT}/src")
 target_link_libraries(edge_modbus_gateway_test PRIVATE edgenode_nanopb edgenode_gateway_crypto)
 if(NOT MSVC)
@@ -99,19 +96,7 @@ if(EDGENODE_WS_TRANSPORT_TESTS)
     # Compile the actual caller too, so transport ABI changes cannot leave the
     # firmware application broken while isolated transport fixtures still pass.
     add_library(edge_ws_application_compile OBJECT
-        "${EDGENODE_ROOT}/src/edge_ws.c" "${EDGENODE_ROOT}/src/main.c"
-        "${EDGENODE_ROOT}/src/edge_ws_acquisition.c"
-        "${EDGENODE_ROOT}/src/edge_ws_config.c"
-        "${EDGENODE_ROOT}/src/edge_ws_dispatch.c"
-        "${EDGENODE_ROOT}/src/edge_ws_firmware.c"
-        "${EDGENODE_ROOT}/src/edge_ws_gateway.c"
-        "${EDGENODE_ROOT}/src/edge_ws_heartbeat.c"
-        "${EDGENODE_ROOT}/src/edge_ws_modem.c"
-        "${EDGENODE_ROOT}/src/edge_ws_network.c"
-        "${EDGENODE_ROOT}/src/edge_ws_report.c"
-        "${EDGENODE_ROOT}/src/edge_ws_terminal.c"
-        "${EDGENODE_ROOT}/src/edge_ws_vpn.c"
-        "${EDGENODE_ROOT}/src/edge_vpn.c")
+        ${EDGENODE_APP_SRCS} ${EDGENODE_WS_SRCS} "${EDGENODE_ROOT}/src/edge_vpn.c")
     target_include_directories(edge_ws_application_compile PRIVATE
         "${EDGENODE_ROOT}/src" "${LWS_INCLUDE_DIR}" "${LWS_CONFIG_INCLUDE_DIR}"
         "${LIBEV_INCLUDE_DIR}" "${MBEDTLS_INCLUDE_DIR}" "${VPN_UCI_INCLUDE_DIR}")
@@ -136,16 +121,21 @@ if(EDGENODE_WS_TRANSPORT_TESTS)
         "${CMAKE_CURRENT_LIST_DIR}/edge_ws_recovery_test.py" "$<TARGET_FILE:edge_ws_recovery_fixture>")
     set_tests_properties(edge_ws_recovery PROPERTIES TIMEOUT 40)
     add_executable(edge_ws_isolation_fixture edge_ws_isolation_fixture.c
-        "${EDGENODE_ROOT}/src/edge_process.c")
+        "${EDGENODE_ROOT}/src/edge_process.c" "${EDGENODE_ROOT}/src/edge_ws_transport.c")
+    target_link_options(edge_ws_isolation_fixture PRIVATE -Wl,--wrap=lws_client_connect_via_info)
     target_include_directories(edge_ws_isolation_fixture PRIVATE
         "${EDGENODE_ROOT}/src" "${LWS_INCLUDE_DIR}" "${LWS_CONFIG_INCLUDE_DIR}" "${LIBEV_INCLUDE_DIR}")
     target_link_libraries(edge_ws_isolation_fixture PRIVATE "${LWS_LIBRARY}" "${LIBEV_LIBRARY}")
     add_test(NAME edge_ws_isolation COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_LIST_DIR}/edge_ws_isolation_test.py" "$<TARGET_FILE:edge_ws_isolation_fixture>")
     set_tests_properties(edge_ws_isolation PROPERTIES TIMEOUT 70)
-    add_executable(edge_identity_test edge_identity_test.c)
+    add_library(edge_identity_main OBJECT "${EDGENODE_ROOT}/src/main.c")
+    target_compile_definitions(edge_identity_main PRIVATE main=edgenode_main)
+    target_include_directories(edge_identity_main PRIVATE "${LIBEV_INCLUDE_DIR}")
+    target_link_libraries(edge_identity_main PRIVATE edgenode_nanopb)
+    add_executable(edge_identity_test edge_identity_test.c $<TARGET_OBJECTS:edge_identity_main>)
     target_include_directories(edge_identity_test PRIVATE
-        "${EDGENODE_ROOT}/src" "${LWS_INCLUDE_DIR}" "${LWS_CONFIG_INCLUDE_DIR}" "${LIBEV_INCLUDE_DIR}")
+        "${EDGENODE_ROOT}/src" "${LIBEV_INCLUDE_DIR}")
     target_link_libraries(edge_identity_test PRIVATE edgenode_nanopb "${LIBEV_LIBRARY}")
     target_compile_options(edge_identity_test PRIVATE -UNDEBUG)
     add_test(NAME edge_identity COMMAND edge_identity_test)
@@ -160,14 +150,15 @@ if(EDGENODE_WS_TRANSPORT_TESTS)
     add_test(NAME edge_ws_vpn COMMAND edge_ws_vpn_test)
     set_tests_properties(edge_ws_vpn PROPERTIES TIMEOUT 15)
     add_executable(edge_ws_vpn_report_test edge_ws_vpn_report_test.c
-        "${EDGENODE_ROOT}/src/edge_ws.c"
+        "${EDGENODE_ROOT}/src/edge_ws.c" "${EDGENODE_ROOT}/src/edge_ws_report.c"
+        "${EDGENODE_ROOT}/src/edge_ws_system.c" "${EDGENODE_ROOT}/src/edge_protocol_catalog.c"
         "${EDGENODE_ROOT}/src/edge_protocol.c" "${EDGENODE_ROOT}/src/edge_report.c"
         "${EDGENODE_ROOT}/src/edge_config.c" "${EDGENODE_ROOT}/src/edge_ws_network.c")
     target_include_directories(edge_ws_vpn_report_test PRIVATE
         "${EDGENODE_ROOT}/src" "${LWS_INCLUDE_DIR}" "${LWS_CONFIG_INCLUDE_DIR}"
         "${LIBEV_INCLUDE_DIR}" "${MBEDTLS_INCLUDE_DIR}" "${VPN_UCI_INCLUDE_DIR}")
     target_compile_options(edge_ws_vpn_report_test PRIVATE -ffunction-sections -fdata-sections)
-    target_link_options(edge_ws_vpn_report_test PRIVATE -Wl,--gc-sections)
+    target_link_options(edge_ws_vpn_report_test PRIVATE -Wl,--gc-sections -Wl,--wrap=clock_gettime)
     target_link_libraries(edge_ws_vpn_report_test PRIVATE edgenode_nanopb "${LIBEV_LIBRARY}")
     add_test(NAME edge_ws_vpn_report COMMAND edge_ws_vpn_report_test)
     set_tests_properties(edge_ws_vpn_report PROPERTIES TIMEOUT 5)
@@ -192,11 +183,10 @@ if(EDGENODE_WS_TRANSPORT_TESTS)
         "${EDGENODE_ROOT}/src/edge_ws.c"
         "${EDGENODE_ROOT}/src/edge_ws_heartbeat.c"
         "${EDGENODE_ROOT}/src/edge_ws_report.c"
-        "${EDGENODE_ROOT}/src/edge_protocol.c" "${EDGENODE_ROOT}/src/edge_report.c"
+        "${EDGENODE_ROOT}/src/edge_report.c" "${EDGENODE_ROOT}/src/edge_ws_transport.c"
         "${EDGENODE_ROOT}/src/edge_device_runtime.c" "${EDGENODE_ROOT}/src/edge_acquisition.c"
         "${EDGENODE_ROOT}/src/edge_modem.c" "${EDGENODE_ROOT}/src/edge_traffic.c"
-        "${EDGENODE_ROOT}/src/edge_vpn.c" "${EDGENODE_ROOT}/src/edge_spool.c"
-        "${EDGENODE_ROOT}/src/edge_outbox.c" "${EDGENODE_ROOT}/src/log.c")
+        "${EDGENODE_ROOT}/src/edge_vpn.c" ${EDGENODE_STORAGE_SRCS})
     target_compile_definitions(edge_ws_heartbeat_test PRIVATE
         EDGE_LOG_ROOT="./heartbeat-test" EDGE_SPOOL_ROOT="./heartbeat-test")
     target_include_directories(edge_ws_heartbeat_test PRIVATE
@@ -231,9 +221,7 @@ add_test(NAME edge_report COMMAND edge_report_test)
 
 add_executable(edge_config_test
     edge_config_test.c
-    "${EDGENODE_ROOT}/src/edge_industrial.c"
-    "${EDGENODE_ROOT}/src/edge_runtime_config.c"
-    "${EDGENODE_ROOT}/src/edge_derived.c")
+    ${EDGENODE_MODEL_SRCS})
 target_include_directories(edge_config_test PRIVATE "${EDGENODE_ROOT}/src")
 target_link_libraries(edge_config_test PRIVATE edgenode_nanopb)
 add_test(NAME edge_config COMMAND edge_config_test)
@@ -307,9 +295,7 @@ add_test(NAME edge_status COMMAND edge_status_test)
 add_executable(edgenode_stability_x64
     edgenode_stability_test.c
     "${EDGENODE_ROOT}/src/edge_protocol.c"
-    "${EDGENODE_ROOT}/src/edge_industrial.c"
-    "${EDGENODE_ROOT}/src/edge_runtime_config.c"
-    "${EDGENODE_ROOT}/src/edge_derived.c"
+    ${EDGENODE_MODEL_SRCS}
     "${EDGENODE_ROOT}/src/edge_device_runtime.c"
     "${EDGENODE_ROOT}/src/edge_modbus.c"
     "${EDGENODE_ROOT}/src/edge_s7.c"
@@ -336,12 +322,7 @@ if(UNIX)
         find_package(json-c CONFIG REQUIRED)
         add_executable(edge_modbus_gateway_config_test edge_modbus_gateway_config_test.c
             "${EDGENODE_ROOT}/src/edge_config.c"
-            "${EDGENODE_ROOT}/src/edge_network.c"
-            "${EDGENODE_ROOT}/src/edge_network_uci.c"
-            "${EDGENODE_ROOT}/src/edge_network_watch.c"
-            "${EDGENODE_ROOT}/src/edge_network_managed.c"
-            "${EDGENODE_ROOT}/src/edge_interface.c" "${EDGENODE_ROOT}/src/edge_process.c"
-            "${EDGENODE_ROOT}/src/edge_capability.c"
+            ${EDGENODE_NETWORK_SRCS} "${EDGENODE_ROOT}/src/edge_process.c"
             "${EDGENODE_ROOT}/src/edge_protocol.c" "${EDGENODE_ROOT}/src/edge_url.c")
         target_compile_options(edge_modbus_gateway_config_test PRIVATE -UNDEBUG)
         target_link_options(edge_modbus_gateway_config_test PRIVATE
@@ -361,11 +342,8 @@ if(UNIX)
             "${GATEWAY_LIBEV_LIBRARY}" json-c::json-c m)
         add_test(NAME edge_modbus_gateway_config COMMAND edge_modbus_gateway_config_test)
         add_executable(edge_modbus_gateway_fixture edge_modbus_gateway_fixture.c
-            "${EDGENODE_ROOT}/src/edge_modbus_gateway.c"
-            "${EDGENODE_ROOT}/src/edge_modbus_gateway_transport.c"
-            "${EDGENODE_ROOT}/src/edge_runtime_config.c"
-            "${EDGENODE_ROOT}/src/edge_industrial.c"
-            "${EDGENODE_ROOT}/src/edge_derived.c")
+            ${EDGENODE_GATEWAY_SRCS} ${EDGENODE_MODEL_SRCS}
+            "${EDGENODE_ROOT}/src/edge_modbus_gateway_transport.c")
         target_include_directories(edge_modbus_gateway_fixture PRIVATE "${EDGENODE_ROOT}/src" "${GATEWAY_LIBEV_INCLUDE_DIR}")
         target_link_libraries(edge_modbus_gateway_fixture PRIVATE edgenode_nanopb edgenode_gateway_crypto "${GATEWAY_LIBEV_LIBRARY}" m)
         find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -374,16 +352,12 @@ if(UNIX)
         set_tests_properties(edge_modbus_gateway_network PROPERTIES TIMEOUT 15)
     endif()
     add_executable(edge_dtu_checkpoint_fixture edge_dtu_checkpoint_fixture.c
-        "${EDGENODE_ROOT}/src/edge_spool.c" "${EDGENODE_ROOT}/src/edge_memory.c"
-        "${EDGENODE_ROOT}/src/edge_outbox.c" "${EDGENODE_ROOT}/src/edge_protocol.c"
-        "${EDGENODE_ROOT}/src/log.c")
+        ${EDGENODE_STORAGE_SRCS})
     target_include_directories(edge_dtu_checkpoint_fixture PRIVATE "${EDGENODE_ROOT}/src")
     target_link_libraries(edge_dtu_checkpoint_fixture PRIVATE edgenode_nanopb edgenode_gateway_crypto)
     target_compile_definitions(edge_dtu_checkpoint_fixture PRIVATE EDGE_SPOOL_ROOT="spool" EDGE_DTU_CONFIG_ROOT="checkpoints")
     add_executable(edge_spool_io_test edge_spool_io_test.c
-        "${EDGENODE_ROOT}/src/edge_spool.c" "${EDGENODE_ROOT}/src/edge_memory.c"
-        "${EDGENODE_ROOT}/src/edge_outbox.c" "${EDGENODE_ROOT}/src/edge_protocol.c"
-        "${EDGENODE_ROOT}/src/log.c")
+        ${EDGENODE_STORAGE_SRCS})
     target_include_directories(edge_spool_io_test PRIVATE "${EDGENODE_ROOT}/src")
     target_link_libraries(edge_spool_io_test PRIVATE edgenode_nanopb edgenode_gateway_crypto)
     target_compile_definitions(edge_spool_io_test PRIVATE EDGE_SPOOL_ROOT="spool-io" EDGE_DTU_CONFIG_ROOT="checkpoints-io")
@@ -440,26 +414,8 @@ if(UNIX)
     add_test(NAME edge_log COMMAND edge_log_test)
 
     set(EDGENODE_ACQUISITION_TEST_SOURCES
-        edge_external_io_stub.c
-        "${EDGENODE_ROOT}/src/edge_sl651.c"
-        "${EDGENODE_ROOT}/src/edge_acquisition.c"
-        "${EDGENODE_ROOT}/src/edge_acquisition_config.c"
-        "${EDGENODE_ROOT}/src/edge_acquisition_report.c"
-        "${EDGENODE_ROOT}/src/edge_acquisition_debug.c"
-        "${EDGENODE_ROOT}/src/edge_acquisition_transport.c"
-        "${EDGENODE_ROOT}/src/edge_acquisition_codec.c"
-        "${EDGENODE_ROOT}/src/edge_acquisition_sl651.c"
-        "${EDGENODE_ROOT}/src/edge_acquisition_extio.c"
-        "${EDGENODE_ROOT}/src/edge_acquisition_serial.c"
-        "${EDGENODE_ROOT}/src/edge_dtu.c"
-        "${EDGENODE_ROOT}/src/edge_industrial.c"
-    "${EDGENODE_ROOT}/src/edge_runtime_config.c"
-    "${EDGENODE_ROOT}/src/edge_derived.c"
-        "${EDGENODE_ROOT}/src/edge_device_runtime.c"
-        "${EDGENODE_ROOT}/src/edge_modbus.c"
-        "${EDGENODE_ROOT}/src/edge_s7.c"
-        "${EDGENODE_ROOT}/src/edge_protocol.c"
-        "${EDGENODE_ROOT}/src/edge_process.c"
+        edge_external_io_stub.c ${EDGENODE_ACQ_SRCS} ${EDGENODE_MODEL_SRCS}
+        "${EDGENODE_ROOT}/src/edge_protocol.c" "${EDGENODE_ROOT}/src/edge_process.c"
         "${EDGENODE_ROOT}/src/log.c")
     add_executable(edge_acquisition_test edge_acquisition_test.c
         ${EDGENODE_ACQUISITION_TEST_SOURCES})
@@ -477,24 +433,20 @@ if(UNIX)
     set_tests_properties(edge_acquisition edge_acquisition_recovery edge_acquisition_external_io
         PROPERTIES RESOURCE_LOCK edge_acquisition_test_logs)
     if(EDGENODE_GATEWAY_NETWORK_TESTS)
-        find_path(GATEWAY_LWS_INCLUDE_DIR libwebsockets.h REQUIRED)
-        find_path(GATEWAY_LWS_CONFIG_INCLUDE_DIR lws_config.h REQUIRED)
         add_executable(edge_modbus_gateway_write_test edge_modbus_gateway_write_test.c
             ${EDGENODE_ACQUISITION_TEST_SOURCES}
-            "${EDGENODE_ROOT}/src/edge_ws.c"
-            "${EDGENODE_ROOT}/src/edge_ws_config.c"
-            "${EDGENODE_ROOT}/src/edge_ws_gateway.c"
-            "${EDGENODE_ROOT}/src/edge_modbus_gateway.c"
+            "${EDGENODE_ROOT}/src/edge_app_acquisition.c" "${EDGENODE_ROOT}/src/edge_gateway.c"
+            ${EDGENODE_GATEWAY_SRCS}
             "${EDGENODE_ROOT}/src/edge_modbus_gateway_transport.c")
         target_compile_options(edge_modbus_gateway_write_test PRIVATE
             -ffunction-sections -fdata-sections -UNDEBUG)
         target_link_options(edge_modbus_gateway_write_test PRIVATE
             -Wl,--gc-sections -Wl,--wrap=accept4 -Wl,--wrap=bind)
         target_compile_definitions(edge_modbus_gateway_write_test PRIVATE
-            EDGE_LOG_ROOT=\"gateway-write-log\" EDGE_LOG_SPACE_PATH=\".\")
+            EDGE_GATEWAY_MAP_PATH="map" EDGE_GATEWAY_CSV_PATH="map.csv"
+            EDGE_LOG_ROOT="gateway-write-log" EDGE_LOG_SPACE_PATH=".")
         target_include_directories(edge_modbus_gateway_write_test PRIVATE
-            "${EDGENODE_ROOT}/src" "${GATEWAY_LIBEV_INCLUDE_DIR}"
-            "${GATEWAY_LWS_INCLUDE_DIR}" "${GATEWAY_LWS_CONFIG_INCLUDE_DIR}")
+            "${EDGENODE_ROOT}/src" "${GATEWAY_LIBEV_INCLUDE_DIR}")
         target_link_libraries(edge_modbus_gateway_write_test PRIVATE
             edgenode_nanopb edgenode_gateway_crypto "${GATEWAY_LIBEV_LIBRARY}" m)
         add_test(NAME edge_modbus_gateway_write COMMAND edge_modbus_gateway_write_test)
@@ -510,7 +462,8 @@ if(NOT MSVC)
 endif()
 add_test(NAME edge_sl651 COMMAND edge_sl651_test)
 
-add_executable(edge_industrial_test edge_industrial_test.c "${EDGENODE_ROOT}/src/edge_industrial.c")
+add_executable(edge_industrial_test edge_industrial_test.c
+    "${EDGENODE_ROOT}/src/edge_industrial.c" "${EDGENODE_ROOT}/src/edge_protocol_catalog.c")
 target_include_directories(edge_industrial_test PRIVATE "${EDGENODE_ROOT}/src")
 target_link_libraries(edge_industrial_test PRIVATE edgenode_nanopb)
 add_test(NAME edge_industrial COMMAND edge_industrial_test)

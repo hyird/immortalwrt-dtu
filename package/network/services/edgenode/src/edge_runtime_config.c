@@ -10,6 +10,7 @@
 #include <pb_decode.h>
 
 #include "edge_protocol.h"
+#include "edge_protocol_catalog.h"
 #include "edge_serial.h"
 #include "edge_util.h"
 
@@ -101,10 +102,7 @@ static bool valid_device(const edge_runtime_config *config,
          value->command_fast_read_interval_sec == 0U) ||
         (value->io_interval_ms != 0U &&
          (value->io_interval_ms < 1000U || value->io_interval_ms > 3600000U)) ||
-        (value->protocol != iot_edge_v1_Protocol_PROTOCOL_MODBUS &&
-         value->protocol != iot_edge_v1_Protocol_PROTOCOL_S7 &&
-         value->protocol != iot_edge_v1_Protocol_PROTOCOL_SL651 &&
-         value->protocol != iot_edge_v1_Protocol_PROTOCOL_EXTERNAL_IO && !edge_industrial_protocol(value->protocol)) || value->sl651_response_mode > 4)
+        !edge_protocol_supported(value->protocol) || value->sl651_response_mode > 4)
         return false;
     const iot_edge_v1_EndpointConfig *endpoint =
         edge_runtime_config_endpoint(config, value->endpoint_id.bytes);

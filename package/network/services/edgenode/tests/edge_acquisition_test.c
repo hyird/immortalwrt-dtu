@@ -18,7 +18,17 @@
 #include <time.h>
 #include <sys/syscall.h>
 
+#include <sys/ioctl.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
+
 #include "edge_acquisition_internal.h"
+#include "edge_acquisition_driver.h"
+#include "edge_acquisition_ipc.h"
+#include "edge_acquisition_wire.h"
+#include "edge_process.h"
+#include "edge_protocol.h"
+#include "edge_util.h"
 
 static bool entropy_unavailable;
 
@@ -3324,7 +3334,58 @@ static void verify_scheduled_fins_heartbeat_handshake(void) {
     edge_acquisition_destroy(acquisition);
 }
 
+static void count_ipc_sample(void *context, const uint8_t platform[16],
+                             const edge_acquisition_sample *sample) {
+    assert(platform[0] == 0x42U && sample && sample->valid);
+    ++*(unsigned *)context;
+}
+
+static void verify_ipc_frame_boundaries(void) {
+    unsigned delivered = 0;
+    edge_acquisition *acquisition = edge_acquisition_create(telemetry, command, &delivered);
+    assert(acquisition);
+    edge_acquisition_set_sample_callback(acquisition, count_ipc_sample);
+    int channel[2];
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, channel) == 0);
+    acquisition->worker_fd = channel[0];
+    edge_acquisition_message frame = {0};
+    const size_t header = acquisition_message_size(0U);
+    acquisition_init_message(&frame, EDGE_ACQUISITION_EVENT_SAMPLE, sizeof(frame.payload.sample));
+    frame.platform_id[0] = 0x42U;
+    frame.payload.sample.valid = true;
+    const size_t size = acquisition_message_size(frame.payload_size);
+    /* Bad envelopes and wrong-direction traffic must not block the next event. */
+    assert(send(channel[1], &frame, header - 1U, 0) == (ssize_t)header - 1);
+    assert(send(channel[1], &frame, size - 1U, 0) == (ssize_t)size - 1);
+    frame.magic = 0U;
+    assert(send(channel[1], &frame, size, 0) == (ssize_t)size);
+    acquisition_init_message(&frame, EDGE_ACQUISITION_CONTROL_GATEWAY, 1U);
+    frame.payload.telemetry[0] = 0U;
+    assert(send(channel[1], &frame, header + 1U, 0) == (ssize_t)header + 1);
+    acquisition_init_message(&frame, EDGE_ACQUISITION_EVENT_SAMPLE, sizeof(frame.payload.sample));
+    frame.platform_id[0] = 0x42U;
+    frame.payload.sample.valid = true;
+    assert(send(channel[1], &frame, size, 0) == (ssize_t)size);
+    assert(edge_acq_ipc_drain_events(acquisition));
+    assert(delivered == 1U && acquisition->gateway_enabled);
+
+    /* The worker rejects invalid controls instead of acting on a prefix. */
+    bool stop = false;
+    assert(send(channel[1], &frame, size, 0) == (ssize_t)size);
+    assert(!edge_acq_ipc_control(acquisition, &stop));
+    acquisition_init_message(&frame, EDGE_ACQUISITION_CONTROL_STOP, 1U);
+    assert(send(channel[1], &frame, header + 1U, 0) == (ssize_t)header + 1);
+    assert(!edge_acq_ipc_control(acquisition, &stop) && !stop);
+    acquisition_init_message(&frame, EDGE_ACQUISITION_CONTROL_STOP, 0U);
+    assert(send(channel[1], &frame, header, 0) == (ssize_t)header);
+    assert(edge_acq_ipc_control(acquisition, &stop) && stop);
+    close_fd(&acquisition->worker_fd);
+    close(channel[1]);
+    edge_acquisition_destroy(acquisition);
+}
+
 static void verify_acquisition_audit_regressions(void) {
+    verify_ipc_frame_boundaries();
     verify_swap_drains_other_platform_writes();
     verify_record_ids_without_entropy();
     verify_stopped_worker_not_renewed_by_dtu();

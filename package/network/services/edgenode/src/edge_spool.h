@@ -26,6 +26,10 @@ bool edge_spool_config_begin(edge_spool *spool, uint64_t revision,
 /* The encoded bytes are copied before returning; scratch is caller-owned. */
 bool edge_spool_config_put(edge_spool *spool, iot_edge_v1_ConfigItem *item,
                            uint8_t *scratch, size_t capacity);
+/* Checks completeness, revision and ordered digest without consuming staging. */
+bool edge_spool_config_valid(const edge_spool *spool, uint64_t revision,
+                             const uint8_t digest[32]);
+/* Persistence failure leaves the candidate staged for retry. */
 bool edge_spool_config_commit(edge_spool *spool, uint64_t revision,
                               const uint8_t digest[32]);
 

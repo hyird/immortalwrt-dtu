@@ -10,7 +10,7 @@
 #include "edge_config.h"
 #include "edge_modem.h"
 #include "edge_process.h"
-#include "edge_ws.h"
+#include "edge_app.h"
 #include "log.h"
 
 static bool reload_requested;
@@ -60,13 +60,6 @@ int main(int argc, char **argv) {
     ev_signal_start(loop, &interrupt);
     ev_signal_start(loop, &reload);
 
-    edge_ws_app *app = calloc(1U, sizeof(*app));
-    if (app == NULL) {
-        syslog(LOG_ERR, "cannot allocate edge runtime");
-        edge_log_local_fault(NULL, NULL, 0U, EDGE_LOCAL_FAULT_CONFIG, 2U);
-        return EXIT_FAILURE;
-    }
-
     int exit_code = EXIT_SUCCESS;
     do {
         reload_requested = false;
@@ -90,7 +83,8 @@ int main(int argc, char **argv) {
                 continue;
             break;
         }
-        if (!edge_ws_app_init(app, loop, &config)) {
+        edge_app *app = edge_app_create(loop, &config);
+        if (!app) {
             syslog(LOG_ERR, "cannot initialize platform sessions");
             edge_log_local_fault(NULL, NULL, 0U, EDGE_LOCAL_FAULT_CONFIG, 4U);
             exit_code = EXIT_FAILURE;
@@ -98,16 +92,14 @@ int main(int argc, char **argv) {
         }
         syslog(LOG_INFO, "starting IMEI %s with %u platform session(s)", config.imei,
                (unsigned)config.platform_count);
-        edge_ws_app_start(app);
+        edge_app_start(app);
         ev_run(loop, 0);
-        edge_ws_app_stop(app);
-        memset(app, 0, sizeof(*app));
+        edge_app_destroy(app);
     } while (reload_requested);
 
     ev_signal_stop(loop, &reload);
     ev_signal_stop(loop, &interrupt);
     ev_signal_stop(loop, &terminate);
-    free(app);
     closelog();
     return exit_code;
 }

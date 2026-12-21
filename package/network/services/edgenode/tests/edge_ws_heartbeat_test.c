@@ -2,11 +2,14 @@
 #undef NDEBUG
 #include <assert.h>
 
-#include "../src/edge_ws_transport.c"
-#include "edge_ws_internal.h"
+#include <stdlib.h>
+#include <string.h>
+#include "edge_ws_transport_internal.h"
+#include "edge_app_internal.h"
+#include "edge_ws_reports.h"
 
 /* Inspect the actual bounded worker queue before the event loop drains it. */
-static void check_report(edge_ws_session *session, uint64_t epoch) {
+static void check_report(edge_session *session, uint64_t epoch) {
     edge_ws_bridge *bridge = session->transport.worker;
     edge_ws_packet *packet = bridge->head;
     assert(packet && !packet->next && bridge->packets == 1U);
@@ -30,7 +33,7 @@ static void check_report(edge_ws_session *session, uint64_t epoch) {
 }
 
 int main(void) {
-    edge_ws_app *app = calloc(1U, sizeof(*app));
+    edge_app *app = calloc(1U, sizeof(*app));
     assert(app);
     const edge_app_config config = {.platform_count = 1U, .platforms = {{.id = {1U}}}};
     app->config = &config;
@@ -39,12 +42,12 @@ int main(void) {
     app->traffic.query_fd = -1;
     app->traffic.platform_count = 1U;
     app->traffic.windows[0].upload = 37U;
-    edge_ws_session *session = &app->sessions[0];
+    edge_session *session = &app->sessions[0];
     session->app = app;
-    session->config = &config.platforms[0];
+    session->platform.config = &config.platforms[0];
     session->websocket_open = true;
     session->vpn.traffic.download = 19U;
-    session->spool.active_config.revision = 42U;
+    session->platform.spool.active_config.revision = 42U;
     edge_ws_bridge bridge = {.loop = app->loop, .polling = true, .connected = true,
                              .limit = EDGE_WS_IPC_MESSAGE_LIMIT};
     session->transport.worker = &bridge;
@@ -58,7 +61,8 @@ int main(void) {
     edge_ws_start_status_reports(session, 900U, true);
     edge_ws_report_transport_writable(session);
     check_report(session, 7U);
-    assert(session->capability_pending && session->capability_force && ev_is_active(&app->capability_timer));
+    assert(session->capability_state == EDGE_CAPABILITY_PENDING &&
+           session->capability_force && ev_is_active(&app->capability_timer));
 
     /* Reconnect with an unacknowledged sample and all worker credit in use. */
     session->session_epoch = 8U;

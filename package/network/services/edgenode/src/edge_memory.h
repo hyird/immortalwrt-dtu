@@ -12,6 +12,7 @@ typedef struct {
     uint8_t *payload;
     size_t payload_size;
     bool present;
+    bool requires_checkpoint;
 } edge_memory_config_item;
 
 typedef struct {
@@ -20,6 +21,8 @@ typedef struct {
     uint32_t item_count;
     uint32_t received_count;
     edge_memory_config_item *items;
+    /* Recomputed whenever a complete set changes, including a replacement. */
+    bool digest_valid;
 } edge_memory_config_set;
 
 typedef struct edge_memory_message {
@@ -52,6 +55,11 @@ bool edge_memory_config_begin(edge_memory_config_set *staging, uint64_t revision
 bool edge_memory_config_put(edge_memory_config_set *staging, uint64_t revision,
                             uint32_t index, const uint8_t digest[32],
                             const uint8_t *payload, size_t payload_size);
+/* Transfers the payload of a verified item into an in-range slot. */
+void edge_memory_config_install(edge_memory_config_set *staging, uint32_t index,
+                                edge_memory_config_item item);
+bool edge_memory_config_valid(const edge_memory_config_set *staging,
+                              uint64_t revision, const uint8_t digest[32]);
 bool edge_memory_config_commit(edge_memory_config_set *active,
                                edge_memory_config_set *staging,
                                uint64_t revision, const uint8_t digest[32]);

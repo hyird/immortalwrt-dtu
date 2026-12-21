@@ -5,6 +5,8 @@ Usage (root, qemu-user-binfmt installed):
   unshare --mount --net --fork python3 edge_platform_e2e.py ROOTFS OUTPUT
 ROOTFS must be a disposable copy of an unpacked final firmware root filesystem.
 """
+import ctypes
+import errno
 import json
 import os
 import re
@@ -224,6 +226,22 @@ def wait_for(predicate, label, timeout=25, check=lambda: None):
     raise AssertionError(f"timeout: {label}")
 
 
+def unmount_devpts(path):
+    # Closing the master sends SIGHUP asynchronously. The shell may hold the
+    # slave briefly after the daemon exits; a leaked PTY must still fail.
+    umount = ctypes.CDLL(None, use_errno=True).umount
+
+    def released():
+        if umount(os.fsencode(path)) == 0:
+            return True
+        error = ctypes.get_errno()
+        if error != errno.EBUSY:
+            raise OSError(error, os.strerror(error), path)
+        return False
+
+    wait_for(released, "terminal slaves released", timeout=3)
+
+
 def worker_for_port(parent, port):
     inodes = set()
     for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
@@ -397,7 +415,10 @@ def main():
         if logger:
             logger.close()
         for path in reversed(mounted):
-            subprocess.run(["umount", str(path)], check=True)
+            if path == root / "dev/pts":
+                unmount_devpts(path)
+            else:
+                subprocess.run(["umount", str(path)], check=True)
         (output / "e2e.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
 

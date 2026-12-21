@@ -534,21 +534,43 @@ bool edge_vpn_collect_capability(edge_vpn_session *session, iot_edge_v1_VpnCapab
     return true;
 }
 
-bool edge_vpn_apply(edge_vpn_session *session, const iot_edge_v1_VpnConfigRequest *request, char *error, size_t error_size) {
-    if (!session || !request || request->request_id.size != 16U || !request->config_version) { set_error(error, error_size, "invalid VPN request identity or version"); return false; }
-    if (request->config_version < session->applied_version) { set_error(error, error_size, "stale VPN configuration version"); return false; }
-    if (request->config_version == session->applied_version && request->enabled == session->enabled) return true;
-    if (!request->enabled) { edge_vpn_shutdown(session); session->applied_version = request->config_version; return true; }
+edge_vpn_result edge_vpn_apply(edge_vpn_session *session,
+                               const iot_edge_v1_VpnConfigRequest *request,
+                               char *error, size_t error_size) {
+    if (!session || !request || request->request_id.size != 16U || !request->config_version) {
+        set_error(error, error_size, "invalid VPN request identity or version");
+        return EDGE_VPN_FAILED;
+    }
+    if (request->config_version < session->applied_version) {
+        set_error(error, error_size, "stale VPN configuration version");
+        return EDGE_VPN_STALE;
+    }
+    if (request->config_version == session->applied_version && request->enabled == session->enabled)
+        return EDGE_VPN_APPLIED;
+    if (!request->enabled) {
+        edge_vpn_shutdown(session);
+        session->applied_version = request->config_version;
+        return EDGE_VPN_APPLIED;
+    }
     char rules[8192], private_hex[65], private_key[45], endpoint_host[256], endpoint_port[6], endpoint[272]; uint8_t public_key[32];
     if (!edge_vpn_plan_rules(&session->plan, request, rules, sizeof(rules), error, error_size) ||
         !base64_decode_key(request->hub_public_key, public_key) ||
-        !split_endpoint(request->hub_endpoint, request->hub_listen_port, endpoint_host, endpoint_port)) { set_error(error, error_size, "invalid VPN network configuration"); return false; }
+        !split_endpoint(request->hub_endpoint, request->hub_listen_port, endpoint_host, endpoint_port)) {
+        set_error(error, error_size, "invalid VPN network configuration");
+        return EDGE_VPN_FAILED;
+    }
     if (!load_or_create_private_key(session->plan.key_path, private_hex) || !private_key_base64(private_hex, private_key) ||
-        (mkdir(EDGE_RUNTIME_DIR, 0755) != 0 && errno != EEXIST)) { set_error(error, error_size, "cannot load platform VPN key"); return false; }
+        (mkdir(EDGE_RUNTIME_DIR, 0755) != 0 && errno != EEXIST)) {
+        set_error(error, error_size, "cannot load platform VPN key");
+        return EDGE_VPN_FAILED;
+    }
     snprintf(endpoint, sizeof(endpoint), strchr(endpoint_host, ':') ? "[%s]:%s" : "%s:%s", endpoint_host, endpoint_port);
     edge_vpn_shutdown(session);
     char secret[] = EDGE_RUNTIME_DIR "/vpn-private.XXXXXX"; const int key_file = mkstemp(secret);
-    if (key_file < 0) { set_error(error, error_size, "cannot stage platform VPN key"); return false; }
+    if (key_file < 0) {
+        set_error(error, error_size, "cannot stage platform VPN key");
+        return EDGE_VPN_FAILED;
+    }
     bool success = write_all(key_file, private_key, strlen(private_key)); close(key_file);
     char peer_link[16]; safe_copy(peer_link, sizeof(peer_link), session->plan.host_link); peer_link[strlen(peer_link) - 1U] = 'p';
     const char *const namespace_add[] = {"ip", "netns", "add", session->plan.namespace_name, NULL};
@@ -606,10 +628,16 @@ bool edge_vpn_apply(edge_vpn_session *session, const iot_edge_v1_VpnConfigReques
               firewall_resource(session, true) &&
               run_ip_batch(session->plan.namespace_name, ns_route_batch) &&
               run_namespace(session, forwarding, -1) == 0;
-    if (!success) { edge_vpn_shutdown(session); set_error(error, error_size, "cannot apply platform-isolated VPN"); return false; }
-    session->enabled = true; session->applied_version = request->config_version; session->traffic.primed = false;
+    if (!success) {
+        edge_vpn_shutdown(session);
+        set_error(error, error_size, "cannot apply platform-isolated VPN");
+        return EDGE_VPN_FAILED;
+    }
+    session->enabled = true;
+    session->applied_version = request->config_version;
+    session->traffic.primed = false;
     (void)collect_transfer(session);
-    return true;
+    return EDGE_VPN_APPLIED;
 }
 
 void edge_vpn_shutdown(edge_vpn_session *session) {

@@ -4,7 +4,6 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <ev.h>
-#include <libwebsockets.h>
 
 typedef struct edge_ws_bridge edge_ws_bridge;
 typedef struct {

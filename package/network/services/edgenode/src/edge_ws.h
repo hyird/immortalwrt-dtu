@@ -1,33 +1,21 @@
 #pragma once
 
-#include <stdbool.h>
+#include "edge_app.h"
+#include "edge_device_runtime.h"
+#include "edge_platform.h"
+#include "edge_report.h"
+#include "edge_retry.h"
+#include "edge_vpn.h"
+#include "edge_ws_transport.h"
 #include <sys/types.h>
 
-#include <ev.h>
-#include "edge_ws_transport.h"
-
-#include "edge_config.h"
-#include "edge_acquisition.h"
-#include "edge_device_runtime.h"
-#include "edge_protocol.h"
-#include "edge_retry.h"
-#include "edge_report.h"
-#include "edge_traffic.h"
-#include "edge_runtime_config.h"
-#include "edge_spool.h"
-#include "edge_vpn.h"
-#include "edge_network.h"
-
-typedef struct edge_ws_app edge_ws_app;
-typedef struct edge_ws_session edge_ws_session;
-typedef struct edge_ws_vpn_worker edge_ws_vpn_worker;
-typedef struct edge_ws_network_job edge_ws_network_job;
+typedef struct edge_session edge_session;
 
 typedef struct {
     struct ev_io io;
     struct ev_timer timer;
     struct ev_child child;
-    void (*on_writable)(edge_ws_session *session);
+    void (*on_writable)(edge_session *session);
     uint8_t id[16];
     uint8_t output[4096];
     size_t output_size;
@@ -72,10 +60,16 @@ typedef struct {
     uint8_t request_id[16];
 } edge_ws_network_probe_state;
 
-struct edge_ws_session {
+typedef enum {
+    EDGE_CAPABILITY_IDLE,
+    EDGE_CAPABILITY_PENDING,
+    EDGE_CAPABILITY_BLOCKED,
+} edge_capability_state;
+
+struct edge_session {
     /* Core connection, identity, and transport state */
-    edge_ws_app *app;
-    const edge_platform_config *config;
+    edge_app *app;
+    edge_platform platform;
     edge_ws_transport transport;
     struct ev_timer reconnect_timer;
     struct ev_timer liveness_timer;
@@ -98,10 +92,6 @@ struct edge_ws_session {
     bool external_io;
     bool node_io;
 
-    /* Per-platform spool and active runtime configuration */
-    edge_spool spool;
-    edge_runtime_config runtime_config;
-
     /* VPN, capability, and firmware state */
     edge_vpn_session vpn;
     iot_edge_v1_VpnCapabilities vpn_capability;
@@ -109,7 +99,8 @@ struct edge_ws_session {
     edge_report_snapshot capability_snapshot;
     edge_report_snapshot device_snapshot;
     bool capability_config_retry_done;
-    bool capability_pending, capability_force, capability_blocked;
+    edge_capability_state capability_state;
+    bool capability_force;
     uint8_t firmware_request_id[16];
     uint64_t firmware_total_bytes;
     bool firmware_operation_active;
@@ -123,47 +114,7 @@ struct edge_ws_session {
     edge_ws_network_probe_state network_probe;
 };
 
-typedef struct edge_modbus_gateway edge_modbus_gateway;
-typedef struct edge_modbus_gateway_server edge_modbus_gateway_server;
-
-typedef struct {
-    bool active;
-    bool external_io;
-    uint8_t command_id[16], platform_id[16], device_id[16];
-} edge_ws_gateway_command;
-
-struct edge_ws_app {
-    struct ev_loop *loop;
-    const edge_app_config *config;
-    edge_app_config config_storage;
-    struct ev_timer acquisition_timer;
-    struct ev_timer status_timer;
-    struct ev_timer capability_timer;
-    uint64_t capability_deadline_ms;
-    unsigned capability_retry_sec;
-    struct ev_io acquisition_io;
-    struct ev_io traffic_io;
-    edge_traffic traffic;
-    edge_acquisition *acquisition;
-    edge_ws_vpn_worker *vpn_worker;
-    edge_ws_network_job *network_job;
-    edge_modbus_gateway *gateway;
-    edge_modbus_gateway_server *gateway_server;
-    edge_network_watch *network_watch;
-    bool gateway_network_available;
-    char gateway_device[33], gateway_error[257];
-    edge_ws_gateway_command gateway_commands[8];
-    edge_ws_session sessions[EDGE_MAX_PLATFORMS];
-    /* Dedicated heap-backed scratch buffers avoid large stack frames and
-     * prevent re-entrant overwrites between inbound, outbound, and outbox paths. */
-    iot_edge_v1_Envelope inbound_envelope;
-    iot_edge_v1_Envelope envelope;
-    iot_edge_v1_Envelope outbox_envelope;
-    iot_edge_v1_CapabilityReport capability_scratch;
-    uint8_t wire[EDGENODE_MAX_WS_MESSAGE];
-};
-
-bool edge_ws_app_init(edge_ws_app *app, struct ev_loop *loop,
-                      const edge_app_config *config);
-void edge_ws_app_start(edge_ws_app *app);
-void edge_ws_app_stop(edge_ws_app *app);
+bool edge_ws_init(edge_session *session, edge_app *app, size_t index);
+void edge_ws_start(edge_session *session);
+void edge_ws_stop(edge_session *session);
+void edge_ws_wake(edge_session *session, uint64_t now_ms);

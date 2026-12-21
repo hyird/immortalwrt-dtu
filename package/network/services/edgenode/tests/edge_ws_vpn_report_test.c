@@ -1,20 +1,29 @@
 #undef NDEBUG
 #include <assert.h>
 #include <time.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "edge_app_internal.h"
+#include "edge_ws_reports.h"
+#include "edge_ws_system.h"
+#include "edge_network.h"
+#include "edge_capability.h"
+#include "log.h"
 
 static unsigned elapsed_ms;
-static int fixture_clock_gettime(clockid_t clock, struct timespec *value) {
+int __real_clock_gettime(clockid_t clock, struct timespec *value);
+int __wrap_clock_gettime(clockid_t clock, struct timespec *value) {
     if (clock != CLOCK_MONOTONIC)
-        return clock_gettime(clock, value);
+        return __real_clock_gettime(clock, value);
     value->tv_sec = elapsed_ms / 1000U;
     value->tv_nsec = (long)(elapsed_ms % 1000U) * 1000000L;
     return 0;
 }
-#define clock_gettime fixture_clock_gettime
-#include "../src/edge_ws_report.c"
-#undef clock_gettime
 
-static edge_ws_app *application;
+static edge_app *application;
 static bool blocked, network_ready, transaction_pending, link_up;
 static unsigned collected, delivered[2];
 static bool seen_up[2], seen_vpn[2];
@@ -52,6 +61,14 @@ bool edge_ws_transport_send(edge_ws_transport *transport, const void *data, size
     assert(incoming.which_payload == iot_edge_v1_Envelope_capability_report_tag);
     const iot_edge_v1_CapabilityReport *report = &incoming.payload.capability_report;
     assert(report->interfaces_count == 1U && !strcmp(report->interfaces[0].name, "eth0.2"));
+    const iot_edge_v1_Protocol supported[] = {
+        iot_edge_v1_Protocol_PROTOCOL_MODBUS, iot_edge_v1_Protocol_PROTOCOL_S7,
+        iot_edge_v1_Protocol_PROTOCOL_SL651, iot_edge_v1_Protocol_PROTOCOL_MC,
+        iot_edge_v1_Protocol_PROTOCOL_FINS, iot_edge_v1_Protocol_PROTOCOL_DLT645,
+        iot_edge_v1_Protocol_PROTOCOL_EXTERNAL_IO,
+    };
+    assert(report->supported_protocols_count == sizeof(supported) / sizeof(supported[0]));
+    assert(!memcmp(report->supported_protocols, supported, sizeof(supported)));
     ++delivered[slot];
     seen_up[slot] = report->interfaces[0].up;
     seen_vpn[slot] = report->has_vpn;
@@ -77,9 +94,9 @@ const edge_external_io_snapshot *edge_acquisition_io_capability(const edge_acqui
 }
 bool edge_network_pending(void) { return transaction_pending; }
 bool edge_firmware_active(void) { return false; }
-bool edge_ws_vpn_mutating(const edge_ws_app *app) { (void)app; return false; }
-void edge_ws_gateway_network_changed(void *context, bool available) {
-    assert(context == application && available == application->gateway_network_available);
+bool edge_ws_vpn_mutating(const edge_app *app) { (void)app; return false; }
+void edge_gateway_network_changed(void *context, bool available) {
+    assert(context == application && available == application->gateway.network_available);
 }
 bool edge_network_start(const iot_edge_v1_NetworkConfigRequest *request,
                         const char *protected_name, const uint8_t owner[16],
@@ -94,7 +111,7 @@ bool edge_network_take_rollback(uint8_t owner[16], uint8_t id[16], bool *success
     if (!rollback_ready)
         return false;
     rollback_ready = false;
-    memcpy(owner, application->sessions[0].config->id, 16);
+    memcpy(owner, application->sessions[0].platform.config->id, 16);
     memcpy(id, change_id, 16);
     *success = true;
     return true;
@@ -115,7 +132,7 @@ void edge_log_write(const char *level, const char *source, const char *message, 
 static void expect_delivered(unsigned first, unsigned second) {
     assert(delivered[0] == first && delivered[1] == second);
 }
-static void complete_change(edge_ws_app *app, bool activated) {
+static void complete_change(edge_app *app, bool activated) {
     const edge_network_job_reply reply = {.activated = activated};
     assert(send(notify_fd, &reply, sizeof(reply), MSG_NOSIGNAL) == sizeof(reply));
     close(notify_fd);
@@ -123,8 +140,8 @@ static void complete_change(edge_ws_app *app, bool activated) {
     assert(!app->network_job);
 }
 
-static void network_job_checks(edge_ws_app *app) {
-    edge_ws_session *owner = &app->sessions[0];
+static void network_job_checks(edge_app *app) {
+    edge_session *owner = &app->sessions[0];
     iot_edge_v1_NetworkConfigRequest request = iot_edge_v1_NetworkConfigRequest_init_zero;
     request.request_id.size = 16;
     memcpy(request.request_id.bytes, change_id, 16);
@@ -161,7 +178,7 @@ static void network_job_checks(edge_ws_app *app) {
 }
 
 int main(void) {
-    edge_ws_app *app = calloc(1, sizeof(*app));
+    edge_app *app = calloc(1, sizeof(*app));
     assert(app);
     application = app;
     edge_app_config config = {.platform_count = 2};
@@ -171,9 +188,9 @@ int main(void) {
     edge_ws_reports_init(app);
     for (size_t i = 0; i < 2; ++i) {
         config.platforms[i].id[0] = (uint8_t)(i + 1);
-        edge_ws_session *session = &app->sessions[i];
+        edge_session *session = &app->sessions[i];
         session->app = app;
-        session->config = &config.platforms[i];
+        session->platform.config = &config.platforms[i];
         session->websocket_open = session->enrolled = true;
         edge_ws_queue_capability_report(session, true);
     }
@@ -222,7 +239,7 @@ int main(void) {
     assert(collected == before_credit + 2U);
     expect_delivered(2, 2); /* identical payloads do not send */
 
-    edge_ws_session *first = &app->sessions[0];
+    edge_session *first = &app->sessions[0];
     first->vpn_capability_ready = true;
     strcpy(first->vpn_capability.public_key, "platform-key");
     edge_ws_vpn_capability_ready(first);
@@ -230,7 +247,7 @@ int main(void) {
     expect_delivered(3, 2);
     assert(seen_vpn[0] && !seen_vpn[1]);
 
-    edge_ws_session *second = &app->sessions[1];
+    edge_session *second = &app->sessions[1];
     second->enrolled = second->websocket_open = false;
     edge_ws_clear_report_snapshots(second);
     link_up = false;

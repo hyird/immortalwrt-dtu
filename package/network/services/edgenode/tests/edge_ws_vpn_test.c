@@ -83,23 +83,21 @@ static void fixture_shutdown(edge_vpn_session *session) {
     session->enabled = false;
     session->traffic.primed = false;
 }
-static bool fixture_apply(edge_vpn_session *session,
+static edge_vpn_result fixture_apply(edge_vpn_session *session,
                            const iot_edge_v1_VpnConfigRequest *request,
                            char *error, size_t capacity) {
-    if (request->config_version < session->applied_version) {
-        set_error(error, capacity, "stale VPN configuration version");
-        return false;
-    }
+    if (request->config_version < session->applied_version)
+        return edge_vpn_apply(session, request, error, capacity);
     const char *command = request->config_version == 2 ?
         "echo started > blocked; sleep 1; touch escaped" : "sleep .25";
     const char *const argv[] = {"sh", "-c", command, NULL};
     if (vpn_run(argv, -1, -1, 10000U) != 0)
-        return false;
+        return EDGE_VPN_FAILED;
     session->enabled = request->enabled;
     session->applied_version = request->config_version;
     session->traffic.upload += 10;
     session->traffic.download += 20;
-    return true;
+    return EDGE_VPN_APPLIED;
 }
 #define EDGE_VPN_JOB_LOCK "vpn-job.lock"
 #define EDGE_VPN_JOB_DIRECTORY "."
@@ -117,28 +115,28 @@ static bool fixture_apply(edge_vpn_session *session,
 #undef edge_vpn_shutdown
 #undef edge_vpn_apply
 
-static edge_ws_app *fixture_app;
+static edge_app *fixture_app;
 static unsigned completed[2], timed_out, rejected, ticks;
 static bool ack_during_job;
-void edge_ws_vpn_completed(edge_ws_session *session,
+void edge_ws_vpn_completed(edge_session *session,
                            const iot_edge_v1_VpnConfigRequest *request,
-                           bool success, const char *error) {
+                           edge_vpn_result result, const char *error) {
     size_t slot = (size_t)(session - session->app->sessions);
-    if (!success && slot == 0) {
-        assert(request->config_version == 2 && strstr(error, "timed out or exited"));
+    if (result != EDGE_VPN_APPLIED && slot == 0) {
+        assert(result == EDGE_VPN_FAILED && request->config_version == 2 && strstr(error, "timed out or exited"));
         ++timed_out;
-    } else if (!success) {
-        assert(request->config_version == 1 && strstr(error, "stale"));
+    } else if (result != EDGE_VPN_APPLIED) {
+        assert(result == EDGE_VPN_STALE && request->config_version == 1 && strstr(error, "stale"));
         ++rejected;
     }
     ++completed[slot];
 }
-void edge_ws_vpn_capability_ready(edge_ws_session *session) {
+void edge_ws_vpn_capability_ready(edge_session *session) {
     assert(session->vpn_capability.supports_vpn);
 }
 static void business_tick(struct ev_loop *loop, ev_timer *timer, int events) {
     (void)loop; (void)events;
-    edge_ws_app *app = timer->data;
+    edge_app *app = timer->data;
     ++ticks;
     edge_ws_vpn_worker *worker = app->vpn_worker;
     if (!worker || worker->pid <= 0 || worker->job != VPN_APPLY)
@@ -239,7 +237,7 @@ int main(void) {
     assert(original >= 0 && chdir(directory) == 0);
     test_key_publication();
 
-    edge_ws_app *app = calloc(1, sizeof(*app));
+    edge_app *app = calloc(1, sizeof(*app));
     assert(app);
     fixture_app = app;
     edge_app_config config = {.platform_count = 2};

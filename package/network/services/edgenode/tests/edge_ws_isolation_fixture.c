@@ -1,19 +1,22 @@
-/* Include the transport to inject a blocked synchronous connect and inspect
- * worker lifetime without exposing test controls in the production API. */
+#include "edge_ws_transport_internal.h"
 #undef NDEBUG
 #include <assert.h>
 #include <fcntl.h>
 #include <libwebsockets.h>
-static struct lws *fixture_connect(const struct lws_client_connect_info *info);
-#define lws_client_connect_via_info fixture_connect
-#include "../src/edge_ws_transport.c"
-#undef lws_client_connect_via_info
+#include <errno.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
-
-static struct lws *fixture_connect(const struct lws_client_connect_info *info) {
+struct lws *__real_lws_client_connect_via_info(const struct lws_client_connect_info *info);
+struct lws *__wrap_lws_client_connect_via_info(const struct lws_client_connect_info *info) {
     if (!strcmp(info->address, "stall.invalid"))
         for (;;) pause();
-    return lws_client_connect_via_info(info);
+    return __real_lws_client_connect_via_info(info);
 }
 
 typedef struct {

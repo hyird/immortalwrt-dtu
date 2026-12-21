@@ -1,6 +1,12 @@
 #include "edge_ws_internal.h"
+#include "edge_ws_system.h"
+#include "edge_terminal.h"
+#include "edge_util.h"
+#include <string.h>
 
-void edge_ws_reset_terminal_flow(edge_ws_session *session) {
+#define EDGE_TERMINAL_ACK_TIMEOUT_MS 15000U
+
+void edge_ws_reset_terminal_flow(edge_session *session) {
     edge_ws_terminal_state *term = &session->terminal;
     ev_io_stop(session->app->loop, &term->io);
     ev_timer_stop(session->app->loop, &term->timer);
@@ -18,7 +24,7 @@ void edge_ws_reset_terminal_flow(edge_ws_session *session) {
     term->on_writable = NULL;
 }
 
-static bool send_terminal_opened(edge_ws_session *session,
+static bool send_terminal_opened(edge_session *session,
                                  const uint8_t terminal_id[16]) {
     iot_edge_v1_Envelope *output = &session->app->envelope;
     if (!edge_ws_init_envelope(session, output))
@@ -31,7 +37,7 @@ static bool send_terminal_opened(edge_ws_session *session,
            edge_ws_send_envelope(session, output);
 }
 
-static void send_terminal_close(edge_ws_session *session, const uint8_t terminal_id[16],
+static void send_terminal_close(edge_session *session, const uint8_t terminal_id[16],
                                 int32_t exit_code, const char *reason) {
     iot_edge_v1_Envelope *output = &session->app->envelope;
     if (!edge_ws_init_envelope(session, output))
@@ -46,7 +52,7 @@ static void send_terminal_close(edge_ws_session *session, const uint8_t terminal
     edge_ws_send_envelope(session, output);
 }
 
-static void stage_terminal_input_ack(edge_ws_session *session, uint64_t sequence) {
+static void stage_terminal_input_ack(edge_session *session, uint64_t sequence) {
     if (!sequence)
         return;
     edge_ws_terminal_state *term = &session->terminal;
@@ -63,7 +69,7 @@ static void stage_terminal_input_ack(edge_ws_session *session, uint64_t sequence
         term->input_ack_sequence = 0U;
 }
 
-static bool send_terminal_output(edge_ws_session *session) {
+static bool send_terminal_output(edge_session *session) {
     edge_ws_terminal_state *term = &session->terminal;
     iot_edge_v1_Envelope *output = &session->app->envelope;
     if (!edge_ws_init_envelope(session, output))
@@ -84,7 +90,7 @@ static bool send_terminal_output(edge_ws_session *session) {
 /* Event-driven PTY I/O: subscribe only to readable output when no frame is
  * awaiting ACK, and writable PTY input only while input bytes are buffered.
  * The timer runs solely for the 15 s output-ACK deadline (or transport retry). */
-static void terminal_sync_watchers(edge_ws_session *session) {
+static void terminal_sync_watchers(edge_session *session) {
     edge_ws_terminal_state *term = &session->terminal;
     const int fd = edge_terminal_fd(term->id);
     int events = term->output_size ? 0 : EV_READ;
@@ -125,14 +131,14 @@ static void terminal_sync_watchers(edge_ws_session *session) {
 
 static void terminal_child(struct ev_loop *loop, struct ev_child *watcher, int events) {
     (void)events;
-    edge_ws_session *session = watcher->data;
+    edge_session *session = watcher->data;
     if (!edge_terminal_child_exited(session->terminal.id, watcher->rpid, watcher->rstatus))
         return;
     ev_child_stop(loop, watcher);
     terminal_sync_watchers(session);
 }
 
-static void terminal_transport_writable(edge_ws_session *session) {
+static void terminal_transport_writable(edge_session *session) {
     edge_ws_terminal_state *term = &session->terminal;
     stage_terminal_input_ack(session, term->input_ack_sequence);
     if (term->output_size && !term->output_sent)
@@ -140,12 +146,12 @@ static void terminal_transport_writable(edge_ws_session *session) {
     terminal_sync_watchers(session);
 }
 
-static void edge_ws_fail_terminal(edge_ws_session *session, const char *reason) {
+static void edge_ws_fail_terminal(edge_session *session, const char *reason) {
     edge_ws_reset_terminal_flow(session);
     send_terminal_close(session, session->terminal.id, -1, reason);
 }
 
-void edge_ws_handle_terminal_open(edge_ws_session *session,
+void edge_ws_handle_terminal_open(edge_session *session,
                                   const iot_edge_v1_TerminalOpen *request) {
     edge_ws_terminal_state *term = &session->terminal;
     uint8_t terminal_id[16] = {0};
@@ -175,7 +181,7 @@ void edge_ws_handle_terminal_open(edge_ws_session *session,
     terminal_sync_watchers(session);
 }
 
-void edge_ws_handle_terminal_data(edge_ws_session *session,
+void edge_ws_handle_terminal_data(edge_session *session,
                                   const iot_edge_v1_TerminalData *data) {
     edge_ws_terminal_state *term = &session->terminal;
     if (!term->open || !ev_is_active(&term->child))
@@ -197,7 +203,7 @@ void edge_ws_handle_terminal_data(edge_ws_session *session,
     terminal_sync_watchers(session);
 }
 
-void edge_ws_handle_terminal_data_ack(edge_ws_session *session,
+void edge_ws_handle_terminal_data_ack(edge_session *session,
                                       const iot_edge_v1_TerminalDataAck *ack) {
     edge_ws_terminal_state *term = &session->terminal;
     if (!term->open)
@@ -215,7 +221,7 @@ void edge_ws_handle_terminal_data_ack(edge_ws_session *session,
     }
 }
 
-void edge_ws_handle_terminal_resize(edge_ws_session *session,
+void edge_ws_handle_terminal_resize(edge_session *session,
                                     const iot_edge_v1_TerminalResize *resize) {
     edge_ws_terminal_state *term = &session->terminal;
     if (!term->open || !ev_is_active(&term->child))
@@ -227,7 +233,7 @@ void edge_ws_handle_terminal_resize(edge_ws_session *session,
         edge_ws_fail_terminal(session, "terminal resize failed");
 }
 
-void edge_ws_handle_terminal_close(edge_ws_session *session,
+void edge_ws_handle_terminal_close(edge_session *session,
                                    const iot_edge_v1_TerminalClose *close_msg) {
     edge_ws_terminal_state *term = &session->terminal;
     if (!term->open)
@@ -243,7 +249,7 @@ void edge_ws_handle_terminal_close(edge_ws_session *session,
 static void edge_ws_terminal_io(struct ev_loop *loop, struct ev_io *watcher,
                          int events) {
     (void)loop;
-    edge_ws_session *session = watcher->data;
+    edge_session *session = watcher->data;
     edge_ws_terminal_state *term = &session->terminal;
     if (!term->open)
         return;
@@ -289,7 +295,7 @@ static void edge_ws_terminal_timer(struct ev_loop *loop, struct ev_timer *timer,
                             int events) {
     (void)loop;
     (void)events;
-    edge_ws_session *session = timer->data;
+    edge_session *session = timer->data;
     edge_ws_terminal_state *term = &session->terminal;
     if (!term->open)
         return;
@@ -301,7 +307,7 @@ static void edge_ws_terminal_timer(struct ev_loop *loop, struct ev_timer *timer,
     terminal_transport_writable(session);
 }
 
-void edge_ws_terminal_init(edge_ws_session *session) {
+void edge_ws_terminal_init(edge_session *session) {
     ev_io_init(&session->terminal.io, edge_ws_terminal_io, 0, EV_READ);
     session->terminal.io.data = session;
     ev_timer_init(&session->terminal.timer, edge_ws_terminal_timer, 0.0, 0.0);
