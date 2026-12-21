@@ -1,12 +1,34 @@
 #define _GNU_SOURCE
 #undef NDEBUG
 #include <assert.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/random.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+
+#include "edge_app_internal.h"
+#include "edge_firmware.h"
+#include "edge_network.h"
+#include "edge_process.h"
+#include "edge_util.h"
+#include "edge_vpn_internal.h"
+#include "edge_ws_system.h"
+
+ssize_t __real_getrandom(void *output, size_t size, unsigned flags);
+ssize_t __real_write(int fd, const void *data, size_t size);
+int __real_clock_gettime(clockid_t clock, struct timespec *value);
+void __real_edge_process_close_inherited_fds(int keep_fd);
+edge_vpn_result __real_edge_vpn_apply(edge_vpn_session *session,
+                                      const iot_edge_v1_VpnConfigRequest *request,
+                                      char *error, size_t capacity);
 
 static bool entropy_unavailable;
 static bool interrupt_key_write, compete_for_key;
@@ -14,7 +36,7 @@ static const char competing_key[] =
     "080102030405060708090a0b0c0d0e0f"
     "101112131415161718191a1b1c1d1e40";
 
-static ssize_t fixture_random(void *output, size_t size, unsigned flags) {
+ssize_t __wrap_getrandom(void *output, size_t size, unsigned flags) {
     if (entropy_unavailable) {
         /* A blocking caller would stall the consumer rather than fail safely. */
         if (!(flags & GRND_NONBLOCK))
@@ -22,39 +44,39 @@ static ssize_t fixture_random(void *output, size_t size, unsigned flags) {
         errno = EAGAIN;
         return -1;
     }
-    return getrandom(output, size, flags);
+    return __real_getrandom(output, size, flags);
 }
 
-static ssize_t fixture_key_write(int fd, const void *data, size_t size) {
+ssize_t __wrap_write(int fd, const void *data, size_t size) {
     if (interrupt_key_write) {
-        assert(write(fd, data, 1) == 1);
+        assert(__real_write(fd, data, 1) == 1);
         _exit(75);
     }
     if (compete_for_key) {
         int winner = open("competing.key", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
         assert(winner >= 0);
-        assert(write(winner, competing_key, sizeof(competing_key) - 1U) ==
+        assert(__real_write(winner, competing_key, sizeof(competing_key) - 1U) ==
                (ssize_t)(sizeof(competing_key) - 1U));
         assert(close(winner) == 0);
         compete_for_key = false;
     }
-    return write(fd, data, size);
+    return __real_write(fd, data, size);
 }
-#define getrandom fixture_random
-#define write fixture_key_write
-#define EDGE_VPN_KEY_DIRECTORY "."
-#include "../src/edge_vpn.c"
-#undef getrandom
-#undef write
-#undef safe_copy
-#undef bytes_to_hex
+
+static time_t elapsed_seconds;
+int __wrap_clock_gettime(clockid_t clock, struct timespec *value) {
+    int result = __real_clock_gettime(clock, value);
+    if (result == 0 && clock == CLOCK_MONOTONIC)
+        value->tv_sec += elapsed_seconds;
+    return result;
+}
 
 static bool delay_cleanup, require_cleanup;
 static bool network_pending, firmware_pending;
 bool edge_network_pending(void) { return network_pending; }
 bool edge_firmware_active(void) { return firmware_pending; }
 bool edge_firmware_lock_active(void) { return firmware_pending; }
-static bool fixture_recover(void) {
+bool __wrap_edge_vpn_recover_resources(void) {
     const char *path = delay_cleanup ? "cleanup-finished" :
         require_cleanup && access("cleanup-finished", F_OK) != 0 ? "too-early" : NULL;
     if (path) {
@@ -64,56 +86,45 @@ static bool fixture_recover(void) {
     }
     return true;
 }
-static void fixture_close_fds(int keep_fd) {
-    edge_process_close_inherited_fds(keep_fd);
+void __wrap_edge_process_close_inherited_fds(int keep_fd) {
+    __real_edge_process_close_inherited_fds(keep_fd);
     if (delay_cleanup)
         usleep(400000U); /* Old cleanup has not acquired the mutation lock yet. */
 }
-static bool fixture_capability(edge_vpn_session *session, iot_edge_v1_VpnCapabilities *capability) {
+bool __wrap_edge_vpn_collect_capability(edge_vpn_session *session,
+                                        iot_edge_v1_VpnCapabilities *capability) {
     (void)session;
     capability->supports_vpn = true;
     strcpy(capability->public_key, "cached-key");
     return true;
 }
-static bool fixture_refresh(edge_vpn_session *session) {
+bool __wrap_edge_vpn_refresh(edge_vpn_session *session) {
     session->traffic.upload += 3;
     return true;
 }
-static void fixture_shutdown(edge_vpn_session *session) {
+void __wrap_edge_vpn_shutdown(edge_vpn_session *session) {
     session->enabled = false;
     session->traffic.primed = false;
 }
-static edge_vpn_result fixture_apply(edge_vpn_session *session,
-                           const iot_edge_v1_VpnConfigRequest *request,
-                           char *error, size_t capacity) {
+edge_vpn_result __wrap_edge_vpn_apply(edge_vpn_session *session,
+                                      const iot_edge_v1_VpnConfigRequest *request,
+                                      char *error, size_t capacity) {
     if (request->config_version < session->applied_version)
-        return edge_vpn_apply(session, request, error, capacity);
-    const char *command = request->config_version == 2 ?
-        "echo started > blocked; sleep 1; touch escaped" : "sleep .25";
+        return __real_edge_vpn_apply(session, request, error, capacity);
+    const bool blocked = request->config_version == 2;
+    const char *command = blocked ?
+        "echo started > blocked; sleep 1; touch escaped" : ": > applying; sleep .25";
     const char *const argv[] = {"sh", "-c", command, NULL};
-    if (vpn_run(argv, -1, -1, 10000U) != 0)
+    if (edge_vpn_run_command(argv, -1, -1, 10000U) != 0)
         return EDGE_VPN_FAILED;
+    if (!blocked)
+        assert(unlink("applying") == 0);
     session->enabled = request->enabled;
     session->applied_version = request->config_version;
     session->traffic.upload += 10;
     session->traffic.download += 20;
     return EDGE_VPN_APPLIED;
 }
-#define EDGE_VPN_JOB_LOCK "vpn-job.lock"
-#define EDGE_VPN_JOB_DIRECTORY "."
-#define edge_process_close_inherited_fds fixture_close_fds
-#define edge_vpn_recover_resources fixture_recover
-#define edge_vpn_collect_capability fixture_capability
-#define edge_vpn_refresh fixture_refresh
-#define edge_vpn_shutdown fixture_shutdown
-#define edge_vpn_apply fixture_apply
-#include "../src/edge_ws_vpn.c"
-#undef edge_process_close_inherited_fds
-#undef edge_vpn_recover_resources
-#undef edge_vpn_collect_capability
-#undef edge_vpn_refresh
-#undef edge_vpn_shutdown
-#undef edge_vpn_apply
 
 static edge_app *fixture_app;
 static unsigned completed[2], timed_out, rejected, ticks;
@@ -138,13 +149,16 @@ static void business_tick(struct ev_loop *loop, ev_timer *timer, int events) {
     (void)loop; (void)events;
     edge_app *app = timer->data;
     ++ticks;
-    edge_ws_vpn_worker *worker = app->vpn_worker;
-    if (!worker || worker->pid <= 0 || worker->job != VPN_APPLY)
+    /* A marker from the running command proves the worker has already forked
+     * its session snapshot. Don't reach into worker state to force a timeout. */
+    if (!elapsed_seconds && access("blocked", F_OK) == 0) {
+        assert(edge_ws_vpn_mutating(app));
+        elapsed_seconds = 60;
+    }
+    if (access("applying", F_OK) != 0)
         return;
     assert(edge_ws_vpn_mutating(app));
-    if (worker->pending[worker->slot].request.config_version == 2 && access("blocked", F_OK) == 0)
-        worker->deadline = 0; /* Inject elapsed deadline without waiting 60 seconds. */
-    if (ack_during_job && worker->slot == 0) {
+    if (ack_during_job) {
         edge_vpn_ack(&app->sessions[0].vpn, 1);
         ack_during_job = false;
     }
@@ -187,10 +201,10 @@ static void assert_key_file(const char *path, const char *expected) {
 }
 
 static void test_key_publication(void) {
-    char key[65];
+    uint8_t key[32];
     entropy_unavailable = true;
     uint64_t started = edge_monotonic_ms();
-    assert(!load_or_create_private_key("private.key", key));
+    assert(!edge_vpn_load_key("private.key", key));
     assert(edge_monotonic_ms() - started < 1000U && access("private.key", F_OK) != 0);
     entropy_unavailable = false;
 
@@ -199,25 +213,28 @@ static void test_key_publication(void) {
     assert(child >= 0);
     if (child == 0) {
         interrupt_key_write = true;
-        (void)load_or_create_private_key("interrupted/private.key", key);
+        (void)edge_vpn_load_key("interrupted/private.key", key);
         _exit(1);
     }
     int status;
     assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 75);
     assert(access("interrupted/private.key", F_OK) != 0);
-    assert(load_or_create_private_key("interrupted/private.key", key));
-    uint8_t decoded[32];
-    assert(hex_to_bytes(key, decoded, sizeof(decoded)));
-    assert((decoded[0] & 7U) == 0 && (decoded[31] & 192U) == 64U);
-    assert_key_file("interrupted/private.key", key);
+    assert(edge_vpn_load_key("interrupted/private.key", key));
+    assert((key[0] & 7U) == 0 && (key[31] & 192U) == 64U);
+    char hex[65];
+    edge_bytes_to_hex(key, sizeof(key), hex, sizeof(hex));
+    assert_key_file("interrupted/private.key", hex);
 
+    uint8_t winner[32];
+    assert(edge_hex_to_bytes(competing_key, winner, sizeof(winner)));
     compete_for_key = true;
-    assert(load_or_create_private_key("competing.key", key));
-    assert(strcmp(key, competing_key) == 0);
+    assert(edge_vpn_load_key("competing.key", key));
+    assert(memcmp(key, winner, sizeof(key)) == 0);
     assert_key_file("competing.key", competing_key);
     entropy_unavailable = true;
-    assert(load_or_create_private_key("competing.key", key));
-    assert(strcmp(key, competing_key) == 0);
+    memset(key, 0, sizeof(key));
+    assert(edge_vpn_load_key("competing.key", key));
+    assert(memcmp(key, winner, sizeof(key)) == 0);
     entropy_unavailable = false;
     assert(unlink("competing.key") == 0);
 
@@ -241,7 +258,7 @@ int main(void) {
     assert(app);
     fixture_app = app;
     edge_app_config config = {.platform_count = 2};
-    app->config = &config;
+    app->config = config;
     app->loop = ev_default_loop(0);
     for (size_t i = 0; i < 2; ++i) {
         app->sessions[i].app = app;
@@ -327,7 +344,8 @@ int main(void) {
     assert(!ev_run(app->loop, EVRUN_NOWAIT));
     ev_loop_destroy(app->loop);
     free(app);
-    assert(unlink("blocked") == 0 && unlink("vpn-job.lock") == 0);
+    assert(unlink("blocked") == 0);
+    assert(unlink("vpn-worker.lock") == 0);
     assert(unlink("vpn-cleanup.lock") == 0 && unlink("cleanup-finished") == 0);
     assert(fchdir(original) == 0);
     close(original);

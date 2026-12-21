@@ -795,8 +795,8 @@ static void verify_scaled_write_readback(void) {
 }
 
 /* Fail the settings commit after map publication and listener preparation. */
-bool edge_config_save_modbus_gateway(const edge_app_config *config) {
-    assert(config->modbus_gateway && config->modbus_gateway_port == fault_port);
+bool edge_config_save_modbus_gateway(const edge_gateway_config *config) {
+    assert(config->enabled && config->port == fault_port);
     return false;
 }
 
@@ -804,15 +804,14 @@ static void verify_settings_rollback(void) {
     fixture test;
     setup(&test, false, false, false, false, 1.0);
     edge_app *app = test.app;
-    app->config = &app->config_storage;
-    app->config_storage.modbus_gateway = true;
-    app->config_storage.modbus_gateway_port = test.gateway_port;
-    app->config_storage.platform_count = 1;
+    app->config.gateway.enabled = true;
+    app->config.gateway.port = test.gateway_port;
+    app->config.platform_count = 1;
     app->gateway.network_available = true;
     strcpy(app->gateway.device, "lo");
     /* New identity needs a sorting token, but must not keep it on rejection. */
-    app->config_storage.platforms[0].id[0] = 8;
-    app->sessions[0].platform.config = &app->config_storage.platforms[0];
+    app->config.platforms[0].id[0] = 8;
+    app->sessions[0].platform.config = &app->config.platforms[0];
     app->sessions[0].platform.runtime_config = test.config;
     int original = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     assert(original >= 0 && chdir(test.directory) == 0);
@@ -839,7 +838,7 @@ static void verify_settings_rollback(void) {
     assert(!edge_gateway_settings(app, &settings, error, sizeof(error)));
     assert(strstr(error, "保存网关配置") && access("map", F_OK) != 0 && errno == ENOENT);
     assert(rename("saved", "map") == 0);
-    assert(app->config->modbus_gateway_port == test.gateway_port);
+    assert(app->config.gateway.port == test.gateway_port);
     expect_read(&test, north, 2U, 0U, 1U, expected);
     close(north);
     assert(fchdir(original) == 0);
@@ -850,11 +849,10 @@ static void verify_settings_rollback(void) {
 static void verify_same_interface_event_preserves_recovery(void) {
     fixture test;
     setup(&test, false, false, false, false, 1.0);
-    test.app->config_storage.modbus_gateway = true;
-    test.app->config_storage.modbus_gateway_port = test.gateway_port;
-    strcpy(test.app->config_storage.modbus_gateway_interface, "lan");
+    test.app->config.gateway.enabled = true;
+    test.app->config.gateway.port = test.gateway_port;
+    strcpy(test.app->config.gateway.interface_name, "lan");
     strcpy(test.app->gateway.device, "lo");
-    test.app->config = &test.app->config_storage;
     const int existing = connect_north(&test);
     const uint16_t expected[] = {7U};
     expect_read(&test, existing, 1U, 0U, 1U, expected);

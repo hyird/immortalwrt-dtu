@@ -23,8 +23,6 @@ static void incomplete(edge_traffic *traffic) {
         traffic->windows[i].complete = false;
 }
 
-#define milliseconds edge_monotonic_ms
-
 static const unsigned char *attribute(const void *input, size_t length,
                                       unsigned type, size_t *value_size) {
     const unsigned char *cursor = input;
@@ -327,11 +325,11 @@ static bool refresh(edge_traffic *traffic) {
     if (sendto(traffic->query_fd, &request, sizeof(request), 0,
                (struct sockaddr *)&kernel, sizeof(kernel)) != (ssize_t)sizeof(request)) return false;
     for (size_t i = 0; i < EDGE_TRAFFIC_MAX_FLOWS; ++i) traffic->flows[i].seen = false;
-    uint64_t started = milliseconds();
+    uint64_t started = edge_monotonic_ms();
     if (!started) return false;
     bool done = false;
     while (!done) {
-        uint64_t now = milliseconds();
+        uint64_t now = edge_monotonic_ms();
         if (!now || now - started >= 100U) return false;
         struct pollfd fd = {.fd = traffic->query_fd, .events = POLLIN};
         int ready = poll(&fd, 1, (int)(100U - (now - started)));

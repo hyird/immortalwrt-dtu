@@ -10,21 +10,17 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "edge_firmware_internal.h"
 #include "edge_firmware_policy.h"
 #include "edge_firmware_stream.h"
-#include "edge_paths.h"
 #include "edge_process.h"
 #include "edge_sha256.h"
 #include "edge_util.h"
 
-#define FIRMWARE_IMAGE EDGE_FIRMWARE_DIRECTORY "/firmware.bin"
-#define FIRMWARE_LOCK EDGE_FIRMWARE_DIRECTORY "/firmware.lock"
 #define OVERLAY_BINARY "/overlay/upper/usr/sbin/edgenode"
 #define OVERLAY_BINARY_BACKUP EDGE_FIRMWARE_DIRECTORY "/edgenode-overlay-backup"
 #define FIRMWARE_STATUS_MAGIC 0x45444745U
 #define FIRMWARE_SYSUPGRADE_HANDOFF_GRACE_MS 120000U
-#define FIRMWARE_CHUNK_RETRY_MS 5000U
-#define FIRMWARE_TRANSFER_TIMEOUT_MS 1800000U
 #define FIRMWARE_MAX_SIZE (128U * 1024U * 1024U)
 #define FIRMWARE_TRAFFIC_FLUSHED EDGE_FIRMWARE_DIRECTORY "/firmware-traffic-flushed"
 #define FIRMWARE_TRAFFIC_FLUSH_TIMEOUT_MS 10000U
@@ -40,7 +36,6 @@ typedef struct {
 } firmware_status;
 
 typedef struct {
-    bool active;
     int image_fd;
     int lock_fd;
     uint8_t platform_id[16];
@@ -50,24 +45,22 @@ typedef struct {
     uint64_t last_progress_ms;
 } firmware_transfer;
 
-static firmware_transfer transfer = {
-    .active = false,
-    .image_fd = -1,
-    .lock_fd = -1,
-};
+/* The lock, not the image descriptor, identifies a live transfer: the image
+ * is closed before the verifier inherits the lock. */
+static firmware_transfer transfer = {.image_fd = -1, .lock_fd = -1};
 
 static void expire_transfer(void);
 
-static void set_error(char *output, size_t capacity, const char *message) {
-    edge_set_error(output, capacity, message != NULL ? message : "firmware error");
+static void reset_transfer(void) {
+    memset(&transfer, 0, sizeof(transfer));
+    transfer.image_fd = -1;
+    transfer.lock_fd = -1;
 }
-
-#define monotonic_milliseconds edge_monotonic_ms
 
 static void wait_for_sysupgrade_handoff(void) {
     const uint64_t deadline =
-        monotonic_milliseconds() + FIRMWARE_SYSUPGRADE_HANDOFF_GRACE_MS;
-    while (monotonic_milliseconds() < deadline) {
+        edge_monotonic_ms() + FIRMWARE_SYSUPGRADE_HANDOFF_GRACE_MS;
+    while (edge_monotonic_ms() < deadline) {
         struct timespec pause = {.tv_sec = 0, .tv_nsec = 100000000L};
         while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {
         }
@@ -102,17 +95,18 @@ static bool failed_status_exists(const char *path) {
            value.state == iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED;
 }
 
-static bool write_status(const uint8_t platform_id[16], const uint8_t request_id[16],
-                          iot_edge_v1_FirmwareUpdateState state, const char *message,
-                          uint64_t downloaded_bytes, uint64_t total_bytes) {
+static bool write_status(const firmware_transfer *job,
+                         iot_edge_v1_FirmwareUpdateState state, const char *message) {
+    const uint64_t downloaded_bytes = job->offset;
+    const uint64_t total_bytes = job->request.size_bytes;
     char path[96];
     char temporary[104];
-    status_path(platform_id, path);
+    status_path(job->platform_id, path);
     snprintf(temporary, sizeof(temporary), "%s.tmp", path);
     firmware_status value;
     memset(&value, 0, sizeof(value));
     value.magic = FIRMWARE_STATUS_MAGIC;
-    memcpy(value.request_id, request_id, sizeof(value.request_id));
+    memcpy(value.request_id, job->request.request_id.bytes, sizeof(value.request_id));
     value.state = (uint32_t)state;
     value.downloaded_bytes = downloaded_bytes;
     value.total_bytes = total_bytes;
@@ -180,18 +174,7 @@ static bool copy_file(const char *source, const char *destination, mode_t mode) 
             ok = errno == EINTR;
             continue;
         }
-        ssize_t offset = 0;
-        while (offset < size) {
-            const ssize_t written =
-                write(output, buffer + offset, (size_t)(size - offset));
-            if (written < 0 && errno == EINTR)
-                continue;
-            if (written <= 0) {
-                ok = false;
-                break;
-            }
-            offset += written;
-        }
+        ok = edge_write_all(output, buffer, (size_t)size);
     }
     if (ok)
         ok = fsync(output) == 0;
@@ -221,57 +204,33 @@ static void restore_overlay_binary(void) {
         unlink(OVERLAY_BINARY_BACKUP);
 }
 
-static void firmware_child(const uint8_t platform_id[16],
-                           const iot_edge_v1_FirmwareUpdateRequest *request,
-                           int lock_fd) {
-    const uint8_t *request_id = request->request_id.bytes;
+static _Noreturn void child_failure(const firmware_transfer *job, const char *message) {
+    (void)write_status(job, iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED, message);
+    unlink(FIRMWARE_IMAGE);
+    close(job->lock_fd);
+    _exit(1);
+}
+
+static _Noreturn void firmware_child(const firmware_transfer *job) {
+    const iot_edge_v1_FirmwareUpdateRequest *request = &job->request;
     struct stat info;
     if (stat(FIRMWARE_IMAGE, &info) != 0 || info.st_size < 0 ||
-        (uint64_t)info.st_size != request->size_bytes) {
-        (void)write_status(platform_id, request_id,
-                           iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED,
-                           "firmware size mismatch", request->size_bytes,
-                           request->size_bytes);
-        unlink(FIRMWARE_IMAGE);
-        close(lock_fd);
-        _exit(1);
-    }
-    (void)write_status(platform_id, request_id,
-                       iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_VERIFYING,
-                       "verifying firmware sha256", request->size_bytes,
-                       request->size_bytes);
+        (uint64_t)info.st_size != request->size_bytes)
+        child_failure(job, "firmware size mismatch");
+    (void)write_status(job, iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_VERIFYING,
+                       "verifying firmware sha256");
     uint8_t actual[32];
     if (!sha256_file(FIRMWARE_IMAGE, actual) ||
-        memcmp(actual, request->sha256.bytes, sizeof(actual)) != 0) {
-        (void)write_status(platform_id, request_id,
-                           iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED,
-                           "firmware sha256 mismatch", request->size_bytes,
-                           request->size_bytes);
-        unlink(FIRMWARE_IMAGE);
-        _exit(1);
-    }
+        memcmp(actual, request->sha256.bytes, sizeof(actual)) != 0)
+        child_failure(job, "firmware sha256 mismatch");
     const char *validate[] = {"sysupgrade", "-T", FIRMWARE_IMAGE, NULL};
-    if (edge_process_run(validate, -1, -1) != 0) {
-        (void)write_status(platform_id, request_id,
-                           iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED,
-                           "sysupgrade rejected firmware during validation",
-                           request->size_bytes, request->size_bytes);
-        unlink(FIRMWARE_IMAGE);
-        _exit(1);
-    }
-    if (request->keep_settings && !hide_overlay_binary()) {
-        (void)write_status(platform_id, request_id,
-                           iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED,
-                           "cannot prepare overlay binary replacement",
-                           request->size_bytes, request->size_bytes);
-        unlink(FIRMWARE_IMAGE);
-        _exit(1);
-    }
+    if (edge_process_run(validate, -1, -1) != 0)
+        child_failure(job, "sysupgrade rejected firmware during validation");
+    if (request->keep_settings && !hide_overlay_binary())
+        child_failure(job, "cannot prepare overlay binary replacement");
     (void)edge_firmware_wait_traffic_flush(FIRMWARE_TRAFFIC_FLUSH_TIMEOUT_MS);
-    (void)write_status(platform_id, request_id,
-                       iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FLASHING,
-                       "firmware verified; sysupgrade is starting", request->size_bytes,
-                       request->size_bytes);
+    (void)write_status(job, iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FLASHING,
+                       "firmware verified; sysupgrade is starting");
     sleep(2U);
     const char *upgrade_keep[] = {"sysupgrade", "-v", FIRMWARE_IMAGE, NULL};
     const char *upgrade_clean[] = {"sysupgrade", "-v", "-n", FIRMWARE_IMAGE, NULL};
@@ -291,15 +250,9 @@ static void firmware_child(const uint8_t platform_id[16],
     }
     if (request->keep_settings)
         restore_overlay_binary();
-    (void)write_status(platform_id, request_id,
-                       iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED,
-                       upgrade_status == 127
+    child_failure(job, upgrade_status == 127
                            ? "sysupgrade command not found"
-                           : "sysupgrade handoff did not reboot the device",
-                       request->size_bytes, request->size_bytes);
-    unlink(FIRMWARE_IMAGE);
-    close(lock_fd);
-    _exit(1);
+                           : "sysupgrade handoff did not reboot the device");
 }
 
 bool edge_firmware_start(const uint8_t platform_id[16],
@@ -309,26 +262,26 @@ bool edge_firmware_start(const uint8_t platform_id[16],
     if (platform_id == NULL || request == NULL || request->request_id.size != 16U ||
         request->sha256.size != 32U || request->size_bytes == 0U ||
         request->size_bytes > FIRMWARE_MAX_SIZE || request->download_url[0] != '\0') {
-        set_error(error, error_size, "firmware request is invalid");
+        edge_set_error(error, error_size, "firmware request is invalid");
         return false;
     }
-    if (transfer.active) {
+    if (transfer.lock_fd >= 0) {
         if (memcmp(transfer.platform_id, platform_id, 16U) == 0 &&
             memcmp(transfer.request.request_id.bytes, request->request_id.bytes, 16U) == 0 &&
             memcmp(transfer.request.sha256.bytes, request->sha256.bytes, 32U) == 0 &&
             transfer.request.size_bytes == request->size_bytes &&
             transfer.request.keep_settings == request->keep_settings) {
-            set_error(error, error_size, "firmware WS transfer resumed");
+            edge_set_error(error, error_size, "firmware WS transfer resumed");
             return true;
         }
-        set_error(error, error_size, "another firmware update is active");
+        edge_set_error(error, error_size, "another firmware update is active");
         return false;
     }
     const int lock = open(FIRMWARE_LOCK, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
     if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB) != 0) {
         if (lock >= 0)
             close(lock);
-        set_error(error, error_size, "another firmware update is active");
+        edge_set_error(error, error_size, "another firmware update is active");
         return false;
     }
     char path[96], claimed[104];
@@ -336,7 +289,7 @@ bool edge_firmware_start(const uint8_t platform_id[16],
     claimed_status_path(platform_id, claimed);
     if (failed_status_exists(claimed) || failed_status_exists(path)) {
         close(lock);
-        set_error(error, error_size, "previous firmware result is awaiting delivery");
+        edge_set_error(error, error_size, "previous firmware result is awaiting delivery");
         return false;
     }
     edge_firmware_clear_traffic_flush();
@@ -345,67 +298,49 @@ bool edge_firmware_start(const uint8_t platform_id[16],
     if (image < 0) {
         (void)flock(lock, LOCK_UN);
         close(lock);
-        set_error(error, error_size, "cannot create firmware image");
+        edge_set_error(error, error_size, "cannot create firmware image");
         return false;
     }
-    memset(&transfer, 0, sizeof(transfer));
-    transfer.active = true;
     transfer.image_fd = image;
     transfer.lock_fd = lock;
     memcpy(transfer.platform_id, platform_id, 16U);
     transfer.request = *request;
-    transfer.last_progress_ms = monotonic_milliseconds();
-    if (!write_status(platform_id, request->request_id.bytes,
-                      iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_DOWNLOADING,
-                      "receiving firmware over WebSocket", 0U, request->size_bytes)) {
+    transfer.last_progress_ms = edge_monotonic_ms();
+    if (!write_status(&transfer, iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_DOWNLOADING,
+                      "receiving firmware over WebSocket")) {
         close(image);
         (void)flock(lock, LOCK_UN);
         close(lock);
         unlink(FIRMWARE_IMAGE);
-        memset(&transfer, 0, sizeof(transfer));
-        transfer.image_fd = -1;
-        transfer.lock_fd = -1;
-        set_error(error, error_size, "cannot persist firmware transfer state");
+        reset_transfer();
+        edge_set_error(error, error_size, "cannot persist firmware transfer state");
         return false;
     }
     unlink(claimed);
-    set_error(error, error_size, "firmware WS transfer initialized");
+    edge_set_error(error, error_size, "firmware WS transfer initialized");
     return true;
-}
-
-static void clear_transfer(bool remove_image) {
-    if (transfer.image_fd >= 0)
-        close(transfer.image_fd);
-    if (remove_image)
-        unlink(FIRMWARE_IMAGE);
-    if (transfer.lock_fd >= 0) {
-        (void)flock(transfer.lock_fd, LOCK_UN);
-        close(transfer.lock_fd);
-    }
-    memset(&transfer, 0, sizeof(transfer));
-    transfer.image_fd = -1;
-    transfer.lock_fd = -1;
 }
 
 static edge_firmware_chunk_result fail_transfer(const char *message,
                                                 char *error,
                                                 size_t error_size) {
-    if (transfer.active) {
-        (void)write_status(
-            transfer.platform_id, transfer.request.request_id.bytes,
-            iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED,
-            message, transfer.offset, transfer.request.size_bytes);
-    }
-    set_error(error, error_size, message);
-    clear_transfer(true);
+    (void)write_status(&transfer, iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED,
+                       message);
+    edge_set_error(error, error_size, message);
+    if (transfer.image_fd >= 0)
+        close(transfer.image_fd);
+    unlink(FIRMWARE_IMAGE);
+    (void)flock(transfer.lock_fd, LOCK_UN);
+    close(transfer.lock_fd);
+    reset_transfer();
     return EDGE_FIRMWARE_CHUNK_FAILED;
 }
 
 /* Expiry must also run while the initiating platform is disconnected. */
 static void expire_transfer(void) {
-    if (!transfer.active)
+    if (transfer.lock_fd < 0)
         return;
-    const uint64_t now = monotonic_milliseconds();
+    const uint64_t now = edge_monotonic_ms();
     if (now != 0U && transfer.last_progress_ms != 0U &&
         now >= transfer.last_progress_ms &&
         now - transfer.last_progress_ms >= FIRMWARE_TRANSFER_TIMEOUT_MS)
@@ -414,7 +349,7 @@ static void expire_transfer(void) {
 
 bool edge_firmware_receiving(const uint8_t platform_id[16]) {
     expire_transfer();
-    return platform_id != NULL && transfer.active &&
+    return platform_id != NULL && transfer.lock_fd >= 0 &&
            memcmp(transfer.platform_id, platform_id, 16U) == 0;
 }
 
@@ -423,7 +358,7 @@ bool edge_firmware_chunk_request(const uint8_t platform_id[16],
                                  bool force) {
     if (!edge_firmware_receiving(platform_id) || request == NULL)
         return false;
-    const uint64_t now = monotonic_milliseconds();
+    const uint64_t now = edge_monotonic_ms();
     if (!edge_firmware_stream_request_due(now, transfer.last_request_ms,
             FIRMWARE_CHUNK_RETRY_MS, force))
         return false;
@@ -439,7 +374,7 @@ edge_firmware_chunk_result edge_firmware_receive_chunk(
     const uint8_t platform_id[16], const iot_edge_v1_FirmwareChunk *chunk,
     char *error, size_t error_size) {
     if (!edge_firmware_receiving(platform_id)) {
-        set_error(error, error_size, "no firmware WS transfer is receiving");
+        edge_set_error(error, error_size, "no firmware WS transfer is receiving");
         return EDGE_FIRMWARE_CHUNK_FAILED;
     }
     if (chunk == NULL || chunk->request_id.size != 16U ||
@@ -453,11 +388,11 @@ edge_firmware_chunk_result edge_firmware_receive_chunk(
     if (decision == EDGE_FIRMWARE_STREAM_INVALID)
         return fail_transfer("firmware WS chunk bounds are invalid", error, error_size);
     if (decision == EDGE_FIRMWARE_STREAM_DUPLICATE) {
-        set_error(error, error_size, "duplicate firmware WS chunk ignored");
+        edge_set_error(error, error_size, "duplicate firmware WS chunk ignored");
         return EDGE_FIRMWARE_CHUNK_WAIT;
     }
     if (decision == EDGE_FIRMWARE_STREAM_GAP) {
-        set_error(error, error_size, "firmware WS chunk gap; retrying");
+        edge_set_error(error, error_size, "firmware WS chunk gap; retrying");
         return EDGE_FIRMWARE_CHUNK_WAIT;
     }
     const uint64_t next_offset = transfer.offset + chunk->data.size;
@@ -475,41 +410,32 @@ edge_firmware_chunk_result edge_firmware_receive_chunk(
         written_total += (size_t)written;
     }
     transfer.offset = next_offset;
-    transfer.last_progress_ms = monotonic_milliseconds();
-    (void)write_status(
-        transfer.platform_id, transfer.request.request_id.bytes,
-        iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_DOWNLOADING,
-        "receiving firmware over WebSocket", transfer.offset,
-        transfer.request.size_bytes);
+    transfer.last_progress_ms = edge_monotonic_ms();
+    (void)write_status(&transfer, iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_DOWNLOADING,
+                       "receiving firmware over WebSocket");
     if (decision == EDGE_FIRMWARE_STREAM_ACCEPT) {
-        set_error(error, error_size, "firmware WS chunk accepted");
+        edge_set_error(error, error_size, "firmware WS chunk accepted");
         return EDGE_FIRMWARE_CHUNK_NEXT;
     }
     if (fsync(transfer.image_fd) != 0)
         return fail_transfer("cannot flush firmware image", error, error_size);
     close(transfer.image_fd);
     transfer.image_fd = -1;
-    (void)write_status(
-        transfer.platform_id, transfer.request.request_id.bytes,
-        iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_VERIFYING,
-        "verifying firmware sha256", transfer.offset, transfer.request.size_bytes);
+    (void)write_status(&transfer, iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_VERIFYING,
+                       "verifying firmware sha256");
 
-    const int lock = transfer.lock_fd;
-    const iot_edge_v1_FirmwareUpdateRequest request = transfer.request;
-    uint8_t worker_platform_id[16];
-    memcpy(worker_platform_id, transfer.platform_id, sizeof(worker_platform_id));
+    /* The forked verifier owns a snapshot of the entire transfer. */
     const int worker = edge_process_detach();
     if (worker < 0)
         return fail_transfer("cannot start firmware verification worker", error, error_size);
     if (worker == 0) {
-        edge_process_close_inherited_fds(lock);
-        firmware_child(worker_platform_id, &request, lock);
+        edge_process_close_inherited_fds(transfer.lock_fd);
+        firmware_child(&transfer);
     }
-    close(lock);
-    memset(&transfer, 0, sizeof(transfer));
-    transfer.image_fd = -1;
-    transfer.lock_fd = -1;
-    set_error(error, error_size, "firmware WS transfer completed");
+    /* LOCK_UN here would also release the verifier's inherited lock. */
+    close(transfer.lock_fd);
+    reset_transfer();
+    edge_set_error(error, error_size, "firmware WS transfer completed");
     return EDGE_FIRMWARE_CHUNK_COMPLETE;
 }
 
@@ -553,7 +479,7 @@ void edge_firmware_ack_status(const uint8_t platform_id[16]) {
 
 bool edge_firmware_active(void) {
     expire_transfer();
-    return transfer.active || edge_firmware_lock_active();
+    return transfer.lock_fd >= 0 || edge_firmware_lock_active();
 }
 
 bool edge_firmware_lock_active(void) {
@@ -587,9 +513,9 @@ void edge_firmware_mark_traffic_flushed(void) {
 }
 
 bool edge_firmware_wait_traffic_flush(uint32_t timeout_ms) {
-    const uint64_t started = monotonic_milliseconds();
+    const uint64_t started = edge_monotonic_ms();
     while (access(FIRMWARE_TRAFFIC_FLUSHED, F_OK) != 0) {
-        const uint64_t now = monotonic_milliseconds();
+        const uint64_t now = edge_monotonic_ms();
         if (timeout_ms == 0U || now < started || now - started >= timeout_ms)
             return false;
         struct timespec pause = {.tv_sec = 0, .tv_nsec = 100000000L};

@@ -18,10 +18,6 @@ bool edge_capability_has_terminal(void) {
     return true;
 }
 
-void edge_process_close_inherited_fds(int keep_fd) {
-    (void)keep_fd;
-}
-
 static void require(bool condition, const char *message) {
     if (!condition) {
         fprintf(stderr, "edge terminal test failed: %s\n", message);

@@ -1,4 +1,4 @@
-#include "edge_ws_internal.h"
+#include "edge_app_internal.h"
 #include "edge_ws_system.h"
 #include "edge_mutation.h"
 #include "edge_util.h"
@@ -27,10 +27,10 @@ static void send_vpn_result(edge_session *session,
     if (!applied)
         edge_log_local_fault(session->platform.config->id, NULL, 0U,
                              EDGE_LOCAL_FAULT_VPN, stale ? 1U : 2U);
-    iot_edge_v1_Envelope *output = &session->app->envelope;
-    if (!edge_ws_init_envelope(session, output))
+    iot_edge_v1_Envelope *output = edge_ws_begin_message(session,
+        iot_edge_v1_Envelope_vpn_config_result_tag);
+    if (!output)
         return;
-    output->which_payload = iot_edge_v1_Envelope_vpn_config_result_tag;
     iot_edge_v1_VpnConfigResult *result = &output->payload.vpn_config_result;
     edge_protocol_set_bytes(&result->request_id, sizeof(result->request_id.bytes),
                             request_id, 16U);

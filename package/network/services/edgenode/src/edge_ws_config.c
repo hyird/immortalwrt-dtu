@@ -1,3 +1,4 @@
+#include "edge_app_acquisition.h"
 #include "edge_ws_internal.h"
 #include "edge_ws_handlers.h"
 #include "edge_ws_reports.h"
@@ -8,11 +9,11 @@
 
 static void send_config_result(edge_session *session, uint64_t revision, bool applied,
                                const char *code, const char *message) {
-    iot_edge_v1_Envelope *out = &session->app->envelope;
-    if (!edge_ws_init_envelope(session, out))
+    iot_edge_v1_Envelope *out = edge_ws_begin_message(session, applied
+        ? iot_edge_v1_Envelope_config_applied_tag : iot_edge_v1_Envelope_config_rejected_tag);
+    if (!out)
         return;
     if (applied) {
-        out->which_payload = iot_edge_v1_Envelope_config_applied_tag;
         out->payload.config_applied.revision = revision;
         edge_protocol_set_bytes(&out->payload.config_applied.sha256,
                                 sizeof(out->payload.config_applied.sha256.bytes),
@@ -20,7 +21,6 @@ static void send_config_result(edge_session *session, uint64_t revision, bool ap
         out->payload.config_applied.endpoint_count = session->platform.runtime_config.endpoint_count;
         out->payload.config_applied.device_count = session->platform.runtime_config.device_count;
     } else {
-        out->which_payload = iot_edge_v1_Envelope_config_rejected_tag;
         out->payload.config_rejected.revision = revision;
         edge_copy_text(out->payload.config_rejected.code,
                   sizeof(out->payload.config_rejected.code), code);
@@ -52,7 +52,6 @@ static const char *rejection_code(edge_apply_result result) {
 
 void edge_ws_handle_config(edge_session *session,
                            iot_edge_v1_Envelope *envelope) {
-    edge_app *app = session->app;
     const edge_memory_config_set *active = &session->platform.spool.active_config;
     const edge_config_replay replay = edge_protocol_config_replay(
         envelope, active->revision, active->digest);
@@ -75,10 +74,11 @@ void edge_ws_handle_config(edge_session *session,
         return;
     }
     if (envelope->which_payload == iot_edge_v1_Envelope_config_item_tag) {
+        edge_ws_buffers *buffers = edge_ws_workspace(session);
         iot_edge_v1_ConfigItem *item = &envelope->payload.config_item;
         if ((item->which_item == iot_edge_v1_ConfigItem_external_io_tag &&
              !session->external_io) ||
-            !edge_spool_config_put(&session->platform.spool, item, app->wire, sizeof(app->wire)))
+            !edge_spool_config_put(&session->platform.spool, item, buffers->wire, sizeof(buffers->wire)))
             send_config_result(session, item->revision, false,
                                "config_item_invalid",
                                "configuration item was rejected");
@@ -88,7 +88,7 @@ void edge_ws_handle_config(edge_session *session,
     const iot_edge_v1_ConfigCommit *commit = &envelope->payload.config_commit;
     char error[256] = "configuration digest or item count failed";
     const edge_apply_result result = commit->sha256.size == 32U
-        ? edge_app_apply(app, session, commit->revision, commit->sha256.bytes, error, sizeof(error))
+        ? edge_app_apply(session->app, session, commit->revision, commit->sha256.bytes, error, sizeof(error))
         : EDGE_APPLY_CONFIG;
     send_config_result(session, commit->revision, result == EDGE_APPLY_OK, rejection_code(result), error);
     if (result == EDGE_APPLY_OK)

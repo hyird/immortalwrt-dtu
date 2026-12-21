@@ -200,8 +200,8 @@ static bool collect_dtu_channels(const edge_acquisition *acquisition,
 }
 
 static void sort_acquisition_sources(const edge_acquisition_source *sources,
-                                     size_t source_count, size_t order[4]) {
-    for (size_t i = 0U; i < 4U; ++i)
+                                     size_t source_count, size_t order[EDGE_MAX_PLATFORMS]) {
+    for (size_t i = 0U; i < source_count; ++i)
         order[i] = i;
     for (size_t index = 1U; index < source_count; ++index) {
         const size_t value = order[index];
@@ -362,7 +362,7 @@ bool edge_acquisition_apply_multi(edge_acquisition *acquisition,
                                   size_t source_count, uint64_t now_ms,
                                   char *error, size_t error_size) {
     if (acquisition == NULL || sources == NULL || source_count == 0U ||
-        source_count > 4U || acquisition->worker_pid > 0) {
+        source_count > EDGE_MAX_PLATFORMS || acquisition->worker_pid > 0) {
         edge_set_error(error, error_size, "invalid acquisition configuration");
         return false;
     }
@@ -393,7 +393,7 @@ bool edge_acquisition_apply_multi(edge_acquisition *acquisition,
         edge_set_error(error, error_size, "acquisition memory allocation failed");
         return false;
     }
-    size_t order[4];
+    size_t order[EDGE_MAX_PLATFORMS];
     sort_acquisition_sources(sources, source_count, order);
 
     size_t output = 0U;

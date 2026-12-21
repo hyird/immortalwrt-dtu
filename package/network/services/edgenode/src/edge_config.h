@@ -21,6 +21,13 @@ typedef struct {
 } edge_platform_config;
 
 typedef struct {
+    bool enabled;
+    uint16_t port;
+    uint8_t unit_id;
+    char interface_name[33];
+} edge_gateway_config;
+
+typedef struct {
     char imei[16];
     char model[129];
     char serial_port[97];
@@ -28,10 +35,7 @@ typedef struct {
     char wan_interface[33];
     char modem_at_port[97];
     char modem_status_path[129];
-    bool modbus_gateway;
-    uint16_t modbus_gateway_port;
-    uint8_t modbus_gateway_unit_id;
-    char modbus_gateway_interface[33];
+    edge_gateway_config gateway;
     bool bridge;
     bool serial_rs485;
     uint16_t heartbeat_interval_sec;
@@ -39,11 +43,7 @@ typedef struct {
     edge_platform_config platforms[EDGE_MAX_PLATFORMS];
 } edge_app_config;
 
-bool edge_config_parse_uuid(const char *text, uint8_t output[16]);
-void edge_config_format_uuid(const uint8_t value[16], char output[37]);
-bool edge_config_valid_platform_url(const char *value);
-
 /* Loads /etc/config/edgenode through libuci. error never contains credentials. */
 bool edge_config_load(edge_app_config *config, char *error, size_t error_size);
 
-bool edge_config_save_modbus_gateway(const edge_app_config *config);
+bool edge_config_save_modbus_gateway(const edge_gateway_config *config);

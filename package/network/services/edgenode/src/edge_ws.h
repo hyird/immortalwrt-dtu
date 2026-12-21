@@ -2,6 +2,7 @@
 
 #include "edge_app.h"
 #include "edge_device_runtime.h"
+#include "edge_dtu.h"
 #include "edge_platform.h"
 #include "edge_report.h"
 #include "edge_retry.h"
@@ -48,10 +49,10 @@ typedef struct {
 } edge_ws_serial_debug_state;
 
 typedef struct {
-    iot_edge_v1_DtuStatus status[8];
+    iot_edge_v1_DtuStatus status[EDGE_DTU_MAX_CHANNELS];
     size_t status_count;
-    bool status_dirty[8];
-    edge_report_snapshot snapshots[8];
+    bool status_dirty[EDGE_DTU_MAX_CHANNELS];
+    edge_report_snapshot snapshots[EDGE_DTU_MAX_CHANNELS];
 } edge_ws_dtu_state;
 
 typedef struct {

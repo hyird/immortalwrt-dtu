@@ -11,6 +11,8 @@
 #include <poll.h>
 #include <string.h>
 
+#define EDGE_WRITES_PER_TICK 4U
+
 static void worker_send_command_failure(edge_acquisition *acquisition,
                                         const uint8_t platform_id[16],
                                         const iot_edge_v1_CommandRequest *request,
@@ -140,7 +142,7 @@ bool edge_acquisition_command_for_platform_until(
         if (!edge_acq_build_write_command(device, &input, &command, error, error_size))
             return false;
     } else if (request->command_id.size != 16U || !request->values_count ||
-               request->values_count > 8U) {
+               request->values_count > sizeof(request->values) / sizeof(request->values[0])) {
         edge_set_error(error, error_size, "SL651 command requires configured values");
         return false;
     }
@@ -202,8 +204,8 @@ void edge_acq_run_scheduler(edge_acquisition *acquisition) {
     }
 
     bool stop = false;
-    bool status_sent[4] = {false};
-    uint64_t last_status_ms[4] = {0U};
+    bool status_sent[EDGE_MAX_PLATFORMS] = {false};
+    uint64_t last_status_ms[EDGE_MAX_PLATFORMS] = {0U};
     uint64_t next_tick = edge_monotonic_ms();
     while (!stop) {
         const uint64_t current = edge_monotonic_ms();
@@ -245,8 +247,8 @@ void edge_acq_run_scheduler(edge_acquisition *acquisition) {
         finish_drain(acquisition);
         if (schedule_ms < next_tick)
             continue;
-        size_t write_budget = 4U;
-        size_t written_indices[4] = {0U};
+        size_t write_budget = EDGE_WRITES_PER_TICK;
+        size_t written_indices[EDGE_WRITES_PER_TICK] = {0U};
         size_t written_count = 0U;
         size_t deferred_writes = 0U; /* Bit mask of slots in written_indices. */
         size_t pending_writes = count_pending_writes(acquisition);

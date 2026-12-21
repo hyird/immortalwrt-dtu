@@ -30,13 +30,13 @@ static bool send_firmware_result(edge_session *session, const uint8_t request_id
                                  iot_edge_v1_FirmwareUpdateState state,
                                  const char *message, uint64_t downloaded_bytes,
                                  uint64_t total_bytes, uint32_t progress_percent) {
-    iot_edge_v1_Envelope *output = &session->app->envelope;
-    if (!edge_ws_init_envelope(session, output)) {
+    iot_edge_v1_Envelope *output = edge_ws_begin_message(session,
+        iot_edge_v1_Envelope_firmware_update_result_tag);
+    if (!output) {
         edge_log_local_fault(session->platform.config->id, NULL, 0U,
                              EDGE_LOCAL_FAULT_FIRMWARE, 2U);
         return false;
     }
-    output->which_payload = iot_edge_v1_Envelope_firmware_update_result_tag;
     edge_protocol_set_bytes(&output->payload.firmware_update_result.request_id,
                             sizeof(output->payload.firmware_update_result.request_id.bytes),
                             request_id, 16U);
@@ -62,19 +62,19 @@ static bool send_firmware_chunk_request(edge_session *session, bool force) {
         iot_edge_v1_FirmwareChunkRequest_init_zero;
     if (!edge_firmware_chunk_request(session->platform.config->id, &request, force))
         return false;
-    iot_edge_v1_Envelope *output = &session->app->envelope;
-    if (!edge_ws_init_envelope(session, output))
+    iot_edge_v1_Envelope *output = edge_ws_begin_message(session,
+        iot_edge_v1_Envelope_firmware_chunk_request_tag);
+    if (!output)
         return false;
-    output->which_payload = iot_edge_v1_Envelope_firmware_chunk_request_tag;
     output->payload.firmware_chunk_request = request;
     return edge_ws_send_envelope(session, output);
 }
 
 static void start_firmware_timer(edge_session *session) {
     session->firmware_operation_active = true;
-    ev_timer_stop(session->app->loop, &session->firmware_timer);
+    ev_timer_stop(edge_ws_loop(session), &session->firmware_timer);
     ev_timer_set(&session->firmware_timer, 0.25, 0.5);
-    ev_timer_start(session->app->loop, &session->firmware_timer);
+    ev_timer_start(edge_ws_loop(session), &session->firmware_timer);
 }
 
 void edge_ws_handle_firmware_update(edge_session *session,
@@ -158,7 +158,7 @@ static void firmware_timer(struct ev_loop *loop, struct ev_timer *timer, int eve
                                   session->firmware_request_id, "failed",
                                   "firmware worker exited unexpectedly");
             session->firmware_operation_active = false;
-            ev_timer_stop(session->app->loop, &session->firmware_timer);
+            ev_timer_stop(edge_ws_loop(session), &session->firmware_timer);
         }
         return;
     }
@@ -184,7 +184,7 @@ static void firmware_timer(struct ev_loop *loop, struct ev_timer *timer, int eve
                           firmware_state_name(state), summary);
     if (state == iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED) {
         session->firmware_operation_active = false;
-        ev_timer_stop(session->app->loop, &session->firmware_timer);
+        ev_timer_stop(edge_ws_loop(session), &session->firmware_timer);
     }
 }
 

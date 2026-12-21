@@ -2,6 +2,7 @@
 
 #include "edge_interface.h"
 #include "edge_network.h"
+#include "edge_util.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -17,11 +18,6 @@
 #include <unistd.h>
 
 #include <uci.h>
-
-static void safe_copy(char *output, size_t capacity, const char *input) {
-    if (capacity != 0U)
-        snprintf(output, capacity, "%s", input != NULL ? input : "");
-}
 
 static bool protected_device(const char *name, const char *protected_name) {
     return edge_interface_is_modem_device(name) ||
@@ -72,7 +68,7 @@ static void read_bridge_ports(const char *name, iot_edge_v1_InterfaceCapability 
                sizeof(output->bridge_ports) / sizeof(output->bridge_ports[0])) {
         if (entry->d_name[0] == '.' || edge_interface_is_ap_device(entry->d_name))
             continue;
-        safe_copy(output->bridge_ports[output->bridge_ports_count],
+        edge_copy_text(output->bridge_ports[output->bridge_ports_count],
                   sizeof(output->bridge_ports[output->bridge_ports_count]), entry->d_name);
         ++output->bridge_ports_count;
     }
@@ -81,12 +77,12 @@ static void read_bridge_ports(const char *name, iot_edge_v1_InterfaceCapability 
 
 static bool read_interface(int fd, const char *name, bool present,
                            iot_edge_v1_InterfaceCapability *output) {
-    safe_copy(output->name, sizeof(output->name), name);
-    safe_copy(output->display_name, sizeof(output->display_name), name);
+    edge_copy_text(output->name, sizeof(output->name), name);
+    edge_copy_text(output->display_name, sizeof(output->display_name), name);
     if (!present)
         return true;
     struct ifreq request = {0};
-    safe_copy(request.ifr_name, sizeof(request.ifr_name), name);
+    edge_copy_text(request.ifr_name, sizeof(request.ifr_name), name);
     if (ioctl(fd, SIOCGIFFLAGS, &request) != 0)
         return errno == ENODEV;
     output->up = (request.ifr_flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING);
@@ -131,9 +127,9 @@ static void copy_runtime(iot_edge_v1_NetworkCapability *network,
     if (runtime == NULL)
         return;
     network->up = runtime->up;
-    safe_copy(network->ipv4, sizeof(network->ipv4), runtime->ipv4);
+    edge_copy_text(network->ipv4, sizeof(network->ipv4), runtime->ipv4);
     network->prefix_length = runtime->prefix_length;
-    safe_copy(network->gateway, sizeof(network->gateway), runtime->gateway);
+    edge_copy_text(network->gateway, sizeof(network->gateway), runtime->gateway);
 }
 
 static bool collect_logical_networks(iot_edge_v1_CapabilityReport *report,
@@ -169,7 +165,7 @@ static bool collect_logical_networks(iot_edge_v1_CapabilityReport *report,
 
         iot_edge_v1_NetworkCapability *network =
             &report->networks[report->networks_count++];
-        safe_copy(network->name, sizeof(network->name), element->name);
+        edge_copy_text(network->name, sizeof(network->name), element->name);
         network->mode = mode;
         network->bridge = bridge;
         char runtime_name[33] = {0};
@@ -177,7 +173,7 @@ static bool collect_logical_networks(iot_edge_v1_CapabilityReport *report,
             --report->networks_count;
             continue;
         }
-        safe_copy(network->device, sizeof(network->device), runtime_name);
+        edge_copy_text(network->device, sizeof(network->device), runtime_name);
         network->has_dhcp_server = edge_network_dhcp_server(
             context, dhcp, element->name,
             mode == iot_edge_v1_NetworkAddressMode_NETWORK_ADDRESS_STATIC, &network->dhcp_server);
@@ -195,7 +191,7 @@ static bool collect_logical_networks(iot_edge_v1_CapabilityReport *report,
             for (size_t index = 0; index < device_count; ++index) {
                 if (edge_interface_is_ap_device(devices[index]))
                     continue;
-                safe_copy(network->bridge_ports[network->bridge_ports_count],
+                edge_copy_text(network->bridge_ports[network->bridge_ports_count],
                           sizeof(network->bridge_ports[network->bridge_ports_count]), devices[index]);
                 ++network->bridge_ports_count;
             }
@@ -219,7 +215,7 @@ static bool collect_logical_networks(iot_edge_v1_CapabilityReport *report,
                  index < runtime->bridge_ports_count &&
                  index < sizeof(network->bridge_ports) / sizeof(network->bridge_ports[0]);
                  ++index) {
-                safe_copy(network->bridge_ports[network->bridge_ports_count],
+                edge_copy_text(network->bridge_ports[network->bridge_ports_count],
                           sizeof(network->bridge_ports[network->bridge_ports_count]),
                           runtime->bridge_ports[index]);
                 ++network->bridge_ports_count;
@@ -258,7 +254,7 @@ bool edge_capability_collect_network(iot_edge_v1_CapabilityReport *report,
             strlen(entry->d_name) > 32U || edge_interface_is_ap_device(entry->d_name) ||
             protected_device(entry->d_name, protected_name))
             continue;
-        safe_copy(interface_names[interface_count], sizeof(interface_names[interface_count]),
+        edge_copy_text(interface_names[interface_count], sizeof(interface_names[interface_count]),
                   entry->d_name);
         ++interface_count;
     }
@@ -288,7 +284,7 @@ bool edge_capability_collect_network(iot_edge_v1_CapabilityReport *report,
         while (index < interface_count && strcmp(interface_names[index], vlans[vlan]) != 0)
             ++index;
         if (index == interface_count) {
-            safe_copy(interface_names[interface_count], sizeof(interface_names[0]), vlans[vlan]);
+            edge_copy_text(interface_names[interface_count], sizeof(interface_names[0]), vlans[vlan]);
             ++interface_count;
         }
     }

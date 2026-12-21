@@ -11,7 +11,7 @@
 int edgenode_main(int argc, char **argv);
 struct edge_app {
     struct ev_loop *loop;
-    const edge_app_config *config;
+    edge_app_config config;
 };
 
 static unsigned loads, starts, stops, progress;
@@ -37,7 +37,7 @@ bool edge_config_load(edge_app_config *config, char *error, size_t error_size) {
 edge_app *edge_app_create(struct ev_loop *loop, const edge_app_config *config) {
     static edge_app app;
     app.loop = loop;
-    app.config = config;
+    app.config = *config;
     return &app;
 }
 
@@ -52,10 +52,10 @@ static void finish_loop(struct ev_loop *loop, struct ev_timer *timer, int events
 
 void edge_app_start(edge_app *app) {
     ++starts;
-    assert(app->config->platform_count == 2);
-    assert(app->config->platforms[0].id[0] == 1);
-    assert(app->config->platforms[1].id[0] == 2);
-    assert(app->config->imei[0]);
+    assert(app->config.platform_count == 2);
+    assert(app->config.platforms[0].id[0] == 1);
+    assert(app->config.platforms[1].id[0] == 2);
+    assert(app->config.imei[0]);
     ev_timer_init(&finish, finish_loop, .1, 0);
     ev_timer_start(app->loop, &finish);
 }

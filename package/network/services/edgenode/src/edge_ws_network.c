@@ -1,4 +1,4 @@
-#include "edge_ws_internal.h"
+#include "edge_app_internal.h"
 #include "edge_ws_system.h"
 #include "edge_ws_reports.h"
 #include "edge_network.h"
@@ -23,10 +23,10 @@ static void edge_ws_send_network_result(edge_session *session,
         edge_log_local_fault(session->platform.config->id, NULL, 0U,
                              EDGE_LOCAL_FAULT_NETWORK_CONFIG,
                              rolled_back ? 2U : 1U);
-    iot_edge_v1_Envelope *output = &session->app->envelope;
-    if (!edge_ws_init_envelope(session, output))
+    iot_edge_v1_Envelope *output = edge_ws_begin_message(session,
+        iot_edge_v1_Envelope_network_config_result_tag);
+    if (!output)
         return;
-    output->which_payload = iot_edge_v1_Envelope_network_config_result_tag;
     edge_protocol_set_bytes(&output->payload.network_config_result.request_id,
                             sizeof(output->payload.network_config_result.request_id.bytes),
                             request_id, 16U);
@@ -40,7 +40,7 @@ static void edge_ws_send_network_result(edge_session *session,
 static void edge_ws_broadcast_network_result(edge_app *app,
                                       const uint8_t request_id[16], bool success,
                                       bool rolled_back, const char *message) {
-    for (size_t index = 0U; index < app->config->platform_count; ++index) {
+    for (size_t index = 0U; index < app->config.platform_count; ++index) {
         edge_session *session = &app->sessions[index];
         if (session->websocket_open && session->enrolled)
             edge_ws_send_network_result(session, request_id, success, rolled_back, message);
@@ -101,10 +101,10 @@ static void network_timer(struct ev_loop *loop, struct ev_timer *timer, int even
     uint8_t request_id[16];
     if (!edge_network_probe_ready(session->platform.config->id, request_id))
         return;
-    iot_edge_v1_Envelope *envelope = &session->app->envelope;
-    if (!edge_ws_init_envelope(session, envelope))
+    iot_edge_v1_Envelope *envelope = edge_ws_begin_message(session,
+        iot_edge_v1_Envelope_ping_tag);
+    if (!envelope)
         return;
-    envelope->which_payload = iot_edge_v1_Envelope_ping_tag;
     if (session->network_probe.nonce == 0U ||
         memcmp(session->network_probe.request_id, request_id, sizeof(request_id)) != 0) {
         session->network_probe.nonce = session->sequence;
@@ -142,7 +142,7 @@ static void finish_network_job(edge_ws_network_job *job, const edge_network_job_
                           success ? "accepted" : "rejected", message);
     /* A failed preparation can leave no future pending-file event. */
     if (!success)
-        for (size_t i = 0; i < app->config->platform_count; ++i)
+        for (size_t i = 0; i < app->config.platform_count; ++i)
             if (app->sessions[i].capability_state != EDGE_CAPABILITY_IDLE)
                 edge_ws_queue_capability_report(&app->sessions[i], false);
     free(job);
@@ -183,7 +183,7 @@ void edge_ws_handle_network_config(edge_session *session,
         edge_copy_text(message, sizeof(message), "cannot start network configuration worker");
         goto rejected;
     }
-    const bool started = edge_network_start(request, app->config->wan_interface,
+    const bool started = edge_network_start(request, app->config.wan_interface,
                                             session->platform.config->id, sockets[1], message, sizeof(message));
     close(sockets[1]);
     if (!started) {

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "edge_vpn.h"
+#include "edge_vpn_internal.h"
 #include "edge_config.h"
 #include "edge_paths.h"
 #include "edge_version.h"
@@ -19,15 +20,11 @@
 #include <uci.h>
 #include <unistd.h>
 
-static void set_error(char *output, size_t capacity, const char *message) {
-    edge_set_error(output, capacity, message != NULL ? message : "VPN operation failed");
-}
-
-#define safe_copy edge_copy_text
+#define VPN_COMMAND_TIMEOUT_MS 15000U
 /* VPN jobs have their own process group. Keep commands in that group so the
  * supervisor can cancel a stalled job and every in-flight helper together. */
-static int vpn_run(const char *const argv[], int input, int output,
-                   unsigned timeout_ms) {
+int edge_vpn_run_command(const char *const argv[], int input, int output,
+                         unsigned timeout_ms) {
     if (getpgrp() != getpid())
         return -1;
     const pid_t parent = getpid();
@@ -63,69 +60,62 @@ static int vpn_run(const char *const argv[], int input, int output,
 }
 
 
-static bool write_all(int fd, const void *data, size_t size) {
-    const uint8_t *bytes = data;
-    size_t offset = 0U;
-    while (offset < size) {
-        const ssize_t written = write(fd, bytes + offset, size - offset);
-        if (written > 0) {
-            offset += (size_t)written;
-            continue;
-        }
-        if (written < 0 && errno == EINTR)
-            continue;
-        return false;
-    }
-    return true;
+static bool run(const char *const argv[]) {
+    return edge_vpn_run_command(argv, -1, -1, VPN_COMMAND_TIMEOUT_MS) == 0;
 }
 
-static bool hex_to_bytes(const char *input, uint8_t *output, size_t size) {
-    return input != NULL && strlen(input) == size * 2U &&
-           edge_hex_to_bytes(input, output, size);
-}
-
-#define bytes_to_hex edge_bytes_to_hex
-
-static int base64_value(char value) {
-    if (value >= 'A' && value <= 'Z')
-        return value - 'A';
-    if (value >= 'a' && value <= 'z')
-        return value - 'a' + 26;
-    if (value >= '0' && value <= '9')
-        return value - '0' + 52;
-    if (value == '+')
-        return 62;
-    if (value == '/')
-        return 63;
-    return -1;
-}
-
-static bool base64_decode_key(const char *input, uint8_t output[32]) {
-    if (input == NULL || output == NULL || strlen(input) != 44U || input[43] != '=')
-        return false;
-    size_t output_index = 0U;
-    for (size_t index = 0U; index < 44U; index += 4U) {
-        const int first = base64_value(input[index]);
-        const int second = base64_value(input[index + 1U]);
-        const int third = input[index + 2U] == '=' ? 0 : base64_value(input[index + 2U]);
-        const int fourth = input[index + 3U] == '=' ? 0 : base64_value(input[index + 3U]);
-        if (first < 0 || second < 0 || third < 0 || fourth < 0)
+/* Only short, bounded ip batches and WireGuard key/counter lines use pipes.
+ * Write the input before starting the command, then read a single result. */
+static bool run_with_io(const char *const argv[], const char *input,
+                        char *output, size_t capacity) {
+    int reader = -1;
+    if (input) {
+        int pipe_fds[2];
+        if (pipe2(pipe_fds, O_CLOEXEC) != 0)
             return false;
-        if (output_index < 32U)
-            output[output_index++] = (uint8_t)((first << 2U) | (second >> 4U));
-        if (input[index + 2U] != '=' && output_index < 32U)
-            output[output_index++] = (uint8_t)((second << 4U) | (third >> 2U));
-        if (input[index + 3U] != '=' && output_index < 32U)
-            output[output_index++] = (uint8_t)((third << 6U) | fourth);
+        const bool written = edge_write_all(pipe_fds[1], input, strlen(input));
+        close(pipe_fds[1]);
+        if (!written) {
+            close(pipe_fds[0]);
+            return false;
+        }
+        reader = pipe_fds[0];
     }
-    return output_index == 32U;
+    int result[2] = {-1, -1};
+    bool success = !output || pipe2(result, O_CLOEXEC) == 0;
+    if (success)
+        success = edge_vpn_run_command(argv, reader, result[1], VPN_COMMAND_TIMEOUT_MS) == 0;
+    if (reader >= 0)
+        close(reader);
+    if (result[1] >= 0) {
+        close(result[1]);
+        if (success) {
+            const ssize_t count = read(result[0], output, capacity - 1U);
+            success = count > 0;
+            if (success)
+                output[count] = '\0';
+        }
+        close(result[0]);
+    }
+    return success;
+}
+
+static bool run_ip_batch(const char *namespace_name, const char *commands) {
+    const char *const host[] = {"ip", "-batch", "-", NULL};
+    const char *const ns[] = {"ip", "-netns", namespace_name, "-batch", "-", NULL};
+    return run_with_io(namespace_name ? ns : host, commands, NULL, 0U);
+}
+
+static const char alphabet[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/* A 32-byte WireGuard key has 43 alphabet characters and one padding byte.
+ * The hub and wg public keys are passed through, not decoded locally. */
+static bool valid_public_key(const char *input) {
+    return strspn(input, alphabet) == 43U && input[43] == '=' && input[44] == '\0';
 }
 
 static bool base64_encode_key(const uint8_t input[32], char output[45]) {
-    static const char alphabet[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    if (input == NULL || output == NULL)
-        return false;
     size_t out = 0U;
     for (size_t index = 0U; index < 32U; index += 3U) {
         const size_t left = 32U - index;
@@ -141,7 +131,7 @@ static bool base64_encode_key(const uint8_t input[32], char output[45]) {
     return out == 44U;
 }
 
-static bool read_private_key(int fd, char output[65]) {
+static bool read_private_key(int fd, uint8_t key[32]) {
     char buffer[96];
     ssize_t count;
     do {
@@ -152,29 +142,25 @@ static bool read_private_key(int fd, char output[65]) {
         return false;
     buffer[count] = '\0';
     buffer[strcspn(buffer, "\r\n \t")] = '\0';
-    uint8_t key[32];
-    if (!hex_to_bytes(buffer, key, sizeof(key)))
-        return false;
-    safe_copy(output, 65U, buffer);
-    return true;
+    return strlen(buffer) == 64U && edge_hex_to_bytes(buffer, key, 32U);
 }
 
-static bool load_or_create_private_key(const char *key_path, char output[65]) {
+bool edge_vpn_load_key(const char *key_path, uint8_t key[32]) {
     if (mkdir(EDGE_VPN_KEY_DIRECTORY, 0700) != 0 && errno != EEXIST)
         return false;
     const int existing = open(key_path, O_RDONLY | O_CLOEXEC);
     if (existing >= 0)
-        return read_private_key(existing, output);
+        return read_private_key(existing, key);
     if (errno != ENOENT)
         return false;
 
-    uint8_t random_bytes[32];
-    if (!edge_random_bytes(random_bytes, sizeof(random_bytes)))
+    if (!edge_random_bytes(key, 32U))
         return false;
-    random_bytes[0] &= 248U;
-    random_bytes[31] &= 127U;
-    random_bytes[31] |= 64U;
-    bytes_to_hex(random_bytes, sizeof(random_bytes), output, 65U);
+    key[0] &= 248U;
+    key[31] &= 127U;
+    key[31] |= 64U;
+    char hex[65];
+    edge_bytes_to_hex(key, 32U, hex, sizeof(hex));
     char temporary[256];
     if (snprintf(temporary, sizeof(temporary), "%s.tmp.XXXXXX", key_path) >=
         (int)sizeof(temporary))
@@ -182,7 +168,7 @@ static bool load_or_create_private_key(const char *key_path, char output[65]) {
     const int created = mkostemp(temporary, O_CLOEXEC);
     if (created < 0)
         return false;
-    const bool written = write_all(created, output, 64U) && fsync(created) == 0;
+    const bool written = edge_write_all(created, hex, 64U) && fsync(created) == 0;
     if (close(created) != 0 || !written) {
         unlink(temporary);
         return false;
@@ -197,50 +183,25 @@ static bool load_or_create_private_key(const char *key_path, char output[65]) {
     if (publish_error != EEXIST)
         return false;
     const int winner = open(key_path, O_RDONLY | O_CLOEXEC);
-    return winner >= 0 && read_private_key(winner, output);
+    return winner >= 0 && read_private_key(winner, key);
 }
 
-static bool private_key_base64(const char private_hex[65], char output[45]) {
-    uint8_t private_bytes[32];
-    return hex_to_bytes(private_hex, private_bytes, sizeof(private_bytes)) &&
-           base64_encode_key(private_bytes, output);
+static bool private_key_base64(const edge_vpn_plan *plan, char output[45]) {
+    uint8_t bytes[32];
+    return edge_vpn_load_key(plan->key_path, bytes) && base64_encode_key(bytes, output);
 }
 
 static bool read_public_key(const char private_key[45], char output[45]) {
-    int input_pipe[2] = {-1, -1};
-    int output_pipe[2] = {-1, -1};
-    if (pipe2(input_pipe, O_CLOEXEC) != 0)
-        return false;
-    if (pipe2(output_pipe, O_CLOEXEC) != 0) {
-        close(input_pipe[0]);
-        close(input_pipe[1]);
-        return false;
-    }
-    char private_line[46];
-    snprintf(private_line, sizeof(private_line), "%s\n", private_key);
-    bool success = write_all(input_pipe[1], private_line, strlen(private_line));
-    close(input_pipe[1]);
-    input_pipe[1] = -1;
     const char *const command[] = {"wg", "pubkey", NULL};
-    if (success)
-        success = vpn_run(command, input_pipe[0], output_pipe[1], 15000U) == 0;
-    close(input_pipe[0]);
-    close(output_pipe[1]);
-    char public_line[64] = {0};
-    if (success) {
-        const ssize_t count = read(output_pipe[0], public_line, sizeof(public_line) - 1U);
-        success = count > 0;
-        if (success) {
-            public_line[count] = '\0';
-            public_line[strcspn(public_line, "\r\n \t")] = '\0';
-            uint8_t public_bytes[32];
-            success = base64_decode_key(public_line, public_bytes);
-        }
-    }
-    close(output_pipe[0]);
-    if (success)
-        safe_copy(output, 45U, public_line);
-    return success;
+    char private_line[46], public_line[64];
+    snprintf(private_line, sizeof(private_line), "%s\n", private_key);
+    if (!run_with_io(command, private_line, public_line, sizeof(public_line)))
+        return false;
+    public_line[strcspn(public_line, "\r\n \t")] = '\0';
+    if (!valid_public_key(public_line))
+        return false;
+    edge_copy_text(output, 45U, public_line);
+    return true;
 }
 
 static bool parse_port(const char *value, unsigned *output) {
@@ -287,7 +248,7 @@ static bool split_endpoint(const char *input, unsigned fallback_port,
         } else {
             if (length >= 256U)
                 return false;
-            safe_copy(host, 256U, input);
+            edge_copy_text(host, 256U, input);
         }
     }
     snprintf(port, 6U, "%u", fallback_port);
@@ -302,7 +263,7 @@ static bool write_atomic(const char *path, const char *content) {
     const int fd = open(temporary, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (fd < 0)
         return false;
-    const bool written = write_all(fd, content, strlen(content)) && fsync(fd) == 0;
+    const bool written = edge_write_all(fd, content, strlen(content)) && fsync(fd) == 0;
     close(fd);
     if (!written || rename(temporary, path) != 0) {
         unlink(temporary);
@@ -312,101 +273,117 @@ static bool write_atomic(const char *path, const char *content) {
 }
 
 
-static int run(const char *const args[]) { return vpn_run(args, -1, -1, 15000U); }
-static int run_namespace(const edge_vpn_session *session, const char *const args[], int output) {
-    const char *command[40] = {"ip", "netns", "exec", session->plan.namespace_name};
-    size_t count = 4U;
-    for (size_t i = 0U; args[i] != NULL; ++i) {
-        if (count >= 39U) return -1;
-        command[count++] = args[i];
-    }
-    command[count] = NULL;
-    return vpn_run(command, -1, output, 15000U);
+typedef struct {
+    struct uci_context *context;
+    struct uci_package *package;
+    bool changed;
+} vpn_config;
+
+static bool finish_package(vpn_config *config, bool success) {
+    if (success && config->changed)
+        success = uci_save(config->context, config->package) == UCI_OK &&
+                  uci_commit(config->context, &config->package, false) == UCI_OK;
+    uci_unload(config->context, config->package);
+    config->package = NULL;
+    return success;
 }
 
-static bool run_ip_batch(const char *namespace_name, const char *commands) {
-    int input_pipe[2] = {-1, -1};
-    if (commands == NULL || pipe2(input_pipe, O_CLOEXEC) != 0)
+static bool remove_section(vpn_config *config, struct uci_section *section) {
+    struct uci_ptr pointer = {.p = config->package, .s = section};
+    config->changed = true;
+    return uci_delete(config->context, &pointer) == UCI_OK;
+}
+
+static bool lan_zone(const vpn_config *config, struct uci_section *section) {
+    if (strcmp(section->type, "zone") != 0)
         return false;
-    const bool written = write_all(input_pipe[1], commands, strlen(commands));
-    close(input_pipe[1]);
-    int result = -1;
-    if (written) {
-        if (namespace_name != NULL && namespace_name[0] != '\0') {
-            const char *const argv[] = {"ip", "-netns", namespace_name, "-batch", "-", NULL};
-            result = vpn_run(argv, input_pipe[0], -1, 15000U);
-        } else {
-            const char *const argv[] = {"ip", "-batch", "-", NULL};
-            result = vpn_run(argv, input_pipe[0], -1, 15000U);
+    const char *name = uci_lookup_option_string(config->context, section, "name");
+    return name && strcmp(name, "lan") == 0;
+}
+
+static bool lan_device(vpn_config *config, struct uci_section *lan,
+                       const char *name, bool enabled) {
+    struct uci_option *devices = uci_lookup_option(config->context, lan, "device");
+    bool present = devices && devices->type == UCI_TYPE_STRING &&
+                   strcmp(devices->v.string, name) == 0;
+    if (devices && devices->type == UCI_TYPE_LIST) {
+        struct uci_element *device;
+        uci_foreach_element(&devices->v.list, device) {
+            if (strcmp(device->name, name) == 0) {
+                present = true;
+                break;
+            }
         }
     }
-    close(input_pipe[0]);
-    return result == 0;
+    if (present == enabled)
+        return true;
+    config->changed = true;
+    struct uci_ptr pointer = {.p = config->package, .s = lan, .option = "device", .value = name};
+    return (enabled ? uci_add_list(config->context, &pointer)
+                    : uci_del_list(config->context, &pointer)) == UCI_OK;
 }
 
-static bool option(struct uci_context *context, struct uci_package *package,
-                    struct uci_section *section, const char *name, const char *value) {
-    struct uci_ptr pointer = {.p = package, .s = section, .option = name, .value = value};
-    return uci_set(context, &pointer) == UCI_OK;
+static bool option(const vpn_config *config, struct uci_section *section,
+                   const char *name, const char *value) {
+    struct uci_ptr pointer = {.p = config->package, .s = section, .option = name, .value = value};
+    return uci_set(config->context, &pointer) == UCI_OK;
 }
 
-static bool firewall_resource(edge_vpn_session *session, bool enabled) {
-    struct uci_context *context = uci_alloc_context(); struct uci_package *package = NULL;
-    if (!context || uci_load(context, "firewall", &package) != UCI_OK) {
-        if (context) uci_free_context(context);
+static bool firewall_include(vpn_config *config, const edge_vpn_plan *plan, bool enabled) {
+    struct uci_section *include =
+        uci_lookup_section(config->context, config->package, plan->include_section);
+    if (!enabled)
+        return !include || remove_section(config, include);
+    if (!include) {
+        if (uci_add_section(config->context, config->package, "include", &include) != UCI_OK)
+            return false;
+        struct uci_ptr pointer = {.p = config->package, .s = include, .value = plan->include_section};
+        if (uci_rename(config->context, &pointer) != UCI_OK)
+            return false;
+    }
+    config->changed = true;
+    return option(config, include, "type", "nftables") &&
+           option(config, include, "path", plan->root_rules_path) &&
+           option(config, include, "position", "chain-post") &&
+           option(config, include, "chain", "srcnat");
+}
+
+static bool reload_firewall(void) {
+    const char *const reload[] = {"/etc/init.d/firewall", "reload", NULL};
+    return run(reload);
+}
+
+static bool firewall_resource(const edge_vpn_plan *plan, bool enabled) {
+    vpn_config config = {.context = uci_alloc_context()};
+    if (!config.context)
         return false;
+    bool success = false;
+    if (uci_load(config.context, "firewall", &config.package) == UCI_OK) {
+        struct uci_element *element;
+        uci_foreach_element(&config.package->sections, element) {
+            struct uci_section *section = uci_to_section(element);
+            if (lan_zone(&config, section)) {
+                success = lan_device(&config, section, plan->host_link, enabled) &&
+                          firewall_include(&config, plan, enabled);
+                break;
+            }
+        }
+        success = finish_package(&config, success);
     }
-    struct uci_section *lan = NULL; struct uci_element *element;
-    uci_foreach_element(&package->sections, element) {
-        struct uci_section *section = uci_to_section(element);
-        const char *name = uci_lookup_option_string(context, section, "name");
-        if (strcmp(section->type, "zone") == 0 && name && strcmp(name, "lan") == 0) { lan = section; break; }
-    }
-    bool contains = false, success = lan != NULL, changed = enabled;
-    if (lan) {
-        struct uci_option *devices = uci_lookup_option(context, lan, "device");
-        if (devices && devices->type == UCI_TYPE_LIST) {
-            uci_foreach_element(&devices->v.list, element) if (strcmp(element->name, session->plan.host_link) == 0) contains = true;
-        } else if (devices && devices->type == UCI_TYPE_STRING) contains = strcmp(devices->v.string, session->plan.host_link) == 0;
-    }
-    if (success && enabled != contains) {
-        changed = true;
-        struct uci_ptr pointer = {.p = package, .s = lan, .option = "device", .value = session->plan.host_link};
-        success = (enabled ? uci_add_list(context, &pointer) : uci_del_list(context, &pointer)) == UCI_OK;
-    }
-    struct uci_section *include = uci_lookup_section(context, package, session->plan.include_section);
-    if (success && !enabled && include) {
-        changed = true;
-        struct uci_ptr pointer = {.p = package, .s = include}; success = uci_delete(context, &pointer) == UCI_OK;
-    }
-    if (success && enabled && !include) {
-        success = uci_add_section(context, package, "include", &include) == UCI_OK;
-        if (success) { struct uci_ptr pointer = {.p = package, .s = include, .value = session->plan.include_section}; success = uci_rename(context, &pointer) == UCI_OK; }
-    }
-    if (success && enabled) success = option(context, package, include, "type", "nftables") &&
-        option(context, package, include, "path", session->plan.root_rules_path) &&
-        option(context, package, include, "position", "chain-post") && option(context, package, include, "chain", "srcnat");
-    if (success && changed) success = uci_save(context, package) == UCI_OK && uci_commit(context, &package, false) == UCI_OK;
-    uci_unload(context, package); uci_free_context(context);
-    if (!success || !changed) return success;
-    const char *const reload[] = {"/etc/init.d/firewall", "reload", NULL}; return run(reload) == 0;
+    uci_free_context(config.context);
+    return success && (!config.changed || reload_firewall());
 }
 
 static bool collect_transfer(edge_vpn_session *session) {
-    if (!session->enabled) return false;
-    int output_pipe[2] = {-1, -1};
-    if (pipe2(output_pipe, O_CLOEXEC) != 0) return false;
-    const char *const command[] = {"wg", "show", "wg", "transfer", NULL};
-    bool success = run_namespace(session, command, output_pipe[1]) == 0;
-    close(output_pipe[1]);
-    char data[192] = {0};
-    if (success) {
-        const ssize_t count = read(output_pipe[0], data, sizeof(data) - 1U);
-        success = count > 0;
-    }
-    close(output_pipe[0]);
-    char public_key[45]; unsigned long long rx = 0U, tx = 0U;
-    if (!success || sscanf(data, "%44s %llu %llu", public_key, &rx, &tx) != 3) return false;
+    if (!session->enabled)
+        return false;
+    const char *const command[] = {"ip", "netns", "exec", session->plan.namespace_name,
+                                   "wg", "show", "wg", "transfer", NULL};
+    char data[192], public_key[45];
+    unsigned long long rx = 0U, tx = 0U;
+    if (!run_with_io(command, NULL, data, sizeof(data)) ||
+        sscanf(data, "%44s %llu %llu", public_key, &rx, &tx) != 3)
+        return false;
     edge_vpn_traffic *traffic = &session->traffic;
     traffic->download += traffic->primed && rx >= traffic->raw_rx ? rx - traffic->raw_rx : rx;
     traffic->upload += traffic->primed && tx >= traffic->raw_tx ? tx - traffic->raw_tx : tx;
@@ -434,115 +411,205 @@ static bool managed_id(const char *name, const char *prefix) {
     return true;
 }
 
-static bool link_exists(const char *name) {
-    char path[80]; snprintf(path, sizeof(path), "/sys/class/net/%s", name);
-    return access(path, F_OK) == 0;
+static bool remove_link(const char *name) {
+    char path[80];
+    snprintf(path, sizeof(path), "/sys/class/net/%s", name);
+    const char *const remove[] = {"ip", "link", "delete", name, NULL};
+    return access(path, F_OK) != 0 || run(remove);
+}
+
+static bool remove_namespace(const char *name) {
+    const char *const remove[] = {"ip", "netns", "delete", name, NULL};
+    return run(remove);
+}
+
+static bool recover_legacy(vpn_config *config, bool *legacy) {
+    if (uci_load(config->context, "network", &config->package) != UCI_OK)
+        return false;
+    struct uci_section *peer = uci_lookup_section(config->context, config->package, "iot_server");
+    const char *description = peer ? uci_lookup_option_string(config->context, peer, "description") : NULL;
+    *legacy = peer && strcmp(peer->type, "wireguard_wg") == 0 &&
+              description && strcmp(description, "IoT VPN Hub") == 0;
+    bool success = !*legacy || remove_section(config, peer);
+    if (*legacy && success) {
+        struct uci_section *wg = uci_lookup_section(config->context, config->package, "wg");
+        if (wg)
+            success = remove_section(config, wg);
+    }
+    return finish_package(config, success);
+}
+
+static bool managed_include(const vpn_config *config, struct uci_section *section, bool legacy) {
+    if (strcmp(section->type, "include") != 0)
+        return false;
+    if (managed_id(section->e.name, "edgenode_vpn_"))
+        return true;
+    const char *path = legacy ? uci_lookup_option_string(config->context, section, "path") : NULL;
+    return path && (strcmp(path, EDGE_RUNTIME_DIR "/vpn-dstnat.nft") == 0 ||
+                    strcmp(path, EDGE_RUNTIME_DIR "/vpn-forward.nft") == 0 ||
+                    strcmp(path, EDGE_RUNTIME_DIR "/vpn-srcnat.nft") == 0);
+}
+
+static bool recover_firewall(vpn_config *config, bool legacy) {
+    config->changed = false;
+    if (uci_load(config->context, "firewall", &config->package) != UCI_OK)
+        return false;
+    bool success = true;
+    struct uci_element *element, *next;
+    uci_foreach_element_safe(&config->package->sections, next, element) {
+        struct uci_section *section = uci_to_section(element);
+        if (managed_include(config, section, legacy)) {
+            if (!remove_section(config, section)) {
+                success = false;
+                break;
+            }
+        } else if (lan_zone(config, section)) {
+            for (size_t slot = 0; success && slot < EDGE_MAX_PLATFORMS; ++slot) {
+                char name[16];
+                snprintf(name, sizeof(name), "envpn%uh", (unsigned)slot);
+                success = lan_device(config, section, name, false);
+            }
+            if (success && legacy) {
+                struct uci_ptr pointer = {.p = config->package, .s = section,
+                                          .option = "network", .value = "wg"};
+                success = uci_del_list(config->context, &pointer) == UCI_OK;
+                config->changed = true;
+            }
+        }
+    }
+    return finish_package(config, success);
 }
 
 bool edge_vpn_recover_resources(void) {
-    // The app owns cleanup on startup, including platforms removed or reordered in UCI.
+    /* Startup owns cleanup even for platforms removed or reordered in UCI. */
     DIR *directory = opendir("/var/run/netns");
     if (directory) {
         struct dirent *entry;
-        while ((entry = readdir(directory)) != NULL) if (managed_id(entry->d_name, "envpn_")) {
-            const char *const remove[] = {"ip", "netns", "delete", entry->d_name, NULL};
-            if (run(remove) != 0) { closedir(directory); return false; }
+        while ((entry = readdir(directory)) != NULL) {
+            if (managed_id(entry->d_name, "envpn_") && !remove_namespace(entry->d_name)) {
+                closedir(directory);
+                return false;
+            }
         }
         closedir(directory);
-    } else if (errno != ENOENT) return false;
+    } else if (errno != ENOENT) {
+        return false;
+    }
     for (size_t slot = 0; slot < EDGE_MAX_PLATFORMS; ++slot) {
         char name[16];
         for (size_t kind = 0; kind < 2U; ++kind) {
             snprintf(name, sizeof(name), "envpn%u%c", (unsigned)slot, kind ? 'w' : 'h');
-            if (link_exists(name)) {
-                const char *const remove[] = {"ip", "link", "delete", name, NULL};
-                if (run(remove) != 0) return false;
-            }
+            if (!remove_link(name))
+                return false;
         }
     }
-    struct uci_context *context = uci_alloc_context(); struct uci_package *package = NULL;
-    if (!context) return false;
-    bool success = uci_load(context, "network", &package) == UCI_OK, legacy = false;
-    if (success) {
-        struct uci_section *peer = uci_lookup_section(context, package, "iot_server");
-        const char *description = peer ? uci_lookup_option_string(context, peer, "description") : NULL;
-        legacy = peer && strcmp(peer->type, "wireguard_wg") == 0 && description && strcmp(description, "IoT VPN Hub") == 0;
-        if (legacy) {
-            const char *const names[] = {"iot_server", "wg"};
-            for (size_t i = 0; success && i < 2U; ++i) {
-                struct uci_section *section = uci_lookup_section(context, package, names[i]);
-                if (section) { struct uci_ptr pointer = {.p = package, .s = section}; success = uci_delete(context, &pointer) == UCI_OK; }
-            }
-            if (success) success = uci_save(context, package) == UCI_OK && uci_commit(context, &package, false) == UCI_OK;
-        }
-        uci_unload(context, package); package = NULL;
-    }
-    bool changed = false;
-    if (success) success = uci_load(context, "firewall", &package) == UCI_OK;
-    if (success) {
-        struct uci_element *element, *next;
-        uci_foreach_element_safe(&package->sections, next, element) {
-            struct uci_section *section = uci_to_section(element);
-            const char *path = uci_lookup_option_string(context, section, "path");
-            if (strcmp(section->type, "include") == 0 &&
-                (managed_id(section->e.name, "edgenode_vpn_") ||
-                 (legacy && path && (strcmp(path, EDGE_RUNTIME_DIR "/vpn-dstnat.nft") == 0 ||
-                    strcmp(path, EDGE_RUNTIME_DIR "/vpn-forward.nft") == 0 || strcmp(path, EDGE_RUNTIME_DIR "/vpn-srcnat.nft") == 0)))) {
-                struct uci_ptr pointer = {.p = package, .s = section};
-                success = uci_delete(context, &pointer) == UCI_OK; changed = true;
-                if (!success) break;
-                continue;
-            }
-            const char *zone = uci_lookup_option_string(context, section, "name");
-            if (strcmp(section->type, "zone") != 0 || !zone || strcmp(zone, "lan") != 0) continue;
-            for (size_t slot = 0; success && slot < EDGE_MAX_PLATFORMS; ++slot) {
-                char name[16]; snprintf(name, sizeof(name), "envpn%uh", (unsigned)slot);
-                struct uci_option *devices = uci_lookup_option(context, section, "device");
-                bool present = devices && devices->type == UCI_TYPE_STRING && strcmp(devices->v.string, name) == 0;
-                if (devices && devices->type == UCI_TYPE_LIST) {
-                    struct uci_element *device;
-                    uci_foreach_element(&devices->v.list, device) if (strcmp(device->name, name) == 0) present = true;
-                }
-                if (present) { struct uci_ptr pointer = {.p = package, .s = section, .option = "device", .value = name}; success = uci_del_list(context, &pointer) == UCI_OK; changed = true; }
-            }
-            if (success && legacy) { struct uci_ptr pointer = {.p = package, .s = section, .option = "network", .value = "wg"}; success = uci_del_list(context, &pointer) == UCI_OK; changed = true; }
-        }
-        if (success && changed) success = uci_save(context, package) == UCI_OK && uci_commit(context, &package, false) == UCI_OK;
-        uci_unload(context, package);
-    }
-    uci_free_context(context);
-    if (success && legacy) {
-        // Preserve the legacy private key for rollback; only remove daemon-owned runtime rules.
+    vpn_config config = {.context = uci_alloc_context()};
+    if (!config.context)
+        return false;
+    bool legacy = false;
+    const bool success = recover_legacy(&config, &legacy) && recover_firewall(&config, legacy);
+    uci_free_context(config.context);
+    if (!success)
+        return false;
+    if (legacy) {
+        /* Preserve the legacy private key for rollback. */
         unlink("/usr/share/nftables.d/chain-pre/dstnat/30-edgenode-vpn.nft");
         unlink("/usr/share/nftables.d/chain-pre/forward/30-edgenode-vpn.nft");
         unlink("/usr/share/nftables.d/chain-pre/srcnat/30-edgenode-vpn.nft");
-        const char *const reload[] = {"ubus", "call", "network", "reload", NULL}; success = run(reload) == 0;
+        const char *const reload[] = {"ubus", "call", "network", "reload", NULL};
+        if (!run(reload))
+            return false;
     }
-    if (success && changed) { const char *const reload[] = {"/etc/init.d/firewall", "reload", NULL}; success = run(reload) == 0; }
-    return success;
+    return !config.changed || reload_firewall();
 }
 
 bool edge_vpn_collect_capability(edge_vpn_session *session, iot_edge_v1_VpnCapabilities *capability) {
     if (!session || !capability || access("/proc/self/ns/net", F_OK) != 0) return false;
     memset(capability, 0, sizeof(*capability));
-    char private_hex[65], private_key[45], public_key[45];
-    if (!load_or_create_private_key(session->plan.key_path, private_hex) || !private_key_base64(private_hex, private_key) || !read_public_key(private_key, public_key)) return false;
+    char private_key[45], public_key[45];
+    if (!private_key_base64(&session->plan, private_key) ||
+        !read_public_key(private_key, public_key))
+        return false;
     capability->supports_vpn = true;
-    safe_copy(capability->wireguard_version, sizeof(capability->wireguard_version), "kernel-netns");
-    safe_copy(capability->agent_version, sizeof(capability->agent_version), EDGE_SOFTWARE_VERSION);
-    safe_copy(capability->public_key, sizeof(capability->public_key), public_key);
+    edge_copy_text(capability->wireguard_version, sizeof(capability->wireguard_version), "kernel-netns");
+    edge_copy_text(capability->agent_version, sizeof(capability->agent_version), EDGE_SOFTWARE_VERSION);
+    edge_copy_text(capability->public_key, sizeof(capability->public_key), public_key);
     return true;
+}
+
+typedef struct {
+    char host[512], setup[512], routes[512];
+} vpn_batches;
+
+/* Validate every bounded batch before creating namespace resources. */
+static bool prepare_batches(vpn_batches *batch, const edge_vpn_plan *plan,
+                            const char *edge_address) {
+    char peer_link[sizeof(plan->host_link)];
+    edge_copy_text(peer_link, sizeof(peer_link), plan->host_link);
+    peer_link[strlen(peer_link) - 1U] = 'p';
+    const int host = snprintf(
+        batch->host, sizeof(batch->host),
+        "link set %s netns %s\n"
+        "link add %s type veth peer name %s\n"
+        "link set %s netns %s\n"
+        "addr add %s dev %s\n"
+        "link set %s up\n",
+        plan->transport_link, plan->namespace_name, plan->host_link, peer_link,
+        peer_link, plan->namespace_name, plan->host_address, plan->host_link, plan->host_link);
+    const int setup = snprintf(
+        batch->setup, sizeof(batch->setup),
+        "link set %s name wg\n"
+        "link set %s name uplink\n"
+        "addr add %s dev uplink\n"
+        "link set uplink up\n"
+        "addr add %s dev wg\n"
+        "link set lo up\n"
+        "route add default via %s dev uplink\n",
+        plan->transport_link, peer_link, plan->peer_address, edge_address, plan->host_ip);
+    /* DNAT targets may be inside another platform's virtual pool. Incoming
+     * WG packets use the LAN transit table after translation. */
+    const int routes = snprintf(
+        batch->routes, sizeof(batch->routes),
+        "link set wg mtu 1280 up\n"
+        "route add 100.96.0.0/11 dev wg\n"
+        "route add 172.16.0.0/12 dev wg\n"
+        "route add table 200 default via %s dev uplink\n"
+        "rule add priority 100 iif wg lookup 200\n",
+        plan->host_ip);
+    return host > 0 && (size_t)host < sizeof(batch->host) &&
+           setup > 0 && (size_t)setup < sizeof(batch->setup) &&
+           routes > 0 && (size_t)routes < sizeof(batch->routes);
+}
+
+static bool activate_tunnel(const edge_vpn_plan *plan, const vpn_batches *batch,
+                            const char *rules) {
+    const char *const nft[] = {"ip", "netns", "exec", plan->namespace_name,
+                               "nft", "-f", plan->rules_path, NULL};
+    const char *const forwarding[] = {
+        "ip", "netns", "exec", plan->namespace_name, "sysctl", "-q", "-w",
+        "net.ipv4.ip_forward=1", "net.ipv4.conf.all.rp_filter=0",
+        "net.ipv4.conf.uplink.rp_filter=0", "net.ipv4.conf.wg.rp_filter=0",
+        "net.ipv4.tcp_mtu_probing=1", NULL};
+    char root_rules[256];
+    snprintf(root_rules, sizeof(root_rules), "iifname \"%s\" ip saddr %s masquerade\n",
+             plan->host_link, plan->peer_host);
+    /* Install restrictions and root return-path translation before allowing WG traffic. */
+    return run_ip_batch(NULL, batch->host) &&
+           run_ip_batch(plan->namespace_name, batch->setup) &&
+           write_atomic(plan->rules_path, rules) && run(nft) &&
+           write_atomic(plan->root_rules_path, root_rules) && firewall_resource(plan, true) &&
+           run_ip_batch(plan->namespace_name, batch->routes) && run(forwarding);
 }
 
 edge_vpn_result edge_vpn_apply(edge_vpn_session *session,
                                const iot_edge_v1_VpnConfigRequest *request,
                                char *error, size_t error_size) {
     if (!session || !request || request->request_id.size != 16U || !request->config_version) {
-        set_error(error, error_size, "invalid VPN request identity or version");
+        edge_set_error(error, error_size, "invalid VPN request identity or version");
         return EDGE_VPN_FAILED;
     }
     if (request->config_version < session->applied_version) {
-        set_error(error, error_size, "stale VPN configuration version");
+        edge_set_error(error, error_size, "stale VPN configuration version");
         return EDGE_VPN_STALE;
     }
     if (request->config_version == session->applied_version && request->enabled == session->enabled)
@@ -552,85 +619,42 @@ edge_vpn_result edge_vpn_apply(edge_vpn_session *session,
         session->applied_version = request->config_version;
         return EDGE_VPN_APPLIED;
     }
-    char rules[8192], private_hex[65], private_key[45], endpoint_host[256], endpoint_port[6], endpoint[272]; uint8_t public_key[32];
-    if (!edge_vpn_plan_rules(&session->plan, request, rules, sizeof(rules), error, error_size) ||
-        !base64_decode_key(request->hub_public_key, public_key) ||
+    const edge_vpn_plan *plan = &session->plan;
+    char rules[8192], private_key[45], endpoint_host[256], endpoint_port[6], endpoint[272];
+    if (!edge_vpn_plan_rules(plan, request, rules, sizeof(rules), error, error_size) ||
+        !valid_public_key(request->hub_public_key) ||
         !split_endpoint(request->hub_endpoint, request->hub_listen_port, endpoint_host, endpoint_port)) {
-        set_error(error, error_size, "invalid VPN network configuration");
+        edge_set_error(error, error_size, "invalid VPN network configuration");
         return EDGE_VPN_FAILED;
     }
-    if (!load_or_create_private_key(session->plan.key_path, private_hex) || !private_key_base64(private_hex, private_key) ||
+    if (!private_key_base64(plan, private_key) ||
         (mkdir(EDGE_RUNTIME_DIR, 0755) != 0 && errno != EEXIST)) {
-        set_error(error, error_size, "cannot load platform VPN key");
+        edge_set_error(error, error_size, "cannot load platform VPN key");
         return EDGE_VPN_FAILED;
     }
     snprintf(endpoint, sizeof(endpoint), strchr(endpoint_host, ':') ? "[%s]:%s" : "%s:%s", endpoint_host, endpoint_port);
     edge_vpn_shutdown(session);
-    char secret[] = EDGE_RUNTIME_DIR "/vpn-private.XXXXXX"; const int key_file = mkstemp(secret);
+    char secret[] = EDGE_RUNTIME_DIR "/vpn-private.XXXXXX";
+    const int key_file = mkstemp(secret);
     if (key_file < 0) {
-        set_error(error, error_size, "cannot stage platform VPN key");
+        edge_set_error(error, error_size, "cannot stage platform VPN key");
         return EDGE_VPN_FAILED;
     }
-    bool success = write_all(key_file, private_key, strlen(private_key)); close(key_file);
-    char peer_link[16]; safe_copy(peer_link, sizeof(peer_link), session->plan.host_link); peer_link[strlen(peer_link) - 1U] = 'p';
-    const char *const namespace_add[] = {"ip", "netns", "add", session->plan.namespace_name, NULL};
-    const char *const wg_add[] = {"ip", "link", "add", session->plan.transport_link, "type", "wireguard", NULL};
-    const char *const wg_set[] = {"wg", "set", session->plan.transport_link, "private-key", secret, "peer", request->hub_public_key, "endpoint", endpoint, "allowed-ips", "100.96.0.0/11,172.16.0.0/12", "persistent-keepalive", "30", NULL};
-    const char *const forwarding[] = {"sysctl", "-q", "-w", "net.ipv4.ip_forward=1", "net.ipv4.conf.all.rp_filter=0", "net.ipv4.conf.uplink.rp_filter=0", "net.ipv4.conf.wg.rp_filter=0", "net.ipv4.tcp_mtu_probing=1", NULL};
-    const char *const nft[] = {"nft", "-f", session->plan.rules_path, NULL};
-    char host_batch[512], ns_setup_batch[512], ns_route_batch[512];
-    const int host_batch_len = snprintf(
-        host_batch, sizeof(host_batch),
-        "link set %s netns %s\n"
-        "link add %s type veth peer name %s\n"
-        "link set %s netns %s\n"
-        "addr add %s dev %s\n"
-        "link set %s up\n",
-        session->plan.transport_link, session->plan.namespace_name,
-        session->plan.host_link, peer_link,
-        peer_link, session->plan.namespace_name,
-        session->plan.host_address, session->plan.host_link,
-        session->plan.host_link);
-    const int ns_setup_len = snprintf(
-        ns_setup_batch, sizeof(ns_setup_batch),
-        "link set %s name wg\n"
-        "link set %s name uplink\n"
-        "addr add %s dev uplink\n"
-        "link set uplink up\n"
-        "addr add %s dev wg\n"
-        "link set lo up\n"
-        "route add default via %s dev uplink\n",
-        session->plan.transport_link, peer_link,
-        session->plan.peer_address, request->edge_address,
-        session->plan.host_ip);
-    // DNAT targets may themselves be inside another platform's virtual pool.
-    // Incoming WG packets always use the LAN transit table after translation.
-    const int ns_route_len = snprintf(
-        ns_route_batch, sizeof(ns_route_batch),
-        "link set wg mtu 1280 up\n"
-        "route add 100.96.0.0/11 dev wg\n"
-        "route add 172.16.0.0/12 dev wg\n"
-        "route add table 200 default via %s dev uplink\n"
-        "rule add priority 100 iif wg lookup 200\n",
-        session->plan.host_ip);
-    success = success && host_batch_len > 0 && (size_t)host_batch_len < sizeof(host_batch) &&
-              ns_setup_len > 0 && (size_t)ns_setup_len < sizeof(ns_setup_batch) &&
-              ns_route_len > 0 && (size_t)ns_route_len < sizeof(ns_route_batch) &&
-              run(namespace_add) == 0 && run(wg_add) == 0 && run(wg_set) == 0;
+    const bool staged = edge_write_all(key_file, private_key, strlen(private_key));
+    close(key_file);
+    const char *const namespace_add[] = {"ip", "netns", "add", plan->namespace_name, NULL};
+    const char *const wg_add[] = {"ip", "link", "add", plan->transport_link, "type", "wireguard", NULL};
+    const char *const wg_set[] = {
+        "wg", "set", plan->transport_link, "private-key", secret, "peer", request->hub_public_key,
+        "endpoint", endpoint, "allowed-ips", "100.96.0.0/11,172.16.0.0/12",
+        "persistent-keepalive", "30", NULL};
+    vpn_batches batch;
+    const bool created = staged && prepare_batches(&batch, plan, request->edge_address) &&
+                         run(namespace_add) && run(wg_add) && run(wg_set);
     unlink(secret);
-    success = success && run_ip_batch(NULL, host_batch) &&
-              run_ip_batch(session->plan.namespace_name, ns_setup_batch) &&
-              write_atomic(session->plan.rules_path, rules) &&
-              run_namespace(session, nft, -1) == 0;
-    char root_rules[256]; snprintf(root_rules, sizeof(root_rules), "iifname \"%s\" ip saddr %s masquerade\n", session->plan.host_link, session->plan.peer_host);
-    // Install restrictions and root return-path translation before allowing WG traffic.
-    success = success && write_atomic(session->plan.root_rules_path, root_rules) &&
-              firewall_resource(session, true) &&
-              run_ip_batch(session->plan.namespace_name, ns_route_batch) &&
-              run_namespace(session, forwarding, -1) == 0;
-    if (!success) {
+    if (!created || !activate_tunnel(plan, &batch, rules)) {
         edge_vpn_shutdown(session);
-        set_error(error, error_size, "cannot apply platform-isolated VPN");
+        edge_set_error(error, error_size, "cannot apply platform-isolated VPN");
         return EDGE_VPN_FAILED;
     }
     session->enabled = true;
@@ -644,15 +668,16 @@ void edge_vpn_shutdown(edge_vpn_session *session) {
     if (!session || !session->plan.namespace_name[0]) return;
     (void)collect_transfer(session);
     session->enabled = false; session->traffic.primed = false;
-    const char *const namespace_remove[] = {"ip", "netns", "delete", session->plan.namespace_name, NULL};
-    const char *const link_remove[] = {"ip", "link", "delete", session->plan.host_link, NULL};
-    const char *const transport_remove[] = {"ip", "link", "delete", session->plan.transport_link, NULL};
-    char namespace_path[80]; snprintf(namespace_path, sizeof(namespace_path), "/var/run/netns/%s", session->plan.namespace_name);
-    if (access(namespace_path, F_OK) == 0) (void)run(namespace_remove);
-    if (link_exists(session->plan.host_link)) (void)run(link_remove);
-    if (link_exists(session->plan.transport_link)) (void)run(transport_remove);
-    (void)firewall_resource(session, false);
-    unlink(session->plan.rules_path); unlink(session->plan.root_rules_path);
+    const edge_vpn_plan *plan = &session->plan;
+    char namespace_path[80];
+    snprintf(namespace_path, sizeof(namespace_path), "/var/run/netns/%s", plan->namespace_name);
+    if (access(namespace_path, F_OK) == 0)
+        (void)remove_namespace(plan->namespace_name);
+    (void)remove_link(plan->host_link);
+    (void)remove_link(plan->transport_link);
+    (void)firewall_resource(plan, false);
+    unlink(plan->rules_path);
+    unlink(plan->root_rules_path);
 }
 
 bool edge_vpn_sample(edge_vpn_session *session, uint64_t now_ms, iot_edge_v1_TcpTraffic *report) {

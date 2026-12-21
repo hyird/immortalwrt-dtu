@@ -9,12 +9,12 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
 
 #include "edge_capability.h"
 #include "edge_config.h"
 #include "edge_process.h"
+#include "edge_util.h"
 
 typedef struct {
     bool active;
@@ -34,21 +34,14 @@ typedef struct {
 
 static terminal_state terminals[EDGE_MAX_PLATFORMS];
 
-static uint64_t terminal_now_ms(void) {
-    struct timespec now;
-    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0U;
-    return (uint64_t)now.tv_sec * 1000U + (uint64_t)now.tv_nsec / 1000000U;
-}
-
 void edge_terminal_reap(void) {
-    const uint64_t now = terminal_now_ms();
+    const uint64_t now = edge_monotonic_ms();
     for (size_t index = 0U; index < EDGE_MAX_PLATFORMS; ++index) {
         terminal_state *terminal = &terminals[index];
         if (terminal->active || terminal->child <= 0) continue;
-        const pid_t waited = waitpid(terminal->child, NULL, WNOHANG);
-        if (waited == terminal->child || (waited < 0 && errno == ECHILD)) {
+        if (edge_process_reap_nonblock(&terminal->child)) {
             memset(terminal, 0, sizeof(*terminal));
-        } else if (waited == 0 && !terminal->kill_sent && now >= terminal->kill_after_ms) {
+        } else if (!terminal->kill_sent && now >= terminal->kill_after_ms) {
             (void)kill(terminal->child, SIGKILL);
             terminal->kill_sent = true;
         }
@@ -57,26 +50,14 @@ void edge_terminal_reap(void) {
 
 static void terminate_later(terminal_state *terminal) {
     terminal->active = false;
-    if (terminal->child > 0) {
-        /* libev may already have reaped the shell before disconnect/stop
-         * cancels its pending callback. Never signal a recycled PID. */
-        const pid_t waited = waitpid(terminal->child, NULL, WNOHANG);
-        if (waited == terminal->child || (waited < 0 && errno == ECHILD)) {
-            memset(terminal, 0, sizeof(*terminal));
-            return;
-        }
-        if (waited == 0)
-            (void)kill(terminal->child, SIGHUP);
-        terminal->kill_after_ms = terminal_now_ms() + 100U;
-        terminal->kill_sent = false;
-    } else {
+    /* libev may already have reaped the shell. Never signal a recycled PID. */
+    if (edge_process_reap_nonblock(&terminal->child)) {
         memset(terminal, 0, sizeof(*terminal));
+        return;
     }
-}
-
-static void set_error(char *output, size_t capacity, const char *message) {
-    if (output != NULL && capacity != 0U)
-        snprintf(output, capacity, "%s", message);
+    (void)kill(terminal->child, SIGHUP);
+    terminal->kill_after_ms = edge_monotonic_ms() + 100U;
+    terminal->kill_sent = false;
 }
 
 static terminal_state *find_terminal(const uint8_t terminal_id[16]) {
@@ -110,22 +91,22 @@ static terminal_state *available_terminal(void) {
 pid_t edge_terminal_open(const iot_edge_v1_TerminalOpen *request,
                          char *error, size_t error_size) {
     if (!edge_capability_has_terminal()) {
-        set_error(error, error_size, "terminal PTY is unavailable");
+        edge_set_error(error, error_size, "terminal PTY is unavailable");
         return -1;
     }
     if (request == NULL || request->terminal_id.size != 16U ||
         request->columns < 20U || request->columns > 500U ||
         request->rows < 5U || request->rows > 200U) {
-        set_error(error, error_size, "terminal request is invalid");
+        edge_set_error(error, error_size, "terminal request is invalid");
         return -1;
     }
     if (find_terminal(request->terminal_id.bytes) != NULL) {
-        set_error(error, error_size, "terminal is already active");
+        edge_set_error(error, error_size, "terminal is already active");
         return -1;
     }
     terminal_state *terminal = available_terminal();
     if (terminal == NULL) {
-        set_error(error, error_size, "terminal capacity reached");
+        edge_set_error(error, error_size, "terminal capacity reached");
         return -1;
     }
     struct winsize size = {
@@ -135,7 +116,7 @@ pid_t edge_terminal_open(const iot_edge_v1_TerminalOpen *request,
     int master = -1;
     const pid_t child = forkpty(&master, NULL, NULL, &size);
     if (child < 0) {
-        set_error(error, error_size, "cannot open terminal pty");
+        edge_set_error(error, error_size, "cannot open terminal pty");
         return -1;
     }
     if (child == 0) {
@@ -150,7 +131,7 @@ pid_t edge_terminal_open(const iot_edge_v1_TerminalOpen *request,
         memset(terminal, 0, sizeof(*terminal));
         terminal->child = child;
         terminate_later(terminal);
-        set_error(error, error_size, "cannot configure terminal pty");
+        edge_set_error(error, error_size, "cannot configure terminal pty");
         return -1;
     }
     memset(terminal, 0, sizeof(*terminal));

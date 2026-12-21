@@ -1,4 +1,3 @@
-#include "edge_config.h"
 #include "edge_protocol.h"
 #include "edge_spool.h"
 #include <stdio.h>
@@ -6,22 +5,6 @@
 #include <string.h>
 #include <unistd.h>
 
-bool edge_config_parse_uuid(const char *text, uint8_t output[16]) {
-    unsigned value;
-    for (size_t i = 0, pos = 0; i < 16; ++i) {
-        if (text[pos] == '-') ++pos;
-        if (sscanf(text + pos, "%2x", &value) != 1) return false;
-        output[i] = (uint8_t)value; pos += 2;
-    }
-    return true;
-}
-void edge_config_format_uuid(const uint8_t value[16], char output[37]) {
-    size_t pos = 0;
-    for (size_t i = 0; i < 16; ++i) {
-        if (i == 4 || i == 6 || i == 8 || i == 10) output[pos++] = '-';
-        snprintf(output + pos, 3, "%02x", value[i]); pos += 2;
-    }
-}
 static void require(bool ok, const char *reason) {
     if (!ok) { fprintf(stderr, "%s\n", reason); exit(1); }
 }

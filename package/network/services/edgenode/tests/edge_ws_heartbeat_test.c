@@ -11,8 +11,8 @@
 /* Inspect the actual bounded worker queue before the event loop drains it. */
 static void check_report(edge_session *session, uint64_t epoch) {
     edge_ws_bridge *bridge = session->transport.worker;
-    edge_ws_packet *packet = bridge->head;
-    assert(packet && !packet->next && bridge->packets == 1U);
+    edge_ws_packet *packet = bridge->queue.head;
+    assert(packet && !packet->next && bridge->queue.packets == 1U);
     iot_edge_v1_Envelope incoming = iot_edge_v1_Envelope_init_zero;
     assert(edge_protocol_decode(packet->bytes, packet->size, &incoming, NULL));
     assert(incoming.which_payload == iot_edge_v1_Envelope_heartbeat_tag);
@@ -28,15 +28,14 @@ static void check_report(edge_session *session, uint64_t epoch) {
     assert(ev_timer_remaining(session->app->loop, &session->status_report_timer) == 900.0);
     edge_protocol_release(&incoming);
     free(packet);
-    bridge->head = bridge->tail = NULL;
-    bridge->bytes = bridge->packets = 0U;
+    bridge->queue = (edge_ws_queue){0};
 }
 
 int main(void) {
     edge_app *app = calloc(1U, sizeof(*app));
     assert(app);
-    const edge_app_config config = {.platform_count = 1U, .platforms = {{.id = {1U}}}};
-    app->config = &config;
+    app->config.platform_count = 1U;
+    app->config.platforms[0].id[0] = 1U;
     app->loop = ev_loop_new(0);
     assert(app->loop);
     app->traffic.query_fd = -1;
@@ -44,7 +43,7 @@ int main(void) {
     app->traffic.windows[0].upload = 37U;
     edge_session *session = &app->sessions[0];
     session->app = app;
-    session->platform.config = &config.platforms[0];
+    session->platform.config = &app->config.platforms[0];
     session->websocket_open = true;
     session->vpn.traffic.download = 19U;
     session->platform.spool.active_config.revision = 42U;
@@ -52,7 +51,7 @@ int main(void) {
                              .limit = EDGE_WS_IPC_MESSAGE_LIMIT};
     session->transport.worker = &bridge;
     edge_ws_start_status_reports(session, 300U, false);
-    assert(!bridge.head && ev_timer_remaining(app->loop, &session->status_report_timer) == 300.0);
+    assert(!bridge.queue.head && ev_timer_remaining(app->loop, &session->status_report_timer) == 300.0);
 
     session->enrolled = true;
     session->node_id[0] = 2U;
@@ -69,16 +68,16 @@ int main(void) {
     session->last_report_ms = 0U;
     edge_command_clock_reset(&session->command_clock);
     assert(edge_command_clock_accept_hello(&session->command_clock, 1700000000000LL, 1U, 2U));
-    bridge.bytes = EDGE_WS_QUEUE_LIMIT;
+    bridge.queue.bytes = EDGE_WS_QUEUE_LIMIT;
     edge_ws_start_status_reports(session, 900U, true);
-    assert(!bridge.head && session->last_report_ms == 0U);
+    assert(!bridge.queue.head && session->last_report_ms == 0U);
     assert(session->command_clock.valid && !session->command_clock.pending);
     assert(ev_is_active(&session->status_report_timer));
     /* Move the fallback deadline close to expiry before returning credit. */
     ev_timer_stop(app->loop, &session->status_report_timer);
     ev_timer_set(&session->status_report_timer, 1.0, 900.0);
     ev_timer_start(app->loop, &session->status_report_timer);
-    bridge.bytes = 0U;
+    bridge.queue.bytes = 0U;
     edge_ws_report_transport_writable(session);
     edge_ws_report_transport_writable(session);
     check_report(session, 8U);

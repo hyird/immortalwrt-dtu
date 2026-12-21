@@ -12,14 +12,14 @@ void edge_ws_send_outbox_window(edge_session *session) {
         return;
     while (session->platform.spool.outbox.in_flight < EDGE_OUTBOX_WINDOW) {
         /* Do not start ACK deadlines for an unbounded local socket backlog. */
-        if (edge_ws_transport_queued_bytes(&session->transport) >= 65536) return;
+        if (edge_ws_transport_queued_bytes(&session->transport) >= EDGE_WS_SEND_HIGH_WATER) return;
         const edge_memory_message *message =
             edge_spool_outbox_next(&session->platform.spool, edge_monotonic_ms());
         if (message == NULL)
             return;
         uint8_t message_id[16];
         memcpy(message_id, message->message_id, sizeof(message_id));
-        iot_edge_v1_Envelope *envelope = &session->app->outbox_envelope;
+        iot_edge_v1_Envelope *envelope = &edge_ws_workspace(session)->outbox;
         const char *error = NULL;
         if (!edge_protocol_decode(message->payload, message->payload_size, envelope,
                                   &error)) {
@@ -57,11 +57,11 @@ bool edge_ws_enqueue(edge_session *session, const uint8_t ack_id[16],
                      const iot_edge_v1_Envelope *envelope) {
     if (!edge_protocol_same_id(&envelope->platform_id, session->platform.config->id))
         return false;
-    edge_app *app = session->app;
+    edge_ws_buffers *buffers = edge_ws_workspace(session);
     size_t size = 0U;
     const char *error = NULL;
-    const bool encoded = edge_protocol_encode(envelope, app->wire, sizeof(app->wire), &size, &error);
-    if (!encoded || !edge_spool_outbox_put_priority(&session->platform.spool, ack_id, app->wire, size,
+    const bool encoded = edge_protocol_encode(envelope, buffers->wire, sizeof(buffers->wire), &size, &error);
+    if (!encoded || !edge_spool_outbox_put_priority(&session->platform.spool, ack_id, buffers->wire, size,
                                                     edge_protocol_outbox_priority(envelope))) {
         syslog(LOG_ERR, "cannot queue nanopb message for origin platform %s: %s",
                session->platform.config->name, error != NULL ? error : "tmpfs spool rejected");

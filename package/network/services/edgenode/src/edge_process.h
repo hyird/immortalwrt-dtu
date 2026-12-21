@@ -26,4 +26,7 @@ void edge_process_close_inherited_fds(int keep_fd);
 void edge_process_reset_signals(void);
 bool edge_process_bind_parent(pid_t parent, int pdeathsig, const char *comm_name);
 bool edge_process_reap_nonblock(pid_t *pid);
+/* Synchronous shutdown only: allow an optional IPC drain, then TERM and KILL.
+ * A zero TERM grace skips TERM and kills immediately. */
+void edge_process_stop_child(pid_t *pid, unsigned drain_ms, unsigned term_ms);
 void edge_process_kill_group(pid_t pid, int signal_number);

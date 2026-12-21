@@ -23,7 +23,7 @@ edge_session *edge_app_session(edge_app *app,
                                const uint8_t platform_id[16]) {
     if (app == NULL || platform_id == NULL)
         return NULL;
-    for (size_t index = 0U; index < app->config->platform_count; ++index)
+    for (size_t index = 0U; index < app->config.platform_count; ++index)
         if (memcmp(app->sessions[index].platform.config->id, platform_id, 16U) == 0)
             return &app->sessions[index];
     return NULL;
@@ -32,7 +32,7 @@ edge_session *edge_app_session(edge_app *app,
 static void uplink_recovered(void *context) {
     edge_app *app = context;
     const uint64_t now_ms = edge_monotonic_ms();
-    for (size_t i = 0; i < app->config->platform_count; ++i)
+    for (size_t i = 0; i < app->config.platform_count; ++i)
         edge_ws_wake(&app->sessions[i], now_ms);
 }
 
@@ -43,7 +43,7 @@ static void status_timer(struct ev_loop *loop, struct ev_timer *timer, int event
     edge_ws_vpn_start(app);
     edge_terminal_reap();
     edge_status_platform platforms[EDGE_MAX_PLATFORMS];
-    for (size_t index = 0U; index < app->config->platform_count; ++index) {
+    for (size_t index = 0U; index < app->config.platform_count; ++index) {
         const edge_session *session = &app->sessions[index];
         platforms[index] = (edge_status_platform){
             .config = session->platform.config,
@@ -62,14 +62,14 @@ static void status_timer(struct ev_loop *loop, struct ev_timer *timer, int event
         .software_version = EDGE_SOFTWARE_VERSION,
         .now_ms = edge_monotonic_ms(),
         .platforms = platforms,
-        .platform_count = app->config->platform_count,
+        .platform_count = app->config.platform_count,
     };
     (void)edge_status_write(&snapshot);
     edge_process_report_progress();
 }
 
 static void close_platforms(edge_app *app) {
-    for (size_t i = 0; i < app->config->platform_count; ++i)
+    for (size_t i = 0; i < app->config.platform_count; ++i)
         edge_platform_close(&app->sessions[i].platform);
     free(app);
 }
@@ -84,14 +84,12 @@ edge_app *edge_app_create(struct ev_loop *loop, const edge_app_config *config) {
     }
     edge_log_init();
     app->loop = loop;
-    app->config_storage = *config;
-    config = &app->config_storage;
-    app->config = config;
+    app->config = *config;
     app->traffic.event_fd = app->traffic.query_fd = -1;
     edge_ws_reports_init(app);
     for (size_t index = 0; index < config->platform_count; ++index) {
         edge_session *session = &app->sessions[index];
-        if (!edge_platform_open(&session->platform, &config->platforms[index]) ||
+        if (!edge_platform_open(&session->platform, &app->config.platforms[index]) ||
             !edge_ws_init(session, app, index))
             goto failed;
     }
@@ -123,7 +121,7 @@ void edge_app_start(edge_app *app) {
         return;
     edge_ws_vpn_start(app);
     _Static_assert(EDGE_MAX_PLATFORMS <= EDGE_TRAFFIC_MAX_PLATFORMS, "traffic platform capacity");
-    if (edge_traffic_open(&app->traffic, app->config->platform_count, edge_monotonic_ms())) {
+    if (edge_traffic_open(&app->traffic, app->config.platform_count, edge_monotonic_ms())) {
         ev_io_init(&app->traffic_io, traffic_ready, app->traffic.event_fd, EV_READ);
         app->traffic_io.data = app;
         ev_io_start(app->loop, &app->traffic_io);
@@ -134,7 +132,7 @@ void edge_app_start(edge_app *app) {
     ev_timer_set(&app->status_timer, 0.1, 2.0);
     ev_timer_start(app->loop, &app->status_timer);
     edge_app_sync_acquisition_io(app);
-    for (size_t index = 0; index < app->config->platform_count; ++index)
+    for (size_t index = 0; index < app->config.platform_count; ++index)
         edge_ws_start(&app->sessions[index]);
 }
 
@@ -154,7 +152,7 @@ void edge_app_destroy(edge_app *app) {
     ev_io_stop(app->loop, &app->acquisition_io);
     edge_gateway_close(&app->gateway);
     edge_acquisition_destroy(app->acquisition);
-    for (size_t i = 0; i < app->config->platform_count; ++i)
+    for (size_t i = 0; i < app->config.platform_count; ++i)
         edge_ws_stop(&app->sessions[i]);
     close_platforms(app);
 }

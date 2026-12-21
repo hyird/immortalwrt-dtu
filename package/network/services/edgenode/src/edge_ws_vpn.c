@@ -1,7 +1,6 @@
 #define _GNU_SOURCE
 #include "edge_app_internal.h"
 #include "edge_ws_system.h"
-#include "edge_ws_reports.h"
 #include "edge_paths.h"
 #include "edge_mutation.h"
 #include "edge_process.h"
@@ -10,7 +9,6 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <stdlib.h>
-#include <string.h>
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -93,9 +91,12 @@ static int job_lock(void) {
 /* OFD read locks survive fork and disappear on the last close. Only retiring
  * parents acquire them; jobs query without locking, so reservation never waits
  * for a normal job. A delayed old cleanup must finish before new work starts. */
+static int open_cleanup_lock(void) {
+    return open(EDGE_VPN_CLEANUP_LOCK, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+}
+
 static int reserve_cleanup(void) {
-    int fd = open(EDGE_VPN_CLEANUP_LOCK,
-                  O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    int fd = open_cleanup_lock();
     struct flock lock = {.l_type = F_RDLCK, .l_whence = SEEK_SET};
     if (fd >= 0 && fcntl(fd, F_OFD_SETLK, &lock) == 0)
         return fd;
@@ -105,8 +106,7 @@ static int reserve_cleanup(void) {
 }
 
 static bool cleanup_pending(void) {
-    int fd = open(EDGE_VPN_CLEANUP_LOCK,
-                  O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    int fd = open_cleanup_lock();
     if (fd < 0)
         return true;
     struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
@@ -186,21 +186,36 @@ static void close_worker_fd(edge_ws_vpn_worker *worker) {
     }
 }
 
+static void receive_reply(edge_ws_vpn_worker *worker, bool final) {
+    if (worker->fd < 0)
+        return;
+    /* Before reap a transient read error can wait for the next event. After
+     * reap this is the last chance to consume a queued SOCK_SEQPACKET reply. */
+    unsigned attempts = final ? 4U : 1U;
+    ssize_t count;
+    do {
+        count = recv(worker->fd, &worker->reply, sizeof(worker->reply), 0);
+    } while (count < 0 && errno == EINTR && --attempts);
+    worker->received = count == (ssize_t)sizeof(worker->reply);
+    if (final || count >= 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK))
+        close_worker_fd(worker);
+}
+
 static void complete_apply(edge_ws_vpn_worker *worker, size_t slot,
                            edge_vpn_result result, const char *error) {
     vpn_pending *pending = &worker->pending[slot];
     edge_session *session = &worker->app->sessions[slot];
     pending->apply = false;
-    if (result == EDGE_VPN_APPLIED && !pending->shutdown && session->enrolled &&
-        session->session_epoch == pending->epoch) {
+    if (!session->enrolled || session->session_epoch != pending->epoch)
+        return;
+    if (result == EDGE_VPN_APPLIED && !pending->shutdown) {
         if (pending->request.enabled)
             pending->desired = pending->request;
         else
             pending->desired.enabled = false;
         pending->restore_deadline = 0;
     }
-    if (session->enrolled && session->session_epoch == pending->epoch)
-        edge_ws_vpn_completed(session, &pending->request, result, error);
+    edge_ws_vpn_completed(session, &pending->request, result, error);
 }
 
 static void finish_job(edge_ws_vpn_worker *worker, uint64_t now) {
@@ -214,7 +229,7 @@ static void finish_job(edge_ws_vpn_worker *worker, uint64_t now) {
         worker->recovered = result == EDGE_VPN_APPLIED;
         worker->retry_at = now + (worker->recovered ? 0U : 5000U);
         if (worker->recovered) {
-            for (size_t i = 0; i < worker->app->config->platform_count; ++i) {
+            for (size_t i = 0; i < worker->app->config.platform_count; ++i) {
                 edge_session *session = &worker->app->sessions[i];
                 vpn_pending *pending = &worker->pending[i];
                 /* Cleanup removes working tunnels even when a replacement is
@@ -309,7 +324,6 @@ static bool start_job(edge_ws_vpn_worker *worker, vpn_job job, size_t slot,
     worker->fd = sockets[0];
     worker->deadline = now + VPN_JOB_TIMEOUT_MS;
     worker->received = worker->killed = false;
-    memset(&worker->reply, 0, sizeof(worker->reply));
     ev_io_stop(worker->loop, &worker->io);
     ev_io_set(&worker->io, worker->fd, EV_READ);
     ev_io_start(worker->loop, &worker->io);
@@ -337,7 +351,7 @@ static void arm_idle_timer(edge_ws_vpn_worker *worker, uint64_t now, bool mutati
         if (mutations_blocked)
             consider_wake(&next_wake, now + 100U);
     } else {
-        for (size_t i = 0; i < worker->app->config->platform_count; ++i) {
+        for (size_t i = 0; i < worker->app->config.platform_count; ++i) {
             const vpn_pending *pending = &worker->pending[i];
             const edge_session *session = &worker->app->sessions[i];
             if (pending->apply)
@@ -375,13 +389,7 @@ static void vpn_schedule(edge_ws_vpn_worker *worker) {
     }
     const uint64_t now = edge_monotonic_ms();
     if (worker->pid > 0) {
-        if (worker->fd >= 0 && !worker->received) {
-            ssize_t count = recv(worker->fd, &worker->reply, sizeof(worker->reply), 0);
-            if (count == (ssize_t)sizeof(worker->reply))
-                worker->received = true;
-            if (count >= 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK))
-                close_worker_fd(worker);
-        }
+        receive_reply(worker, false);
         if (!edge_process_reap_nonblock(&worker->pid)) {
             if (now >= worker->deadline && !worker->killed) {
                 edge_process_kill_group(worker->pid, SIGKILL);
@@ -391,19 +399,10 @@ static void vpn_schedule(edge_ws_vpn_worker *worker) {
             return;
         }
         /* The child can finish between the first recv and waitpid. */
-        if (!worker->received && worker->fd >= 0) {
-            ssize_t count;
-            for (unsigned attempt = 0; attempt < 4; ++attempt) {
-                count = recv(worker->fd, &worker->reply, sizeof(worker->reply), 0);
-                if (count >= 0 || errno != EINTR)
-                    break;
-            }
-            worker->received = count == (ssize_t)sizeof(worker->reply);
-        }
-        close_worker_fd(worker);
+        receive_reply(worker, true);
         finish_job(worker, now);
     }
-    for (size_t i = 0; i < worker->app->config->platform_count; ++i) {
+    for (size_t i = 0; i < worker->app->config.platform_count; ++i) {
         vpn_pending *pending = &worker->pending[i];
         if (pending->restore_deadline && now >= pending->restore_deadline)
             pending->restore_deadline = 0;
@@ -426,8 +425,8 @@ static void vpn_schedule(edge_ws_vpn_worker *worker) {
     /* Mutations precede optional sampling. Round-robin platforms prevent a
      * stream of requests on one connection from monopolizing VPN service. */
     for (unsigned priority = 0; priority < 4; ++priority) {
-        for (size_t n = 0; n < worker->app->config->platform_count; ++n) {
-            size_t slot = (worker->next_slot + n) % worker->app->config->platform_count;
+        for (size_t n = 0; n < worker->app->config.platform_count; ++n) {
+            size_t slot = (worker->next_slot + n) % worker->app->config.platform_count;
             vpn_pending *pending = &worker->pending[slot];
             edge_session *session = &worker->app->sessions[slot];
             vpn_job job;
@@ -446,7 +445,7 @@ static void vpn_schedule(edge_ws_vpn_worker *worker) {
             if (job <= VPN_SHUTDOWN && mutations_blocked)
                 continue;
             if (start_job(worker, job, slot, now)) {
-                worker->next_slot = (slot + 1U) % worker->app->config->platform_count;
+                worker->next_slot = (slot + 1U) % worker->app->config.platform_count;
                 arm_timer_once(worker, VPN_ACTIVE_CHECK_SEC);
                 return;
             }

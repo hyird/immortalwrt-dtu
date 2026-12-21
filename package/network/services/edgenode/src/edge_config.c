@@ -11,16 +11,6 @@
 #include "edge_url.h"
 #include "edge_util.h"
 
-#define set_error edge_set_error
-
-bool edge_config_parse_uuid(const char *text, uint8_t output[16]) {
-    return edge_parse_uuid_bytes(text, output);
-}
-
-void edge_config_format_uuid(const uint8_t value[16], char output[37]) {
-    edge_format_uuid_bytes(value, output);
-}
-
 static bool copy_option(struct uci_context *context, struct uci_section *section,
                         const char *name, char *output, size_t capacity,
                         bool required, char *error, size_t error_size) {
@@ -29,7 +19,7 @@ static bool copy_option(struct uci_context *context, struct uci_section *section
         if (required) {
             char message[128];
             snprintf(message, sizeof(message), "missing UCI option: %s", name);
-            set_error(error, error_size, message);
+            edge_set_error(error, error_size, message);
             return false;
         }
         /* Preserve caller defaults for optional values. Zero-initialized outputs stay empty. */
@@ -38,7 +28,7 @@ static bool copy_option(struct uci_context *context, struct uci_section *section
     if (strlen(value) >= capacity) {
         char message[128];
         snprintf(message, sizeof(message), "UCI option too long: %s", name);
-        set_error(error, error_size, message);
+        edge_set_error(error, error_size, message);
         return false;
     }
     memcpy(output, value, strlen(value) + 1U);
@@ -75,20 +65,16 @@ static bool duplicate_platform(const edge_app_config *config, const uint8_t id[1
     return false;
 }
 
-bool edge_config_valid_platform_url(const char *value) {
-    return edge_url_valid_platform_base(value);
-}
-
 bool edge_config_load(edge_app_config *config, char *error, size_t error_size) {
     if (config == NULL) {
-        set_error(error, error_size, "config output is null");
+        edge_set_error(error, error_size, "config output is null");
         return false;
     }
     memset(config, 0, sizeof(*config));
     config->heartbeat_interval_sec = 300U;
     uint8_t bootstrap_id[16];
-    if (!edge_config_parse_uuid(EDGE_BOOTSTRAP_PLATFORM_ID, bootstrap_id)) {
-        set_error(error, error_size, "invalid default platform id");
+    if (!edge_parse_uuid_bytes(EDGE_BOOTSTRAP_PLATFORM_ID, bootstrap_id)) {
+        edge_set_error(error, error_size, "invalid default platform id");
         return false;
     }
 
@@ -97,7 +83,7 @@ bool edge_config_load(edge_app_config *config, char *error, size_t error_size) {
     if (context == NULL || uci_load(context, "edgenode", &package) != UCI_OK) {
         if (context != NULL)
             uci_free_context(context);
-        set_error(error, error_size, "cannot load /etc/config/edgenode");
+        edge_set_error(error, error_size, "cannot load /etc/config/edgenode");
         return false;
     }
 
@@ -115,20 +101,20 @@ bool edge_config_load(edge_app_config *config, char *error, size_t error_size) {
                              true, error, error_size))
                 goto fail;
             if (config->imei[0] != '\0' && !edge_protocol_validate_imei(config->imei)) {
-                set_error(error, error_size, "node IMEI must be 15 digits with valid Luhn check");
+                edge_set_error(error, error_size, "node IMEI must be 15 digits with valid Luhn check");
                 goto fail;
             }
-            config->modbus_gateway = bool_option(context, section, "modbus_gateway", false);
-            config->modbus_gateway_port = (uint16_t)number_option(context, section, "modbus_gateway_port", 502U, 1U, 65535U);
+            config->gateway.enabled = bool_option(context, section, "modbus_gateway", false);
+            config->gateway.port = (uint16_t)number_option(context, section, "modbus_gateway_port", 502U, 1U, 65535U);
             const char *unit = uci_lookup_option_string(context, section, "modbus_gateway_unit_id");
             const unsigned long unit_id = number_option(context, section, "modbus_gateway_unit_id", 0U, 1U, 247U);
             if (unit != NULL && unit[0] != '\0' && unit_id == 0U) {
-                set_error(error, error_size, "modbus_gateway_unit_id must be between 1 and 247");
+                edge_set_error(error, error_size, "modbus_gateway_unit_id must be between 1 and 247");
                 goto fail;
             }
-            config->modbus_gateway_unit_id = unit_id ? (uint8_t)unit_id : 1U;
-            if (!copy_option(context, section, "modbus_gateway_interface", config->modbus_gateway_interface,
-                             sizeof(config->modbus_gateway_interface), false, error, error_size))
+            config->gateway.unit_id = unit_id ? (uint8_t)unit_id : 1U;
+            if (!copy_option(context, section, "modbus_gateway_interface", config->gateway.interface_name,
+                             sizeof(config->gateway.interface_name), false, error, error_size))
                 goto fail;
             config->heartbeat_interval_sec = (uint16_t)number_option(
                 context, section, "heartbeat_interval_sec", 300U, 5U, 3600U);
@@ -163,14 +149,14 @@ bool edge_config_load(edge_app_config *config, char *error, size_t error_size) {
             !bool_option(context, section, "enabled", true))
             continue;
         if (config->platform_count >= EDGE_MAX_PLATFORMS) {
-            set_error(error, error_size, "too many enabled platform sections");
+            edge_set_error(error, error_size, "too many enabled platform sections");
             goto fail;
         }
         char id[37];
         uint8_t parsed_id[16];
         if (!copy_option(context, section, "id", id, sizeof(id), true, error, error_size) ||
-            !edge_config_parse_uuid(id, parsed_id)) {
-            set_error(error, error_size, "platform id must be a UUID");
+            !edge_parse_uuid_bytes(id, parsed_id)) {
+            edge_set_error(error, error_size, "platform id must be a UUID");
             goto fail;
         }
         edge_platform_config *platform = &config->platforms[config->platform_count];
@@ -179,11 +165,11 @@ bool edge_config_load(edge_app_config *config, char *error, size_t error_size) {
                          true, error, error_size))
             goto fail;
         if (duplicate_platform(config, platform->id)) {
-            set_error(error, error_size, "platform id must be unique");
+            edge_set_error(error, error_size, "platform id must be unique");
             goto fail;
         }
-        if (!edge_config_valid_platform_url(platform->url)) {
-            set_error(error, error_size,
+        if (!edge_url_valid_platform_base(platform->url)) {
+            edge_set_error(error, error_size,
                       "platform url must be an http or https base URL without a path");
             goto fail;
         }
@@ -204,7 +190,7 @@ bool edge_config_load(edge_app_config *config, char *error, size_t error_size) {
     }
 
     if (!have_node) {
-        set_error(error, error_size, "one node section is required");
+        edge_set_error(error, error_size, "one node section is required");
         goto fail;
     }
     uci_unload(context, package);
@@ -217,7 +203,7 @@ fail:
     return false;
 }
 
-bool edge_config_save_modbus_gateway(const edge_app_config *config) {
+bool edge_config_save_modbus_gateway(const edge_gateway_config *config) {
     struct uci_context *context = uci_alloc_context();
     struct uci_package *package = NULL;
     if (!context) return false;
@@ -231,11 +217,11 @@ bool edge_config_save_modbus_gateway(const edge_app_config *config) {
         }
     }
     char port[6], unit[4];
-    snprintf(port, sizeof(port), "%u", config->modbus_gateway_port);
-    snprintf(unit, sizeof(unit), "%u", config->modbus_gateway_unit_id);
+    snprintf(port, sizeof(port), "%u", config->port);
+    snprintf(unit, sizeof(unit), "%u", config->unit_id);
     const char *names[] = {"modbus_gateway", "modbus_gateway_port", "modbus_gateway_interface", "modbus_gateway_unit_id"};
-    const char *values[] = {config->modbus_gateway ? "1" : "0", port, config->modbus_gateway_interface, unit};
-    ok = ok && node && config->modbus_gateway_unit_id >= 1U && config->modbus_gateway_unit_id <= 247U;
+    const char *values[] = {config->enabled ? "1" : "0", port, config->interface_name, unit};
+    ok = ok && node && config->unit_id >= 1U && config->unit_id <= 247U;
     for (size_t i = 0; ok && i < sizeof(names) / sizeof(names[0]); ++i) {
         struct uci_ptr ptr = {.p = package, .s = node, .option = names[i], .value = values[i]};
         ok = uci_set(context, &ptr) == UCI_OK;

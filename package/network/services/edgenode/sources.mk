@@ -14,11 +14,16 @@ EDGENODE_CORE_SRCS := \
 	edge_config.c \
 	edge_process.c
 
+EDGENODE_LOG_SRCS := \
+	log.c \
+	edge_log_store.c \
+	edge_log_platform.c
+
 EDGENODE_STORAGE_SRCS := \
 	edge_protocol.c \
 	edge_memory.c \
 	edge_outbox.c \
-	log.c \
+	$(EDGENODE_LOG_SRCS) \
 	edge_spool.c \
 	edge_spool_config.c \
 	edge_spool_files.c \
@@ -39,7 +44,8 @@ EDGENODE_NETWORK_SRCS := \
 	edge_network_stage.c \
 	edge_network_uci.c \
 	edge_network_watch.c \
-	edge_network_managed.c
+	edge_network_managed.c \
+	edge_network_preset.c
 
 EDGENODE_SYSTEM_SRCS := \
 	edge_firmware_stream.c \
@@ -77,7 +83,10 @@ EDGENODE_ACQ_SRCS := \
 	edge_acquisition_config.c \
 	edge_acquisition_report.c \
 	edge_acquisition_debug.c \
+	edge_acquisition_link_monitor.c \
+	edge_acquisition_stream.c \
 	edge_acquisition_transport.c \
+	edge_acquisition_scalar.c \
 	edge_acquisition_codec.c \
 	edge_acquisition_sl651.c \
 	edge_acquisition_extio.c \

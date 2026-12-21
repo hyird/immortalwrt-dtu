@@ -181,16 +181,15 @@ int main(void) {
     edge_app *app = calloc(1, sizeof(*app));
     assert(app);
     application = app;
-    edge_app_config config = {.platform_count = 2};
-    app->config = &config;
+    app->config.platform_count = 2;
     app->loop = ev_loop_new(0);
     assert(app->loop);
     edge_ws_reports_init(app);
     for (size_t i = 0; i < 2; ++i) {
-        config.platforms[i].id[0] = (uint8_t)(i + 1);
+        app->config.platforms[i].id[0] = (uint8_t)(i + 1);
         edge_session *session = &app->sessions[i];
         session->app = app;
-        session->platform.config = &config.platforms[i];
+        session->platform.config = &app->config.platforms[i];
         session->websocket_open = session->enrolled = true;
         edge_ws_queue_capability_report(session, true);
     }

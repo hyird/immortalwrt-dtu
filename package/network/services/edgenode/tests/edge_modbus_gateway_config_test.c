@@ -1554,17 +1554,17 @@ int main(void) {
     node_file("");
     edge_app_config config, loaded;
     assert(edge_config_load(&config, error, sizeof(error)));
-    assert(!config.modbus_gateway && config.modbus_gateway_unit_id == 1);
-    assert(edge_network_gateway_migrate(config.modbus_gateway_interface, logical, error, sizeof(error)));
-    strcpy(config.modbus_gateway_interface, logical);
-    config.modbus_gateway_unit_id = 247;
-    assert(edge_config_save_modbus_gateway(&config));
+    assert(!config.gateway.enabled && config.gateway.unit_id == 1);
+    assert(edge_network_gateway_migrate(config.gateway.interface_name, logical, error, sizeof(error)));
+    strcpy(config.gateway.interface_name, logical);
+    config.gateway.unit_id = 247;
+    assert(edge_config_save_modbus_gateway(&config.gateway));
     assert(edge_config_load(&loaded, error, sizeof(error)));
-    assert(!loaded.modbus_gateway && loaded.modbus_gateway_port == 502 &&
-        loaded.modbus_gateway_unit_id == 247 && !strcmp(loaded.modbus_gateway_interface, "lan"));
-    config.modbus_gateway_unit_id = 0;
-    assert(!edge_config_save_modbus_gateway(&config));
-    assert(edge_config_load(&loaded, error, sizeof(error)) && loaded.modbus_gateway_unit_id == 247);
+    assert(!loaded.gateway.enabled && loaded.gateway.port == 502 &&
+        loaded.gateway.unit_id == 247 && !strcmp(loaded.gateway.interface_name, "lan"));
+    config.gateway.unit_id = 0;
+    assert(!edge_config_save_modbus_gateway(&config.gateway));
+    assert(edge_config_load(&loaded, error, sizeof(error)) && loaded.gateway.unit_id == 247);
     const char *invalid[] = {"0", "248", "256", "4294967295", "-1", "garbage"};
     for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
         char unit[128];

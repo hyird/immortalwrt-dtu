@@ -1,4 +1,4 @@
-#include "edge_ws_internal.h"
+#include "edge_app_internal.h"
 #include "edge_ws_handlers.h"
 #include "edge_ws_reports.h"
 #include "edge_ws_system.h"
@@ -18,7 +18,7 @@ void edge_ws_log_uuid_task(const edge_session *session, const char *type,
                            const uint8_t id[16], const char *state,
                            const char *summary) {
     char uuid[37];
-    edge_config_format_uuid(id, uuid);
+    edge_format_uuid_bytes(id, uuid);
     char detail[257];
     snprintf(detail, sizeof(detail),
              "platform=%s id=%s state=%s %s",
@@ -34,30 +34,54 @@ void edge_ws_log_uuid_task(const edge_session *session, const char *type,
         "task", type, detail);
 }
 
-bool edge_ws_init_envelope(edge_session *session,
-                           iot_edge_v1_Envelope *envelope) {
+struct ev_loop *edge_ws_loop(const edge_session *session) {
+    return session->app->loop;
+}
+
+const edge_app_config *edge_ws_node_config(const edge_session *session) {
+    return &session->app->config;
+}
+
+edge_ws_buffers *edge_ws_workspace(edge_session *session) {
+    return &session->app->messages;
+}
+
+iot_edge_v1_Envelope *edge_ws_begin_message(edge_session *session, pb_size_t tag) {
     uint8_t random[10];
     if (!edge_random_bytes(random, sizeof(random))) {
         edge_log_local_fault(session->platform.config->id, NULL, 0U,
                              EDGE_LOCAL_FAULT_CONFIG, 8U);
-        return false;
+        return NULL;
     }
-    const bool initialized = edge_protocol_init_envelope(
-        envelope, session->platform.config->id,
-        session->enrolled ? session->node_id : NULL,
-        session->session_epoch, ++session->sequence, edge_realtime_ms(), random);
-    if (!initialized)
+    iot_edge_v1_Envelope *envelope = &edge_ws_workspace(session)->outbound;
+    if (!edge_protocol_init_envelope(envelope, session->platform.config->id,
+                                     session->enrolled ? session->node_id : NULL,
+                                     session->session_epoch, ++session->sequence,
+                                     edge_realtime_ms(), random)) {
         edge_log_local_fault(session->platform.config->id, NULL, 0U,
                              EDGE_LOCAL_FAULT_CONFIG, 10U);
-    return initialized;
+        return NULL;
+    }
+    envelope->which_payload = tag;
+    return envelope;
+}
+
+iot_edge_v1_Envelope *edge_ws_begin_reply(edge_session *session, pb_size_t tag,
+                                         const iot_edge_v1_Envelope *input) {
+    iot_edge_v1_Envelope *reply = edge_ws_begin_message(session, tag);
+    if (reply && input->message_id.size == 16U)
+        edge_protocol_set_bytes(&reply->causation_id, sizeof(reply->causation_id.bytes),
+                                input->message_id.bytes, 16U);
+    return reply;
 }
 
 bool edge_ws_send_envelope(edge_session *session,
                            iot_edge_v1_Envelope *envelope) {
+    edge_ws_buffers *buffers = edge_ws_workspace(session);
     size_t wire_size = 0U;
     const char *error = NULL;
     if (!session->websocket_open ||
-        !edge_protocol_encode(envelope, session->app->wire, sizeof(session->app->wire),
+        !edge_protocol_encode(envelope, buffers->wire, sizeof(buffers->wire),
                               &wire_size, &error)) {
         syslog(LOG_ERR, "cannot encode edge envelope: %s", error != NULL ? error : "closed");
         edge_log_local_fault(session->platform.config->id, NULL, 0U,
@@ -65,7 +89,7 @@ bool edge_ws_send_envelope(edge_session *session,
                              session->websocket_open ? 12U : 11U);
         return false;
     }
-    const bool sent = edge_ws_transport_send(&session->transport, session->app->wire, wire_size);
+    const bool sent = edge_ws_transport_send(&session->transport, buffers->wire, wire_size);
     if (!sent)
         edge_log_local_fault(session->platform.config->id, NULL, 0U,
                              EDGE_LOCAL_FAULT_NETWORK, 13U);
@@ -90,11 +114,14 @@ void edge_ws_wake(edge_session *session, uint64_t now_ms) {
         arm_reconnect_timer(session);
 }
 
-static void schedule_reconnect(edge_session *session) {
-    edge_ws_vpn_disconnect(session);
+/* Reconnect drops connection-bound state, not an ongoing firmware transfer
+ * or a modem result that must be delivered after enrollment. */
+static void clear_connection(edge_session *session) {
     edge_ws_clear_report_snapshots(session);
-    edge_ws_close_serial_debug(session, "platform connection closed");
-    edge_spool_outbox_reset(&session->platform.spool);
+    ev_timer_stop(session->app->loop, &session->liveness_timer);
+    ev_timer_stop(session->app->loop, &session->status_report_timer);
+    ev_timer_stop(session->app->loop, &session->network_probe.timer);
+    edge_ws_reset_terminal_flow(session);
     session->websocket_open = false;
     session->enrolled = false;
     session->session_epoch = 0U;
@@ -102,11 +129,14 @@ static void schedule_reconnect(edge_session *session) {
     session->initial_report_pending = false;
     session->network_probe.nonce = 0U;
     session->hello_sent_monotonic_ms = 0U;
+}
+
+static void schedule_reconnect(edge_session *session) {
+    edge_ws_vpn_disconnect(session);
+    edge_ws_close_serial_debug(session, "platform connection closed");
+    edge_spool_outbox_reset(&session->platform.spool);
+    clear_connection(session);
     edge_ws_invalidate_command_clock(session);
-    ev_timer_stop(session->app->loop, &session->liveness_timer);
-    ev_timer_stop(session->app->loop, &session->status_report_timer);
-    ev_timer_stop(session->app->loop, &session->network_probe.timer);
-    edge_ws_reset_terminal_flow(session);
     edge_retry_failed(&session->retry, edge_monotonic_ms());
     arm_reconnect_timer(session);
 }
@@ -131,7 +161,7 @@ static void websocket_open(void *user) {
         edge_ws_transport_close(&session->transport, 1011, "hello failed");
         return;
     }
-    session->report_interval_sec = session->app->config->heartbeat_interval_sec;
+    session->report_interval_sec = session->app->config.heartbeat_interval_sec;
     syslog(LOG_INFO, "platform %s WebSocket connected", session->platform.config->name);
     char detail[96];
     snprintf(detail, sizeof(detail), "platform=%s", session->platform.config->name);
@@ -269,14 +299,9 @@ void edge_ws_start(edge_session *session) {
 }
 
 void edge_ws_stop(edge_session *session) {
-    edge_ws_clear_report_snapshots(session);
     ev_timer_stop(session->app->loop, &session->reconnect_timer);
-    ev_timer_stop(session->app->loop, &session->liveness_timer);
-    ev_timer_stop(session->app->loop, &session->status_report_timer);
     ev_timer_stop(session->app->loop, &session->firmware_timer);
-    ev_timer_stop(session->app->loop, &session->network_probe.timer);
     edge_ws_modem_stop(session);
-    edge_ws_reset_terminal_flow(session);
+    clear_connection(session);
     edge_ws_transport_destroy(&session->transport);
-    session->websocket_open = false;
 }

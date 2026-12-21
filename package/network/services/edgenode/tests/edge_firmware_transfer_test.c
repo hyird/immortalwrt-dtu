@@ -1,24 +1,29 @@
 /* Exercise the real transfer, file lock and verifier; only elapsed time is injected. */
 #undef NDEBUG
 #include <assert.h>
+#include <fcntl.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <unistd.h>
+
+#include "edge_firmware.h"
+#include "edge_firmware_internal.h"
+#include "edge_process.h"
+#include "edge_sha256.h"
 
 static uint64_t fixture_now_ms = 1000U;
-static int fixture_clock_gettime(clockid_t clock, struct timespec *value) {
+int __real_clock_gettime(clockid_t clock, struct timespec *value);
+int __wrap_clock_gettime(clockid_t clock, struct timespec *value) {
     if (clock != CLOCK_MONOTONIC)
-        return clock_gettime(clock, value);
+        return __real_clock_gettime(clock, value);
     value->tv_sec = (time_t)(fixture_now_ms / 1000U);
     value->tv_nsec = (long)(fixture_now_ms % 1000U) * 1000000L;
     return 0;
 }
-
-#define EDGE_FIRMWARE_DIRECTORY "."
-#define clock_gettime fixture_clock_gettime
-#include "../src/edge_firmware.c"
-#undef clock_gettime
 
 static iot_edge_v1_FirmwareUpdateRequest update(unsigned id) {
     iot_edge_v1_FirmwareUpdateRequest request = iot_edge_v1_FirmwareUpdateRequest_init_zero;
@@ -85,9 +90,7 @@ int main(void) {
     const pid_t cleanup = fork();
     assert(cleanup >= 0);
     if (cleanup == 0) {
-        close(proceed[1]);
-        close(transfer.image_fd);
-        close(transfer.lock_fd);
+        edge_process_close_inherited_fds(proceed[0]);
         char ready;
         assert(read(proceed[0], &ready, 1) == 1);
         ++fixture_now_ms;

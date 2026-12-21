@@ -15,16 +15,10 @@ static bool valid_origin(const edge_session *session, const iot_edge_v1_Envelope
 }
 
 static void send_pong(edge_session *session, const iot_edge_v1_Envelope *input) {
-    const uint64_t nonce = input->payload.ping.nonce;
-    uint8_t message_id[16];
-    memcpy(message_id, input->message_id.bytes, sizeof(message_id));
-    iot_edge_v1_Envelope *output = &session->app->envelope;
-    if (!edge_ws_init_envelope(session, output))
+    iot_edge_v1_Envelope *output = edge_ws_begin_reply(session, iot_edge_v1_Envelope_pong_tag, input);
+    if (!output)
         return;
-    output->which_payload = iot_edge_v1_Envelope_pong_tag;
-    output->payload.pong.nonce = nonce;
-    edge_protocol_set_bytes(&output->causation_id, sizeof(output->causation_id.bytes),
-                            message_id, sizeof(message_id));
+    output->payload.pong.nonce = input->payload.ping.nonce;
     edge_ws_send_envelope(session, output);
 }
 
@@ -138,7 +132,7 @@ void edge_ws_receive(void *user, void *data, size_t size, bool binary) {
     edge_session *session = user;
     /* Decode into the dedicated heap-backed inbound envelope, never the
      * outbound scratch buffer and never a 13+ KiB stack frame. */
-    iot_edge_v1_Envelope *incoming = &session->app->inbound_envelope;
+    iot_edge_v1_Envelope *incoming = &edge_ws_workspace(session)->inbound;
     *incoming = (iot_edge_v1_Envelope)iot_edge_v1_Envelope_init_zero;
     const char *error = NULL;
     if (!binary || !edge_protocol_decode(data, size, incoming, &error) ||

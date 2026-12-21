@@ -1,0 +1,8 @@
+#pragma once
+
+#include "edge_paths.h"
+
+#define FIRMWARE_IMAGE EDGE_FIRMWARE_DIRECTORY "/firmware.bin"
+#define FIRMWARE_LOCK EDGE_FIRMWARE_DIRECTORY "/firmware.lock"
+#define FIRMWARE_CHUNK_RETRY_MS 5000U
+#define FIRMWARE_TRANSFER_TIMEOUT_MS 1800000U

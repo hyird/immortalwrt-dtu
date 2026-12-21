@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "edge_protocol.h"
+#include "edge_util.h"
 
 #define EDGE_MODEM_CONTROL_TIMEOUT_SEC 65U
 
@@ -155,21 +156,6 @@ bool edge_modem_validate_control(const iot_edge_v1_ModemControlRequest *request,
     return true;
 }
 
-static bool write_all(int fd, const char *data, size_t size) {
-    while (size != 0U) {
-        const ssize_t written = write(fd, data, size);
-        if (written > 0) {
-            data += (size_t)written;
-            size -= (size_t)written;
-            continue;
-        }
-        if (written < 0 && errno == EINTR)
-            continue;
-        return false;
-    }
-    return true;
-}
-
 static void copy_message(char *destination, size_t capacity, const char *source) {
     if (destination == NULL || capacity == 0U)
         return;
@@ -240,7 +226,7 @@ static bool run_4ginfo_control(const iot_edge_v1_ModemControlRequest *request,
             request->password, (unsigned)request->pdp_type, (unsigned)request->auth_type,
             request->pin_code, request->redial_after_apply ? 1U : 0U);
         input_ok = length > 0 && (size_t)length < sizeof(payload) &&
-                   write_all(input[1], payload, (size_t)length);
+                   edge_write_all(input[1], payload, (size_t)length);
     }
     close(input[1]);
 

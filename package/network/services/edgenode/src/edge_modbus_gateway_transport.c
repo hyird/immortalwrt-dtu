@@ -45,8 +45,6 @@ struct edge_modbus_gateway_server {
     edge_gateway_client clients[EDGE_GATEWAY_CLIENTS];
 };
 
-#define monotonic_ms edge_monotonic_ms
-
 static void pump_writes(edge_modbus_gateway_server *server);
 
 static void close_client(edge_gateway_client *client) {
@@ -102,7 +100,7 @@ static void next_write(edge_gateway_client *client) {
     edge_modbus_gateway_server *server = client->server;
     if (!client_connected(client))
         return;
-    if (monotonic_ms() >= client->deadline_ms) {
+    if (edge_monotonic_ms() >= client->deadline_ms) {
         close_client(client);
         return;
     }
@@ -138,7 +136,7 @@ static void pump_writes(edge_modbus_gateway_server *server) {
         /* Revalidate after waiting: a partial write must merge the latest real
          * readback, not the sample visible before another client's write. */
         client->output_size = edge_modbus_gateway_reply(server->gateway, client->input,
-            client->used, client->output, monotonic_ms());
+            client->used, client->output, edge_monotonic_ms());
         if (!client->output_size) {
             close_client(client);
             continue;
@@ -170,7 +168,7 @@ void edge_modbus_gateway_write_result(edge_modbus_gateway_server *server,
         return;
     edge_gateway_client *client = server->active;
     client->pending = false;
-    if (!client_connected(client) || monotonic_ms() >= client->deadline_ms) {
+    if (!client_connected(client) || edge_monotonic_ms() >= client->deadline_ms) {
         close_client(client);
     } else if (!success) {
         respond(client, 4);
@@ -230,7 +228,7 @@ static void client_ready(struct ev_loop *loop, ev_io *watcher, int events) {
         if (client->used != target)
             return;
         client->output_size = edge_modbus_gateway_reply(
-            client->server->gateway, client->input, client->used, client->output, monotonic_ms());
+            client->server->gateway, client->input, client->used, client->output, edge_monotonic_ms());
         if (!client->output_size) {
             close_client(client);
             return;
@@ -248,7 +246,7 @@ static void client_ready(struct ev_loop *loop, ev_io *watcher, int events) {
             } else if (!next) {
                 respond(client, 0); /* Read-only/unmapped writes are valid no-ops. */
             } else {
-                client->deadline_ms = monotonic_ms() + 30000U;
+                client->deadline_ms = edge_monotonic_ms() + 30000U;
                 ev_timer_again(loop, &client->deadline);
                 client->queued = true;
                 pump_writes(client->server);

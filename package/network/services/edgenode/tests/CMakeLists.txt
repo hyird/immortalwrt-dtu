@@ -141,7 +141,15 @@ if(EDGENODE_WS_TRANSPORT_TESTS)
     add_test(NAME edge_identity COMMAND edge_identity_test)
     set_tests_properties(edge_identity PROPERTIES TIMEOUT 10)
     add_executable(edge_ws_vpn_test edge_ws_vpn_test.c
+        "${EDGENODE_ROOT}/src/edge_ws_vpn.c" "${EDGENODE_ROOT}/src/edge_vpn.c"
         "${EDGENODE_ROOT}/src/edge_process.c" "${EDGENODE_ROOT}/src/edge_vpn_plan.c")
+    target_compile_definitions(edge_ws_vpn_test PRIVATE
+        EDGE_VPN_KEY_DIRECTORY="." EDGE_VPN_JOB_DIRECTORY=".")
+    target_link_options(edge_ws_vpn_test PRIVATE
+        -Wl,--wrap=getrandom -Wl,--wrap=write -Wl,--wrap=clock_gettime
+        -Wl,--wrap=edge_process_close_inherited_fds -Wl,--wrap=edge_vpn_apply
+        -Wl,--wrap=edge_vpn_recover_resources -Wl,--wrap=edge_vpn_collect_capability
+        -Wl,--wrap=edge_vpn_refresh -Wl,--wrap=edge_vpn_shutdown)
     target_include_directories(edge_ws_vpn_test PRIVATE
         "${EDGENODE_ROOT}/src" "${LWS_INCLUDE_DIR}" "${LWS_CONFIG_INCLUDE_DIR}"
         "${LIBEV_INCLUDE_DIR}" "${MBEDTLS_INCLUDE_DIR}" "${VPN_UCI_INCLUDE_DIR}")
@@ -377,14 +385,16 @@ if(UNIX)
             "${CMAKE_CURRENT_LIST_DIR}/network_watchdog_test.py")
     endif()
     add_executable(edge_firmware_transfer_test edge_firmware_transfer_test.c
-        "${EDGENODE_ROOT}/src/edge_process.c" "${EDGENODE_ROOT}/src/edge_firmware_stream.c")
+        "${EDGENODE_ROOT}/src/edge_firmware.c" "${EDGENODE_ROOT}/src/edge_process.c"
+        "${EDGENODE_ROOT}/src/edge_firmware_stream.c")
+    target_compile_definitions(edge_firmware_transfer_test PRIVATE EDGE_FIRMWARE_DIRECTORY=".")
+    target_link_options(edge_firmware_transfer_test PRIVATE -Wl,--wrap=clock_gettime)
     target_include_directories(edge_firmware_transfer_test PRIVATE "${EDGENODE_ROOT}/src")
     target_link_libraries(edge_firmware_transfer_test PRIVATE edgenode_nanopb edgenode_gateway_crypto)
     add_test(NAME edge_firmware_transfer COMMAND edge_firmware_transfer_test)
     set_tests_properties(edge_firmware_transfer PROPERTIES TIMEOUT 10)
-    add_executable(edge_terminal_test
-        edge_terminal_test.c
-        "${EDGENODE_ROOT}/src/edge_terminal.c")
+    add_executable(edge_terminal_test edge_terminal_test.c
+        "${EDGENODE_ROOT}/src/edge_terminal.c" "${EDGENODE_ROOT}/src/edge_process.c")
     target_compile_definitions(edge_terminal_test PRIVATE EDGENODE_TERMINAL_TEST=1)
     target_include_directories(edge_terminal_test PRIVATE "${EDGENODE_ROOT}/src")
     target_link_libraries(edge_terminal_test PRIVATE edgenode_nanopb)
@@ -400,9 +410,7 @@ if(UNIX)
     target_include_directories(edge_process_test PRIVATE "${EDGENODE_ROOT}/src")
     add_test(NAME edge_process COMMAND edge_process_test)
 
-    add_executable(edge_log_test
-        edge_log_test.c
-        "${EDGENODE_ROOT}/src/log.c"
+    add_executable(edge_log_test edge_log_test.c ${EDGENODE_LOG_SRCS}
         "${EDGENODE_ROOT}/src/edge_protocol.c")
     target_compile_definitions(edge_log_test PRIVATE
         clock_gettime=edge_log_test_clock_gettime
@@ -416,7 +424,7 @@ if(UNIX)
     set(EDGENODE_ACQUISITION_TEST_SOURCES
         edge_external_io_stub.c ${EDGENODE_ACQ_SRCS} ${EDGENODE_MODEL_SRCS}
         "${EDGENODE_ROOT}/src/edge_protocol.c" "${EDGENODE_ROOT}/src/edge_process.c"
-        "${EDGENODE_ROOT}/src/log.c")
+        ${EDGENODE_LOG_SRCS})
     add_executable(edge_acquisition_test edge_acquisition_test.c
         ${EDGENODE_ACQUISITION_TEST_SOURCES})
     target_compile_definitions(edge_acquisition_test PRIVATE

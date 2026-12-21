@@ -14,7 +14,7 @@
 
 bool edge_acq_serial_paused(const edge_acquisition_device *device) {
     if (device->endpoint->transport != iot_edge_v1_Transport_TRANSPORT_SERIAL) return false;
-    for (size_t i = 0; i < 4; ++i) {
+    for (size_t i = 0; i < EDGE_MAX_PLATFORMS; ++i) {
         const edge_serial_session *session = &device->owner->serial_sessions[i];
         if (session->active && session->manual &&
             !strcmp(session->settings.channel, device->endpoint->serial.channel)) return true;
@@ -46,7 +46,7 @@ static void serial_emit(edge_acquisition *acquisition, edge_serial_session *sess
 void edge_acq_serial_observe(edge_acquisition *acquisition, const char *path,
                     const iot_edge_v1_SerialSettings *settings, const char *direction,
                     const uint8_t *bytes, size_t size) {
-    for (size_t i = 0; i < 4; ++i) {
+    for (size_t i = 0; i < EDGE_MAX_PLATFORMS; ++i) {
         edge_serial_session *session = &acquisition->serial_sessions[i];
         if (!session->active || strcmp(session->settings.channel, path)) continue;
         if (!session->manual) session->settings = *settings;
@@ -85,7 +85,7 @@ void edge_acq_serial_control(edge_acquisition *acquisition, const uint8_t platfo
                     const iot_edge_v1_SerialDebugRequest *request) {
     if (request->session_id.size != 16 || request->request_sequence == 0) return;
     edge_serial_session *session = NULL;
-    for (size_t i = 0; i < 4; ++i)
+    for (size_t i = 0; i < EDGE_MAX_PLATFORMS; ++i)
         if (acquisition->serial_sessions[i].active &&
             !memcmp(acquisition->serial_sessions[i].platform_id, platform_id, 16)) {
             session = &acquisition->serial_sessions[i]; break;
@@ -104,7 +104,7 @@ void edge_acq_serial_control(edge_acquisition *acquisition, const uint8_t platfo
                         "this platform already has a serial debug session");
             return;
         }
-        for (size_t i = 0; i < 4; ++i)
+        for (size_t i = 0; i < EDGE_MAX_PLATFORMS; ++i)
             if (!acquisition->serial_sessions[i].active) { session = &acquisition->serial_sessions[i]; break; }
         if (!session) return;
         memset(session, 0, sizeof(*session));
@@ -156,7 +156,7 @@ void edge_acq_serial_control(edge_acquisition *acquisition, const uint8_t platfo
             !edge_serial_settings_valid(&request->settings)) {
             serial_emit(acquisition, session, request->request_sequence, "error", "", NULL, 0, "invalid serial settings"); return;
         }
-        for (size_t i = 0; i < 4; ++i)
+        for (size_t i = 0; i < EDGE_MAX_PLATFORMS; ++i)
             if (&acquisition->serial_sessions[i] != session && acquisition->serial_sessions[i].active &&
                 acquisition->serial_sessions[i].manual &&
                 !strcmp(acquisition->serial_sessions[i].settings.channel, session->settings.channel)) {
@@ -180,7 +180,7 @@ void edge_acq_serial_control(edge_acquisition *acquisition, const uint8_t platfo
             close_fd(&device->link->fd);
             if (device->sl651) edge_acq_sl651_reset(device->sl651);
         }
-        for (size_t i = 0; i < 4; ++i)
+        for (size_t i = 0; i < EDGE_MAX_PLATFORMS; ++i)
             if (acquisition->serial_sessions[i].active &&
                 !strcmp(acquisition->serial_sessions[i].settings.channel, session->settings.channel))
                 close_fd(&acquisition->serial_sessions[i].fd);
@@ -213,14 +213,14 @@ void edge_acq_serial_control(edge_acquisition *acquisition, const uint8_t platfo
 }
 
 void edge_acq_serial_tick(edge_acquisition *acquisition, uint64_t now) {
-    for (size_t i = 0; i < 4; ++i) {
+    for (size_t i = 0; i < EDGE_MAX_PLATFORMS; ++i) {
         edge_serial_session *session = &acquisition->serial_sessions[i];
         if (!session->active) continue;
         if (now >= session->expires_ms) { serial_release(acquisition, session, 0, "serial debug lease expired"); continue; }
         if (session->fd < 0 && !session->manual) {
             if (serial_configured(acquisition, session, false)) continue;
             bool held = false;
-            for (size_t j = 0; j < 4; ++j)
+            for (size_t j = 0; j < EDGE_MAX_PLATFORMS; ++j)
                 if (i != j && acquisition->serial_sessions[j].active &&
                     acquisition->serial_sessions[j].fd >= 0 &&
                     !strcmp(acquisition->serial_sessions[j].settings.channel, session->settings.channel)) held = true;
@@ -267,6 +267,6 @@ void edge_acquisition_enable_serial_debug(edge_acquisition *acquisition, const c
     edge_copy_text(acquisition->serial_path, sizeof(acquisition->serial_path), path);
     acquisition->serial_rs485 = rs485;
     acquisition->serial_callback = callback;
-    for (size_t i = 0; i < 4; ++i) acquisition->serial_sessions[i].fd = -1;
+    for (size_t i = 0; i < EDGE_MAX_PLATFORMS; ++i) acquisition->serial_sessions[i].fd = -1;
     if (path && path[0]) acquisition->worker_required = true;
 }

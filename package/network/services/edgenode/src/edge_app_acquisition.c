@@ -8,7 +8,7 @@ size_t edge_app_sources(
     edge_app *app, const edge_session *replacement_session,
     const edge_runtime_config *replacement_config,
     edge_acquisition_source sources[EDGE_MAX_PLATFORMS]) {
-    const size_t count = app->config->platform_count;
+    const size_t count = app->config.platform_count;
     for (size_t index = 0U; index < count; ++index) {
         edge_session *session = &app->sessions[index];
         sources[index].platform_id = session->platform.config->id;
@@ -36,7 +36,7 @@ void edge_app_sync_acquisition_io(edge_app *app) {
 
 static void process_acquisition(edge_app *app, bool periodic) {
     edge_acquisition_tick(app->acquisition, edge_monotonic_ms());
-    for (size_t i = 0; i < app->config->platform_count; ++i) {
+    for (size_t i = 0; i < app->config.platform_count; ++i) {
         edge_ws_send_dtu_status(&app->sessions[i]);
         if (periodic)
             edge_ws_send_outbox_window(&app->sessions[i]);
@@ -81,9 +81,9 @@ static edge_apply_result prepare(edge_app *app, edge_session *replacement,
     if (!edge_acquisition_apply_multi(plan->acquisition, sources, count,
                                       edge_monotonic_ms(), error, error_size))
         return EDGE_APPLY_RUNTIME;
-    if (app->config->modbus_gateway) {
-        plan->map = edge_gateway_prepare(sources, count, app->config->modbus_gateway_port);
-        if (!plan->map || !edge_modbus_gateway_set_unit_id(plan->map, app->config->modbus_gateway_unit_id)) {
+    if (app->config.gateway.enabled) {
+        plan->map = edge_gateway_prepare(sources, count, &app->config.gateway);
+        if (!plan->map) {
             edge_set_error(error, error_size, "gateway address map unavailable, full, or listener port conflicts");
             return EDGE_APPLY_GATEWAY;
         }
@@ -93,7 +93,7 @@ static edge_apply_result prepare(edge_app *app, edge_session *replacement,
 
 static void stop_current(edge_app *app) {
     ev_io_stop(app->loop, &app->acquisition_io);
-    for (size_t i = 0; i < app->config->platform_count; ++i)
+    for (size_t i = 0; i < app->config.platform_count; ++i)
         edge_ws_close_serial_debug(&app->sessions[i],
                                    "device configuration changed; reopen serial debug");
     edge_modbus_gateway_replace(app->gateway.server, app->gateway.map);

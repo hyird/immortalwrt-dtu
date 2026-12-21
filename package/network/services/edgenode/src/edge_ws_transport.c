@@ -2,8 +2,6 @@
 #include "edge_process.h"
 #include <libwebsockets.h>
 #include <signal.h>
-#include <sys/prctl.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #include <errno.h>
@@ -23,10 +21,7 @@
 typedef struct {
     struct lws_context *context;
     struct lws *socket;
-    edge_ws_packet *head;
-    edge_ws_packet *tail;
-    size_t queued_bytes;
-    size_t queued_packets;
+    edge_ws_queue queue;
     uint8_t *incoming;
     size_t incoming_size;
     size_t message_limit;
@@ -45,6 +40,46 @@ typedef struct {
     void (*received)(void *user, void *data, size_t size, bool binary);
     void (*closed)(void *user, int code, const char *reason);
 } edge_native_transport;
+
+static bool queue_has_room(const edge_ws_queue *queue, size_t size) {
+    return queue->packets < EDGE_WS_QUEUE_PACKETS && size <= EDGE_WS_QUEUE_LIMIT - queue->bytes;
+}
+
+static bool queue_push(edge_ws_queue *queue, const void *data, size_t size, size_t prefix) {
+    if (!data || !size || !queue_has_room(queue, size))
+        return false;
+    edge_ws_packet *packet = malloc(sizeof(*packet) + prefix + size);
+    if (!packet) return false;
+    packet->next = NULL;
+    packet->size = size;
+    memcpy(packet->bytes + prefix, data, size);
+    if (queue->tail) queue->tail->next = packet;
+    else queue->head = packet;
+    queue->tail = packet;
+    queue->bytes += size;
+    ++queue->packets;
+    return true;
+}
+
+/* IPC handoff releases local storage, not the sender's credit. */
+static void queue_pop(edge_ws_queue *queue) {
+    edge_ws_packet *packet = queue->head;
+    queue->head = packet->next;
+    if (!queue->head) queue->tail = NULL;
+    free(packet);
+}
+
+static bool queue_release(edge_ws_queue *queue, size_t size) {
+    if (!size || size > queue->bytes || !queue->packets) return false;
+    queue->bytes -= size;
+    --queue->packets;
+    return true;
+}
+
+static void queue_clear(edge_ws_queue *queue) {
+    while (queue->head) queue_pop(queue);
+    queue->bytes = queue->packets = 0;
+}
 
 static void native_destroy(edge_native_transport *transport);
 static void worker_sent(void *user, size_t size);
@@ -128,19 +163,16 @@ static int websocket_callback(struct lws *socket, enum lws_callback_reasons reas
                              strlen(transport->close_reason));
             return -1;
         }
-        edge_ws_packet *packet = transport->head;
+        edge_ws_packet *packet = transport->queue.head;
         if (!packet) break;
         /* 每次 writable 仅提交一条完整业务消息；LWS 管理压缩及部分写入。 */
         int written = lws_write(socket, packet->bytes + LWS_PRE, packet->size,
                                 LWS_WRITE_BINARY);
         if (written < 0 || (size_t)written < packet->size) return -1;
-        transport->head = packet->next;
-        if (!transport->head) transport->tail = NULL;
-        transport->queued_bytes -= packet->size;
-        --transport->queued_packets;
+        queue_release(&transport->queue, packet->size);
         worker_sent(transport->user, packet->size);
-        free(packet);
-        if (transport->head) lws_callback_on_writable(socket);
+        queue_pop(&transport->queue);
+        if (transport->queue.head) lws_callback_on_writable(socket);
         break;
     }
     case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:
@@ -247,20 +279,9 @@ static bool native_connect(edge_native_transport *transport, struct ev_loop *loo
 }
 
 static bool native_send(edge_native_transport *transport, const void *data, size_t size) {
-    if (!transport->connected || transport->closing || !data || !size ||
-        size > transport->message_limit || transport->queued_packets >= 256U ||
-        size > EDGE_WS_QUEUE_LIMIT - transport->queued_bytes)
+    if (!transport->connected || transport->closing || size > transport->message_limit ||
+        !queue_push(&transport->queue, data, size, LWS_PRE))
         return false;
-    edge_ws_packet *packet = malloc(sizeof(*packet) + LWS_PRE + size);
-    if (!packet) return false;
-    packet->next = NULL;
-    packet->size = size;
-    memcpy(packet->bytes + LWS_PRE, data, size);
-    if (transport->tail) transport->tail->next = packet;
-    else transport->head = packet;
-    transport->tail = packet;
-    transport->queued_bytes += size;
-    ++transport->queued_packets;
     lws_callback_on_writable(transport->socket);
     return true;
 }
@@ -275,11 +296,7 @@ static void native_close(edge_native_transport *transport, uint16_t code, const 
 static void native_destroy(edge_native_transport *transport) {
     transport->stopping = true;
     if (transport->context) lws_context_destroy(transport->context);
-    while (transport->head) {
-        edge_ws_packet *next = transport->head->next;
-        free(transport->head);
-        transport->head = next;
-    }
+    queue_clear(&transport->queue);
     free(transport->incoming);
     memset(transport, 0, sizeof(*transport));
 }
@@ -293,17 +310,7 @@ static void native_destroy(edge_native_transport *transport) {
 #define EDGE_WS_IPC_INTERVAL 0.01
 
 enum { IPC_OPEN = 1, IPC_BINARY, IPC_TEXT, IPC_CLOSE, IPC_PROGRESS, IPC_SENT };
-typedef struct {
-    uint32_t type;
-    uint32_t size;
-    uint32_t code;
-    unsigned char bytes[EDGE_WS_IPC_MESSAGE_LIMIT];
-} edge_ws_ipc;
-
-struct edge_ws_ipc_buffers {
-    edge_ws_ipc rx;
-    edge_ws_ipc tx;
-};
+_Static_assert(offsetof(edge_ws_ipc, bytes) == sizeof(edge_ws_ipc_header), "IPC header layout");
 
 typedef struct {
     edge_native_transport native;
@@ -313,18 +320,19 @@ typedef struct {
     struct ev_timer progress_timer;
     int fd;
     edge_ws_ipc rx_ipc;
-    edge_ws_ipc tx_ipc;
 } edge_ws_worker;
 
-static bool ipc_send(int fd, edge_ws_ipc *message, uint32_t type, uint32_t code,
-                     const void *data, size_t size) {
+/* SOCK_SEQPACKET sends header and borrowed payload atomically; no full-size
+ * transmit scratch or second payload copy on either side of the channel. */
+static bool ipc_send(int fd, uint32_t type, uint32_t code, const void *data, size_t size) {
     if (size > EDGE_WS_IPC_MESSAGE_LIMIT) return false;
-    message->type = type;
-    message->size = (uint32_t)size;
-    message->code = code;
-    if (size) memcpy(message->bytes, data, size);
-    const size_t length = offsetof(edge_ws_ipc, bytes) + size;
-    return send(fd, message, length, MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)length;
+    edge_ws_ipc_header header = {.type = type, .size = (uint32_t)size, .code = code};
+    struct iovec parts[] = {
+        {.iov_base = &header, .iov_len = sizeof(header)},
+        {.iov_base = (void *)data, .iov_len = size},
+    };
+    struct msghdr packet = {.msg_iov = parts, .msg_iovlen = size ? 2U : 1U};
+    return sendmsg(fd, &packet, MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)(sizeof(header) + size);
 }
 
 /* 1 = complete message, 0 = would block, -1 = closed or malformed. */
@@ -344,9 +352,9 @@ static int ipc_receive(int fd, edge_ws_ipc *message, int *passed_fd) {
             memcpy(passed_fd, CMSG_DATA(item), sizeof(*passed_fd));
     }
     if ((header.msg_flags & MSG_CTRUNC) || length < (ssize_t)offsetof(edge_ws_ipc, bytes) ||
-        length > (ssize_t)sizeof(*message) || message->size > sizeof(message->bytes) ||
-        (size_t)length != offsetof(edge_ws_ipc, bytes) + message->size ||
-        (*passed_fd >= 0 && message->type != IPC_OPEN)) {
+        length > (ssize_t)sizeof(*message) || message->header.size > sizeof(message->bytes) ||
+        (size_t)length != offsetof(edge_ws_ipc, bytes) + message->header.size ||
+        (*passed_fd >= 0 && message->header.type != IPC_OPEN)) {
         if (*passed_fd >= 0) close(*passed_fd);
         *passed_fd = -1;
         return -1;
@@ -357,10 +365,8 @@ static int ipc_receive(int fd, edge_ws_ipc *message, int *passed_fd) {
 static void worker_opened(void *user) {
     edge_ws_worker *worker = user;
     const int socket_fd = lws_get_socket_fd(worker->native.socket);
-    edge_ws_ipc *message = &worker->tx_ipc;
-    memset(message, 0, offsetof(edge_ws_ipc, bytes));
-    message->type = IPC_OPEN;
-    struct iovec iov = {.iov_base = message, .iov_len = offsetof(edge_ws_ipc, bytes)};
+    edge_ws_ipc_header message = {.type = IPC_OPEN};
+    struct iovec iov = {.iov_base = &message, .iov_len = sizeof(message)};
     union { struct cmsghdr align; unsigned char bytes[CMSG_SPACE(sizeof(int))]; } control = {0};
     struct msghdr header = {.msg_iov = &iov, .msg_iovlen = 1,
         .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes)};
@@ -375,10 +381,9 @@ static void worker_opened(void *user) {
 
 static void worker_sent(void *user, size_t size) {
     edge_ws_worker *worker = user;
-    if (!ipc_send(worker->fd, &worker->tx_ipc, IPC_SENT, (uint32_t)size, NULL, 0)) _exit(1);
+    if (!ipc_send(worker->fd, IPC_SENT, (uint32_t)size, NULL, 0)) _exit(1);
     if (!ev_is_active(&worker->io) && !ev_is_active(&worker->timer) &&
-        worker->native.queued_packets < EDGE_WS_QUEUE_PACKETS &&
-        worker->native.queued_bytes <= EDGE_WS_QUEUE_LIMIT - EDGE_WS_IPC_MESSAGE_LIMIT)
+        queue_has_room(&worker->native.queue, EDGE_WS_IPC_MESSAGE_LIMIT))
         ev_io_start(worker->loop, &worker->io);
 }
 
@@ -386,30 +391,22 @@ static void worker_received(void *user, void *data, size_t size, bool binary) {
     edge_ws_worker *worker = user;
     /* No unbounded inbound queue: overload terminates only this connection.
      * Reliable application messages retain their existing acknowledgement path. */
-    if (!ipc_send(worker->fd, &worker->tx_ipc, binary ? IPC_BINARY : IPC_TEXT, 0, data, size)) _exit(1);
+    if (!ipc_send(worker->fd, binary ? IPC_BINARY : IPC_TEXT, 0, data, size)) _exit(1);
 }
 
 static void worker_closed(void *user, int code, const char *reason) {
     edge_ws_worker *worker = user;
     const size_t size = reason ? strnlen(reason, 123U) : 0;
-    (void)ipc_send(worker->fd, &worker->tx_ipc, IPC_CLOSE, (uint32_t)code, reason, size);
+    (void)ipc_send(worker->fd, IPC_CLOSE, (uint32_t)code, reason, size);
     ev_break(worker->loop, EVBREAK_ALL);
 }
 
 static void worker_service(edge_ws_worker *worker) {
-    unsigned i = 0;
-    for (; i < EDGE_WS_IPC_BATCH; ++i) {
+    for (unsigned i = 0; i < EDGE_WS_IPC_BATCH; ++i) {
         /* Backpressure propagates through IPC instead of discarding accepted
          * outbound messages when the network queue is full. */
-        if (worker->native.queued_packets >= EDGE_WS_QUEUE_PACKETS ||
-            worker->native.queued_bytes > EDGE_WS_QUEUE_LIMIT - EDGE_WS_IPC_MESSAGE_LIMIT) {
-            ev_io_stop(worker->loop, &worker->io);
-            if (!ev_is_active(&worker->timer)) {
-                ev_timer_set(&worker->timer, EDGE_WS_IPC_INTERVAL, 0.0);
-                ev_timer_start(worker->loop, &worker->timer);
-            }
-            return;
-        }
+        if (!queue_has_room(&worker->native.queue, EDGE_WS_IPC_MESSAGE_LIMIT))
+            break;
         edge_ws_ipc *message = &worker->rx_ipc;
         int passed_fd;
         const int result = ipc_receive(worker->fd, message, &passed_fd);
@@ -420,13 +417,13 @@ static void worker_service(edge_ws_worker *worker) {
             return;
         }
         if (result < 0) _exit(0);
-        if (message->type == IPC_CLOSE && message->size < 124U) {
-            message->bytes[message->size] = 0;
-            native_close(&worker->native, (uint16_t)message->code, (char *)message->bytes);
+        if (message->header.type == IPC_CLOSE && message->header.size < 124U) {
+            message->bytes[message->header.size] = 0;
+            native_close(&worker->native, (uint16_t)message->header.code, (char *)message->bytes);
             return;
         }
-        if (message->type != IPC_BINARY ||
-            !native_send(&worker->native, message->bytes, message->size)) _exit(1);
+        if (message->header.type != IPC_BINARY ||
+            !native_send(&worker->native, message->bytes, message->header.size)) _exit(1);
     }
     ev_io_stop(worker->loop, &worker->io);
     if (!ev_is_active(&worker->timer)) {
@@ -451,7 +448,7 @@ static void worker_progress_cb(struct ev_loop *loop, struct ev_timer *timer, int
     (void)loop;
     (void)events;
     edge_ws_worker *worker = timer->data;
-    if (!ipc_send(worker->fd, &worker->tx_ipc, IPC_PROGRESS, 0, NULL, 0)) _exit(1);
+    if (!ipc_send(worker->fd, IPC_PROGRESS, 0, NULL, 0)) _exit(1);
 }
 
 static void worker_run(int fd, pid_t parent, const char *url, size_t limit) {
@@ -489,7 +486,7 @@ static void bridge_update_io(edge_ws_bridge *bridge) {
     int events = 0;
     if (!bridge->cooldown) {
         events |= EV_READ;
-        if ((bridge->head && !bridge->closing) ||
+        if ((bridge->queue.head && !bridge->closing) ||
             (bridge->closing && !bridge->close_sent))
             events |= EV_WRITE;
     }
@@ -514,12 +511,11 @@ static void bridge_notify(edge_ws_bridge *bridge, int code, const char *reason) 
 }
 
 static void bridge_service(edge_ws_bridge *bridge) {
-    if (bridge->retired || bridge->notified || !bridge->ipc) return;
+    if (bridge->retired || bridge->notified) return;
     bridge->polling = true;
     unsigned received_count = 0, received_events = 0;
     bool credit_released = false;
-    edge_ws_ipc *rx = &bridge->ipc->rx;
-    edge_ws_ipc *tx = &bridge->ipc->tx;
+    edge_ws_ipc *rx = &bridge->rx;
     if (!bridge->cooldown) {
         /* Credit/progress messages are not application work. Charging them to
          * the four-envelope budget halves receive capacity during bidirectional
@@ -534,27 +530,25 @@ static void bridge_service(edge_ws_bridge *bridge) {
                 break;
             }
             bridge->last_progress = ev_now(bridge->loop);
-            if (rx->type == IPC_OPEN && !bridge->connected && !rx->size && passed_fd >= 0) {
+            if (rx->header.type == IPC_OPEN && !bridge->connected && !rx->header.size && passed_fd >= 0) {
                 bridge->socket_fd = passed_fd;
                 bridge->connected = true;
                 bridge->opened(bridge->user);
                 bridge->socket_fd = -1;
-            } else if (rx->type == IPC_SENT && !rx->size && rx->code &&
-                       rx->code <= bridge->bytes && bridge->packets) {
-                bridge->bytes -= rx->code;
-                --bridge->packets;
+            } else if (rx->header.type == IPC_SENT && !rx->header.size &&
+                       queue_release(&bridge->queue, rx->header.code)) {
                 credit_released = true;
-            } else if ((rx->type == IPC_BINARY || rx->type == IPC_TEXT) &&
-                       bridge->connected && rx->size <= bridge->limit) {
+            } else if ((rx->header.type == IPC_BINARY || rx->header.type == IPC_TEXT) &&
+                       bridge->connected && rx->header.size <= bridge->limit) {
                 ++received_count;
                 if (!bridge->closing)
-                    bridge->received(bridge->user, rx->bytes, rx->size,
-                                     rx->type == IPC_BINARY);
-            } else if (rx->type == IPC_PROGRESS && !rx->size) {
+                    bridge->received(bridge->user, rx->bytes, rx->header.size,
+                                     rx->header.type == IPC_BINARY);
+            } else if (rx->header.type == IPC_PROGRESS && !rx->header.size) {
                 /* Worker progress is separate from platform/application liveness. */
-            } else if (rx->type == IPC_CLOSE && rx->size < 124U) {
-                rx->bytes[rx->size] = 0;
-                bridge_notify(bridge, (int)rx->code, (char *)rx->bytes);
+            } else if (rx->header.type == IPC_CLOSE && rx->header.size < 124U) {
+                rx->bytes[rx->header.size] = 0;
+                bridge_notify(bridge, (int)rx->header.code, (char *)rx->bytes);
             } else {
                 bridge_notify(bridge, 1006, "invalid platform worker message");
             }
@@ -569,18 +563,16 @@ static void bridge_service(edge_ws_bridge *bridge) {
     bool send_blocked = false;
     unsigned sent_count = 0;
     if (!bridge->retired && !bridge->notified) {
-        for (; sent_count < EDGE_WS_IPC_BATCH && bridge->head && !bridge->closing; ++sent_count) {
-            edge_ws_packet *packet = bridge->head;
-            if (!ipc_send(bridge->fd, tx, IPC_BINARY, 0, packet->bytes, packet->size)) {
+        for (; sent_count < EDGE_WS_IPC_BATCH && bridge->queue.head && !bridge->closing; ++sent_count) {
+            edge_ws_packet *packet = bridge->queue.head;
+            if (!ipc_send(bridge->fd, IPC_BINARY, 0, packet->bytes, packet->size)) {
                 send_blocked = true;
                 break;
             }
-            bridge->head = packet->next;
-            if (!bridge->head) bridge->tail = NULL;
-            free(packet);
+            queue_pop(&bridge->queue);
         }
         if (bridge->closing && !bridge->close_sent) {
-            if (ipc_send(bridge->fd, tx, IPC_CLOSE, bridge->close_code,
+            if (ipc_send(bridge->fd, IPC_CLOSE, bridge->close_code,
                          bridge->close_reason, strlen(bridge->close_reason)))
                 bridge->close_sent = true;
             else
@@ -621,7 +613,7 @@ static void bridge_watchdog_cb(struct ev_loop *loop, struct ev_timer *timer, int
     edge_ws_bridge *bridge = timer->data;
     if (!bridge->retired && !bridge->notified &&
         ev_now(bridge->loop) - bridge->last_progress > (bridge->connected ? 10.0 : 30.0)) {
-        if (waitpid(bridge->pid, NULL, WNOHANG) == 0)
+        if (!edge_process_reap_nonblock(&bridge->pid))
             (void)kill(bridge->pid, SIGKILL);
         bridge_notify(bridge, 1006, "platform transport worker timed out");
     }
@@ -634,7 +626,6 @@ static void bridge_reap(struct ev_loop *loop, struct ev_timer *timer, int events
     edge_ws_bridge *bridge = timer->data;
     if (edge_process_reap_nonblock(&bridge->pid)) {
         ev_timer_stop(loop, timer);
-        free(bridge->ipc);
         free(bridge);
     }
 }
@@ -649,14 +640,8 @@ bool edge_ws_transport_connect(edge_ws_transport *transport, struct ev_loop *loo
         limit > EDGE_WS_IPC_MESSAGE_LIMIT || !opened || !received || !closed) return false;
     edge_ws_bridge *bridge = calloc(1, sizeof(*bridge));
     if (!bridge) return false;
-    bridge->ipc = calloc(1, sizeof(*bridge->ipc));
-    if (!bridge->ipc) {
-        free(bridge);
-        return false;
-    }
     int sockets[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sockets)) {
-        free(bridge->ipc);
         free(bridge);
         return false;
     }
@@ -664,7 +649,7 @@ bool edge_ws_transport_connect(edge_ws_transport *transport, struct ev_loop *loo
     const int capacity = 65536;
     if (setsockopt(sockets[0], SOL_SOCKET, SO_SNDBUF, &capacity, sizeof(capacity)) ||
         setsockopt(sockets[1], SOL_SOCKET, SO_SNDBUF, &capacity, sizeof(capacity))) {
-        close(sockets[0]); close(sockets[1]); free(bridge->ipc); free(bridge);
+        close(sockets[0]); close(sockets[1]); free(bridge);
         return false;
     }
     const pid_t parent = getpid();
@@ -672,7 +657,7 @@ bool edge_ws_transport_connect(edge_ws_transport *transport, struct ev_loop *loo
     if (pid == 0) worker_run(sockets[1], parent, url, limit);
     close(sockets[1]);
     if (pid < 0) {
-        close(sockets[0]); free(bridge->ipc); free(bridge);
+        close(sockets[0]); free(bridge);
         return false;
     }
     bridge->loop = loop;
@@ -705,26 +690,15 @@ void edge_ws_transport_set_writable_callback(edge_ws_transport *transport, void 
 bool edge_ws_transport_send(edge_ws_transport *transport, const void *data, size_t size) {
     edge_ws_bridge *bridge = transport->worker;
     if (!bridge || !bridge->connected || bridge->closing || bridge->notified ||
-        !data || !size || size > bridge->limit ||
-        size > EDGE_WS_QUEUE_LIMIT - bridge->bytes || bridge->packets >= EDGE_WS_QUEUE_PACKETS)
+        size > bridge->limit || !queue_push(&bridge->queue, data, size, 0U))
         return false;
-    edge_ws_packet *packet = malloc(sizeof(*packet) + size);
-    if (!packet) return false;
-    packet->next = NULL;
-    packet->size = size;
-    memcpy(packet->bytes, data, size);
-    if (bridge->tail) bridge->tail->next = packet;
-    else bridge->head = packet;
-    bridge->tail = packet;
-    bridge->bytes += size;
-    ++bridge->packets;
     if (!bridge->polling)
         bridge_update_io(bridge);
     return true;
 }
 
 size_t edge_ws_transport_queued_bytes(const edge_ws_transport *transport) {
-    return transport->worker ? transport->worker->bytes : 0;
+    return transport->worker ? transport->worker->queue.bytes : 0;
 }
 
 int edge_ws_transport_socket_fd(const edge_ws_transport *transport) {
@@ -752,13 +726,8 @@ void edge_ws_transport_destroy(edge_ws_transport *transport) {
     ev_timer_stop(bridge->loop, &bridge->watchdog);
     close(bridge->fd);
     bridge->fd = -1;
-    while (bridge->head) {
-        edge_ws_packet *next = bridge->head->next;
-        free(bridge->head);
-        bridge->head = next;
-    }
+    queue_clear(&bridge->queue);
     if (!bridge->polling && edge_process_reap_nonblock(&bridge->pid)) {
-        free(bridge->ipc);
         free(bridge);
         return;
     }

@@ -2,6 +2,7 @@
 
 #include "edge_acquisition_device.h"
 #include "edge_dtu.h"
+#include "edge_config.h"
 
 #include <stdatomic.h>
 #include <sys/types.h>
@@ -11,7 +12,7 @@
 #define EDGE_ACQUISITION_PROGRESS_MS 1000U
 
 typedef struct {
-    _Atomic uint32_t command_clock_generations[4];
+    _Atomic uint32_t command_clock_generations[EDGE_MAX_PLATFORMS];
     _Atomic uint32_t worker_progress_ms;
 } edge_acquisition_shared;
 
@@ -52,7 +53,7 @@ struct edge_acquisition {
         uint64_t retry_ms;
         iot_edge_v1_CommandResult result;
         edge_device_runtime commands;
-    } node_io[4];
+    } node_io[EDGE_MAX_PLATFORMS];
     bool io_connected;
     bool io_enabled;
     uint64_t io_reconnect_ms;
@@ -63,7 +64,7 @@ struct edge_acquisition {
     edge_acquisition_serial_callback serial_callback;
     char serial_path[97];
     bool serial_rs485;
-    edge_serial_session serial_sessions[4];
+    edge_serial_session serial_sessions[EDGE_MAX_PLATFORMS];
     edge_acquisition_debug_callback debug;
     edge_acquisition_telemetry_callback telemetry;
     edge_acquisition_command_callback command;
@@ -72,9 +73,9 @@ struct edge_acquisition {
     size_t device_count;
     edge_acquisition_link *links;
     size_t link_count;
-    uint8_t platform_ids[4][16];
+    uint8_t platform_ids[EDGE_MAX_PLATFORMS][16];
     edge_acquisition_shared *shared;
-    iot_edge_v1_DeviceStatusReport cached_status[4];
+    iot_edge_v1_DeviceStatusReport cached_status[EDGE_MAX_PLATFORMS];
     struct edge_acq_ipc *ipc;
     size_t platform_count;
     pid_t worker_pid;

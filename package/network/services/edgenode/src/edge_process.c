@@ -16,14 +16,12 @@
 #include "edge_paths.h"
 #include "edge_util.h"
 
-#define monotonic_milliseconds edge_monotonic_ms
-
 void edge_process_report_progress(void) {
     FILE *health = fopen(EDGE_LOOP_HEALTH_TMP_PATH, "w");
     if (health == NULL)
         return;
     const bool written = fprintf(health, "%ld %llu\n", (long)getpid(),
-                                 (unsigned long long)monotonic_milliseconds()) > 0;
+                                 (unsigned long long)edge_monotonic_ms()) > 0;
     const bool closed = fclose(health) == 0;
     if (written && closed)
         (void)rename(EDGE_LOOP_HEALTH_TMP_PATH, EDGE_LOOP_HEALTH_PATH);
@@ -48,7 +46,7 @@ int edge_process_run_timeout(const char *const argv[], int stdin_fd, int stdout_
     }
     (void)setpgid(child, child);
     int status = 0;
-    const uint64_t deadline = monotonic_milliseconds() + timeout_ms;
+    const uint64_t deadline = edge_monotonic_ms() + timeout_ms;
     long sleep_ns = 1000000L;
     for (;;) {
         const pid_t waited = waitpid(child, &status, WNOHANG);
@@ -56,7 +54,7 @@ int edge_process_run_timeout(const char *const argv[], int stdin_fd, int stdout_
             return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
         if (waited < 0 && errno != EINTR)
             return -1;
-        if (timeout_ms != 0U && monotonic_milliseconds() >= deadline)
+        if (timeout_ms != 0U && edge_monotonic_ms() >= deadline)
             break;
         struct timespec pause = {.tv_sec = 0, .tv_nsec = sleep_ns};
         if (sleep_ns < 10000000L) {
@@ -69,8 +67,8 @@ int edge_process_run_timeout(const char *const argv[], int stdin_fd, int stdout_
     }
     (void)kill(-child, SIGTERM);
     (void)kill(child, SIGTERM);
-    const uint64_t kill_deadline = monotonic_milliseconds() + 1000U;
-    while (monotonic_milliseconds() < kill_deadline) {
+    const uint64_t kill_deadline = edge_monotonic_ms() + 1000U;
+    while (edge_monotonic_ms() < kill_deadline) {
         const pid_t waited = waitpid(child, &status, WNOHANG);
         if (waited == child || (waited < 0 && errno == ECHILD))
             return -1;
@@ -171,6 +169,30 @@ bool edge_process_reap_nonblock(pid_t *pid) {
         return true;
     }
     return false;
+}
+
+static bool wait_for_exit(pid_t *pid, unsigned grace_ms) {
+    while (grace_ms) {
+        if (edge_process_reap_nonblock(pid))
+            return true;
+        const unsigned step = grace_ms < 5U ? grace_ms : 5U;
+        usleep(step * 1000U);
+        grace_ms -= step;
+    }
+    return edge_process_reap_nonblock(pid);
+}
+
+void edge_process_stop_child(pid_t *pid, unsigned drain_ms, unsigned term_ms) {
+    if (wait_for_exit(pid, drain_ms))
+        return;
+    if (term_ms) {
+        (void)kill(*pid, SIGTERM);
+        if (wait_for_exit(pid, term_ms))
+            return;
+    }
+    (void)kill(*pid, SIGKILL);
+    while (waitpid(*pid, NULL, 0) < 0 && errno == EINTR) {}
+    *pid = 0;
 }
 
 void edge_process_kill_group(pid_t pid, int signal_number) {

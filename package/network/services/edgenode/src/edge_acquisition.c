@@ -15,9 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/prctl.h>
 #include <sys/socket.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 void edge_acquisition_set_sample_callback(edge_acquisition *acquisition,
@@ -61,7 +59,7 @@ edge_acquisition *edge_acquisition_create(
         free(value);
         return NULL;
     }
-    for (size_t index = 0U; index < 4U; ++index) {
+    for (size_t index = 0U; index < EDGE_MAX_PLATFORMS; ++index) {
         atomic_init(&value->shared->command_clock_generations[index], 1U);
         value->cached_status[index] =
             (iot_edge_v1_DeviceStatusReport)iot_edge_v1_DeviceStatusReport_init_zero;
@@ -153,21 +151,15 @@ static bool worker_dtu_status(void *context, const iot_edge_v1_DtuStatus *status
 void edge_acq_supervise_dtu(edge_acquisition *acquisition, uint64_t now) {
     for (size_t i = 0; i < acquisition->dtu_count; ++i) {
         edge_dtu_channel *channel = &acquisition->dtu[i];
-        if (channel->pid > 0) {
-            pid_t result = waitpid(channel->pid, NULL, WNOHANG);
-            if (result == channel->pid || (result < 0 && errno == ECHILD)) {
-                edge_log_local_fault(channel->platform_id, NULL, 0U,
-                                     EDGE_LOCAL_FAULT_DTU, 3U);
-                channel->pid = 0;
-                channel->retry_at = now + 1000;
-            }
+        if (channel->pid > 0 && edge_process_reap_nonblock(&channel->pid)) {
+            edge_log_local_fault(channel->platform_id, NULL, 0U, EDGE_LOCAL_FAULT_DTU, 3U);
+            channel->retry_at = now + 1000;
         }
         if (channel->pid || now < channel->retry_at) continue;
         pid_t parent = getpid();
         channel->pid = fork();
         if (channel->pid == 0) {
-            (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
-            if (getppid() != parent) _exit(1);
+            if (!edge_process_bind_parent(parent, SIGKILL, NULL)) _exit(1);
             (void)munmap(acquisition->shared, sizeof(*acquisition->shared));
             acquisition->shared = NULL;
             acquisition->worker_child = false;
@@ -196,9 +188,8 @@ void edge_acq_worker_progress(edge_acquisition *acquisition) {
     acquisition->worker_progress_sent_ms = now;
 }
 
-static void acquisition_worker(edge_acquisition *acquisition, int worker_fd) {
-    (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
-    if (getppid() == 1)
+static void acquisition_worker(edge_acquisition *acquisition, int worker_fd, pid_t parent) {
+    if (!edge_process_bind_parent(parent, SIGTERM, NULL))
         _exit(1);
     edge_process_close_inherited_fds(worker_fd);
     acquisition->worker_child = true;
@@ -207,10 +198,7 @@ static void acquisition_worker(edge_acquisition *acquisition, int worker_fd) {
     edge_acq_ipc_bind_worker(acquisition);
     edge_acq_run_scheduler(acquisition);
     for (size_t i = 0; i < acquisition->dtu_count; ++i)
-        if (acquisition->dtu[i].pid > 0) {
-            kill(acquisition->dtu[i].pid, SIGKILL);
-            while (waitpid(acquisition->dtu[i].pid, NULL, 0) < 0 && errno == EINTR) {}
-        }
+        edge_process_stop_child(&acquisition->dtu[i].pid, 0U, 0U);
     close(worker_fd);
     _exit(0);
 }
@@ -234,7 +222,8 @@ static bool start_worker(edge_acquisition *acquisition,
     acquisition->swap_state = EDGE_ACQ_RUNNING;
     atomic_store_explicit(&acquisition->shared->worker_progress_ms,
                           (uint32_t)acquisition->worker_last_progress_ms, memory_order_relaxed);
-    const pid_t child = fork();
+    const pid_t parent = getpid();
+    pid_t child = fork();
     if (child < 0) {
         close(sockets[0]);
         close(sockets[1]);
@@ -243,15 +232,13 @@ static bool start_worker(edge_acquisition *acquisition,
     }
     if (child == 0) {
         close(sockets[0]);
-        acquisition_worker(acquisition, sockets[1]);
+        acquisition_worker(acquisition, sockets[1], parent);
     }
     close(sockets[1]);
     const int flags = fcntl(sockets[0], F_GETFL, 0);
     if (flags < 0 || fcntl(sockets[0], F_SETFL, flags | O_NONBLOCK) != 0) {
         close(sockets[0]);
-        (void)kill(child, SIGKILL);
-        while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {
-        }
+        edge_process_stop_child(&child, 0U, 0U);
         edge_set_error(error, error_size, "cannot configure acquisition worker channel");
         return false;
     }
@@ -301,14 +288,8 @@ static void worker_reaped(edge_acquisition *acquisition, uint64_t now_ms) {
 static void edge_acq_drain_worker(edge_acquisition *acquisition, uint64_t now_ms) {
     if (acquisition->worker_pid <= 0 || acquisition->worker_fd < 0)
         return;
-    if (!edge_acq_ipc_drain_events(acquisition)) {
-        pid_t waited;
-        do {
-            waited = waitpid(acquisition->worker_pid, NULL, WNOHANG);
-        } while (waited < 0 && errno == EINTR);
-        if (waited == acquisition->worker_pid || (waited < 0 && errno == ECHILD))
-            worker_reaped(acquisition, now_ms);
-    }
+    if (!edge_acq_ipc_drain_events(acquisition) && edge_process_reap_nonblock(&acquisition->worker_pid))
+        worker_reaped(acquisition, now_ms);
     if (acquisition->worker_pid > 0) {
         const uint32_t published =
             atomic_load_explicit(&acquisition->shared->worker_progress_ms, memory_order_relaxed);
@@ -339,12 +320,9 @@ void edge_acquisition_tick(edge_acquisition *acquisition, uint64_t now_ms) {
         close(acquisition->worker_fd);
         acquisition->worker_fd = -1;
     }
-    if (acquisition->worker_pid > 0 && acquisition->worker_fd < 0) {
-        int status = 0;
-        const pid_t waited = waitpid(acquisition->worker_pid, &status, WNOHANG);
-        if (waited == acquisition->worker_pid || (waited < 0 && errno == ECHILD))
-            worker_reaped(acquisition, now_ms);
-    }
+    if (acquisition->worker_pid > 0 && acquisition->worker_fd < 0 &&
+        edge_process_reap_nonblock(&acquisition->worker_pid))
+        worker_reaped(acquisition, now_ms);
     if (acquisition->worker_required && acquisition->worker_pid == 0 &&
         now_ms >= acquisition->worker_restart_at_ms) {
         char error[128];
@@ -384,30 +362,8 @@ void edge_acquisition_stop(edge_acquisition *acquisition) {
         return;
     if (acquisition->worker_fd >= 0)
         edge_acq_ipc_stop(acquisition);
-    for (unsigned attempt = 0U; attempt < 20U; ++attempt) {
-        pid_t waited;
-        do {
-            waited = waitpid(acquisition->worker_pid, NULL, WNOHANG);
-        } while (waited < 0 && errno == EINTR);
-        if (waited == acquisition->worker_pid || (waited < 0 && errno == ECHILD))
-            goto stopped;
-        usleep(5000U);
-    }
-    (void)kill(acquisition->worker_pid, SIGTERM);
-    for (unsigned attempt = 0U; attempt < 20U; ++attempt) {
-        const pid_t waited = waitpid(acquisition->worker_pid, NULL, WNOHANG);
-        if (waited == acquisition->worker_pid || (waited < 0 && errno == ECHILD))
-            goto stopped;
-        usleep(5000U);
-    }
-    (void)kill(acquisition->worker_pid, SIGKILL);
-    while (waitpid(acquisition->worker_pid, NULL, 0) < 0 && errno == EINTR) {
-    }
-stopped:
-    if (acquisition->worker_fd >= 0)
-        close(acquisition->worker_fd);
-    acquisition->worker_fd = -1;
-    acquisition->worker_pid = 0;
+    edge_process_stop_child(&acquisition->worker_pid, 100U, 100U);
+    close_fd(&acquisition->worker_fd);
 }
 
 void edge_acquisition_destroy(edge_acquisition *acquisition) {

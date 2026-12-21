@@ -1,4 +1,4 @@
-#include "edge_ws_internal.h"
+#include "edge_app_internal.h"
 #include "edge_ws_reports.h"
 #include "edge_ws_handlers.h"
 #include "edge_ws_system.h"
@@ -14,12 +14,16 @@
 #include <syslog.h>
 #include <unistd.h>
 
+static void propagate_clock_loss(edge_session *session, bool was_valid) {
+    if (was_valid && !session->command_clock.valid)
+        edge_acquisition_invalidate_command_clock(session->app->acquisition,
+                                                  session->platform.config->id);
+}
+
 void edge_ws_invalidate_command_clock(edge_session *session) {
     const bool was_valid = session->command_clock.valid;
     edge_command_clock_invalidate(&session->command_clock);
-    if (was_valid)
-        edge_acquisition_invalidate_command_clock(session->app->acquisition,
-                                                 session->platform.config->id);
+    propagate_clock_loss(session, was_valid);
 }
 
 static void populate_modem_fields(const edge_session *session,
@@ -38,7 +42,7 @@ static void populate_modem_fields(const edge_session *session,
     *mobile_registration_status = -1;
     edge_modem_info modem;
     bool modem_available = false;
-    if (edge_modem_read_status(session->app->config->modem_status_path,
+    if (edge_modem_read_status(session->app->config.modem_status_path,
                                &modem, &modem_available)) {
         *modem_available_out = modem_available;
         edge_copy_text(iccid, iccid_size, modem.iccid);
@@ -56,13 +60,13 @@ static void populate_modem_fields(const edge_session *session,
 }
 
 bool edge_ws_send_hello(edge_session *session) {
-    iot_edge_v1_Envelope *envelope = &session->app->envelope;
-    if (!edge_ws_init_envelope(session, envelope))
+    iot_edge_v1_Envelope *envelope = edge_ws_begin_message(session,
+        iot_edge_v1_Envelope_hello_tag);
+    if (!envelope)
         return false;
-    envelope->which_payload = iot_edge_v1_Envelope_hello_tag;
     iot_edge_v1_Hello *hello = &envelope->payload.hello;
-    edge_copy_text(hello->imei, sizeof(hello->imei), session->app->config->imei);
-    edge_copy_text(hello->model, sizeof(hello->model), session->app->config->model);
+    edge_copy_text(hello->imei, sizeof(hello->imei), session->app->config.imei);
+    edge_copy_text(hello->model, sizeof(hello->model), session->app->config.model);
     edge_copy_text(hello->software_version, sizeof(hello->software_version), EDGE_SOFTWARE_VERSION);
     gethostname(hello->hostname, sizeof(hello->hostname) - 1U);
     struct utsname system;
@@ -95,7 +99,7 @@ bool edge_ws_send_hello(edge_session *session) {
     hello->supports_logs = true;
     edge_copy_text(hello->log_level, sizeof(hello->log_level), edge_log_level());
     hello->supports_modem_control =
-        session->platform.config->bootstrap && session->app->config->modem_at_port[0] != '\0';
+        session->platform.config->bootstrap && session->app->config.modem_at_port[0] != '\0';
     populate_modem_fields(
         session, &hello->modem_available, hello->iccid, sizeof(hello->iccid),
         &hello->signal_csq, &hello->signal_rssi_dbm, &hello->signal_percent,
@@ -122,13 +126,11 @@ static bool send_heartbeat(edge_session *session) {
         edge_ws_invalidate_command_clock(session);
         return false;
     }
-    if (mapping_was_valid && !session->command_clock.valid)
-        edge_acquisition_invalidate_command_clock(session->app->acquisition,
-                                                 session->platform.config->id);
-    iot_edge_v1_Envelope *envelope = &session->app->envelope;
-    if (!edge_ws_init_envelope(session, envelope))
+    propagate_clock_loss(session, mapping_was_valid);
+    iot_edge_v1_Envelope *envelope = edge_ws_begin_message(session,
+        iot_edge_v1_Envelope_heartbeat_tag);
+    if (!envelope)
         goto failed;
-    envelope->which_payload = iot_edge_v1_Envelope_heartbeat_tag;
     iot_edge_v1_Heartbeat *heartbeat = &envelope->payload.heartbeat;
     edge_traffic_sample(&session->app->traffic,
         (size_t)(session - session->app->sessions), edge_monotonic_ms(), &heartbeat->tcp_traffic);
@@ -136,7 +138,7 @@ static bool send_heartbeat(edge_session *session) {
     heartbeat->has_vpn_traffic =
         edge_vpn_sample(&session->vpn, edge_monotonic_ms(), &heartbeat->vpn_traffic);
     heartbeat->supports_modem_control =
-        session->platform.config->bootstrap && session->app->config->modem_at_port[0] != '\0';
+        session->platform.config->bootstrap && session->app->config.modem_at_port[0] != '\0';
     edge_copy_text(heartbeat->log_level, sizeof(heartbeat->log_level), edge_log_level());
     populate_modem_fields(
         session, &heartbeat->modem_available, heartbeat->iccid,
@@ -231,12 +233,10 @@ void edge_ws_handle_hello_ack(edge_session *session, const iot_edge_v1_HelloAck 
     const uint64_t hello_ack_received_ms = session->last_inbound_ms;
     if (ack->has_database_time_ms && session->hello_sent_monotonic_ms != 0U) {
         const bool was_valid = session->command_clock.valid;
-        const bool accepted = edge_command_clock_accept_hello(
+        (void)edge_command_clock_accept_hello(
             &session->command_clock, ack->database_time_ms,
             session->hello_sent_monotonic_ms, hello_ack_received_ms);
-        if (!accepted && was_valid)
-            edge_acquisition_invalidate_command_clock(session->app->acquisition,
-                                                     session->platform.config->id);
+        propagate_clock_loss(session, was_valid);
     } else {
         edge_ws_invalidate_command_clock(session);
     }
@@ -260,7 +260,7 @@ void edge_ws_handle_hello_ack(edge_session *session, const iot_edge_v1_HelloAck 
            session->platform.config->name);
     const unsigned heartbeat = ack->heartbeat_interval_sec != 0U
                                    ? ack->heartbeat_interval_sec
-                                   : session->app->config->heartbeat_interval_sec;
+                                   : session->app->config.heartbeat_interval_sec;
     edge_retry_application_ready(&session->retry, edge_monotonic_ms());
     edge_ws_initial_reports(session);
     if (edge_network_pending())
@@ -275,16 +275,12 @@ void edge_ws_handle_hello_ack(edge_session *session, const iot_edge_v1_HelloAck 
 
 void edge_ws_handle_heartbeat_ack(edge_session *session,
                                  const iot_edge_v1_HeartbeatAck *ack) {
-    {
-        const bool was_valid = session->command_clock.valid;
-        const bool accepted = edge_command_clock_accept_heartbeat(
-            &session->command_clock, ack->has_nonce, ack->nonce,
-            ack->has_database_time_ms, ack->database_time_ms,
-            session->last_inbound_ms);
-        if (!accepted && was_valid && !session->command_clock.valid)
-            edge_acquisition_invalidate_command_clock(session->app->acquisition,
-                                                     session->platform.config->id);
-    }
+    const bool was_valid = session->command_clock.valid;
+    (void)edge_command_clock_accept_heartbeat(
+        &session->command_clock, ack->has_nonce, ack->nonce,
+        ack->has_database_time_ms, ack->database_time_ms,
+        session->last_inbound_ms);
+    propagate_clock_loss(session, was_valid);
     edge_traffic_ack(&session->app->traffic,
                      (size_t)(session - session->app->sessions), ack->traffic_sample_id);
     edge_vpn_ack(&session->vpn, ack->vpn_traffic_sample_id);

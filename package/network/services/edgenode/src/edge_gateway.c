@@ -29,7 +29,8 @@ void edge_gateway_sample(void *context, const uint8_t platform[16],
 }
 
 edge_modbus_gateway *edge_gateway_prepare(
-    const edge_acquisition_source *sources, size_t count, uint16_t port) {
+    const edge_acquisition_source *sources, size_t count, const edge_gateway_config *settings) {
+    const uint16_t port = settings->port;
     for (size_t s = 0; s < count; ++s) {
         const edge_runtime_config *config = sources[s].config;
         for (size_t i = 0; i < config->item_count; ++i) {
@@ -45,7 +46,12 @@ edge_modbus_gateway *edge_gateway_prepare(
                 return NULL;
         }
     }
-    return edge_modbus_gateway_prepare(EDGE_GATEWAY_MAP_PATH, sources, count);
+    edge_modbus_gateway *map = edge_modbus_gateway_prepare(EDGE_GATEWAY_MAP_PATH, sources, count);
+    if (map && !edge_modbus_gateway_set_unit_id(map, settings->unit_id)) {
+        edge_modbus_gateway_free(map);
+        return NULL;
+    }
+    return map;
 }
 
 /* A settings or snapshot commit can still fail after the map rename. Keep
@@ -195,19 +201,18 @@ void edge_gateway_commands_stopped(edge_app *app) {
 }
 
 void edge_gateway_migrate(edge_app *app) {
-    const edge_app_config *config = app->config;
-    char logical_name[33] = {0};
-    const char *previous = config->modbus_gateway_interface[0] ?
-        config->modbus_gateway_interface : config->lan_interface;
-    if (edge_network_gateway_migrate(previous, logical_name, app->gateway.error, sizeof(app->gateway.error))) {
-        if (strcmp(logical_name, config->modbus_gateway_interface)) {
-            edge_app_config candidate = app->config_storage;
-            edge_copy_text(candidate.modbus_gateway_interface, sizeof(candidate.modbus_gateway_interface), logical_name);
-            if (edge_config_save_modbus_gateway(&candidate))
-                app->config_storage = candidate;
-            else edge_copy_text(app->gateway.error, sizeof(app->gateway.error), "cannot atomically persist legacy gateway interface migration");
-        }
-    }
+    edge_gateway_config *settings = &app->config.gateway;
+    const char *previous = settings->interface_name[0] ? settings->interface_name : app->config.lan_interface;
+    edge_gateway_config candidate = *settings;
+    if (!edge_network_gateway_migrate(previous, candidate.interface_name,
+                                      app->gateway.error, sizeof(app->gateway.error)) ||
+        !strcmp(candidate.interface_name, settings->interface_name))
+        return;
+    if (edge_config_save_modbus_gateway(&candidate))
+        *settings = candidate;
+    else
+        edge_copy_text(app->gateway.error, sizeof(app->gateway.error),
+                       "cannot atomically persist legacy gateway interface migration");
 }
 
 void edge_gateway_network_changed(void *context, bool available) {
@@ -216,13 +221,13 @@ void edge_gateway_network_changed(void *context, bool available) {
     char device[33] = {0};
     const bool resolved = available &&
                           edge_network_gateway_resolve(
-                              app->config->modbus_gateway_interface, true, device,
+                              app->config.gateway.interface_name, true, device,
                               app->gateway.error, sizeof(app->gateway.error));
     if (!available)
         edge_copy_text(app->gateway.error, sizeof(app->gateway.error),
                   "network event subscription unavailable; restart required");
     /* A recovering server still owns this binding even without a listener FD. */
-    if (resolved && app->config->modbus_gateway && app->gateway.server &&
+    if (resolved && app->config.gateway.enabled && app->gateway.server &&
         !strcmp(device, app->gateway.device)) {
         app->gateway.error[0] = '\0';
         return;
@@ -233,10 +238,10 @@ void edge_gateway_network_changed(void *context, bool available) {
     if (!resolved)
         return;
     app->gateway.error[0] = '\0';
-    if (!app->config->modbus_gateway)
+    if (!app->config.gateway.enabled)
         return;
     app->gateway.server = edge_modbus_gateway_listen(
-        app->loop, app->gateway.map, device, app->config->modbus_gateway_port);
+        app->loop, app->gateway.map, device, app->config.gateway.port);
     if (!app->gateway.server) {
         edge_copy_text(app->gateway.error, sizeof(app->gateway.error),
                   "cannot bind logical interface L3 device");
@@ -262,16 +267,15 @@ bool edge_gateway_settings(edge_app *app,
         snprintf(error, error_size, "网络事件监听不可用，请重启服务");
         return false;
     }
-    edge_app_config candidate = app->config_storage;
-    candidate.modbus_gateway = settings->enabled;
-    candidate.modbus_gateway_port = (uint16_t)settings->port;
-    candidate.modbus_gateway_unit_id =
-        settings->unit_id ? (uint8_t)settings->unit_id : 1U;
-    edge_copy_text(candidate.modbus_gateway_interface,
-              sizeof(candidate.modbus_gateway_interface), settings->interface_name);
+    edge_gateway_config candidate = {
+        .enabled = settings->enabled,
+        .port = (uint16_t)settings->port,
+        .unit_id = settings->unit_id ? (uint8_t)settings->unit_id : 1U,
+    };
+    edge_copy_text(candidate.interface_name, sizeof(candidate.interface_name), settings->interface_name);
     const bool reuse = settings->enabled &&
                        app->gateway.server &&
-                       app->config->modbus_gateway_port == settings->port &&
+                       app->config.gateway.port == settings->port &&
                        !strcmp(app->gateway.device, device);
     edge_modbus_gateway *map = NULL;
     edge_modbus_gateway_server *server = NULL;
@@ -279,19 +283,14 @@ bool edge_gateway_settings(edge_app *app,
         edge_acquisition_source sources[EDGE_MAX_PLATFORMS];
         const size_t count =
             edge_app_sources(app, NULL, NULL, sources);
-        map = edge_gateway_prepare(sources, count, candidate.modbus_gateway_port);
+        map = edge_gateway_prepare(sources, count, &candidate);
         if (!map) {
             snprintf(error, error_size, "地址映射不可用、容量已满或监听端口冲突");
             return false;
         }
-        if (!edge_modbus_gateway_set_unit_id(map,
-                                             candidate.modbus_gateway_unit_id)) {
-            snprintf(error, error_size, "从站 ID 无效");
-            goto failed;
-        }
         server = reuse ? app->gateway.server
                        : edge_modbus_gateway_listen(app->loop, map, device,
-                                                    candidate.modbus_gateway_port);
+                                                    candidate.port);
         if (!server) {
             snprintf(error, error_size, "无法绑定监听接口或端口");
             goto failed;
@@ -310,7 +309,7 @@ bool edge_gateway_settings(edge_app *app,
     }
     if (!edge_config_save_modbus_gateway(&candidate)) {
         if (!edge_acquisition_set_gateway_enabled(app->acquisition,
-                                                  app->config->modbus_gateway))
+                                                  app->config.gateway.enabled))
             syslog(LOG_ERR, "cannot restore gateway sampling mode after UCI failure");
         snprintf(error, error_size, "无法持久保存网关配置");
         goto rollback;
@@ -319,7 +318,7 @@ bool edge_gateway_settings(edge_app *app,
     if (!reuse)
         edge_modbus_gateway_close(app->gateway.server);
     app->gateway.server = server;
-    app->config_storage = candidate;
+    app->config.gateway = candidate;
     edge_copy_text(app->gateway.device, sizeof(app->gateway.device),
               settings->enabled ? device : "");
     app->gateway.error[0] = '\0';
@@ -333,4 +332,66 @@ failed:
         edge_modbus_gateway_close(server);
     edge_modbus_gateway_free(map);
     return false;
+}
+
+bool edge_gateway_order(edge_app *app, const uint8_t platform_id[16],
+                        const iot_edge_v1_ModbusGatewayRequest *request,
+                        char *error, size_t error_size) {
+    if (request->has_settings || request->include_points ||
+        !app->config.gateway.enabled ||
+        !edge_modbus_gateway_listening(app->gateway.server)) {
+        snprintf(error, error_size, "请启用网关并单独提交地址排序");
+        return false;
+    }
+    if (!edge_modbus_gateway_reorder(app->gateway.map, EDGE_GATEWAY_MAP_PATH,
+                                     platform_id, &request->order)) {
+        snprintf(error, error_size,
+                 "映射已变化、排序无效或保存失败；请重新读取后排序");
+        return false;
+    }
+    edge_modbus_gateway_replace(app->gateway.server, app->gateway.map);
+    edge_gateway_export(&app->gateway);
+    return true;
+}
+
+void edge_gateway_describe(const edge_app *app, const edge_platform *platform,
+                           const iot_edge_v1_ModbusGatewayRequest *request,
+                           iot_edge_v1_ModbusGatewayResult *result) {
+    result->has_settings = true;
+    const edge_gateway_config *settings = &app->config.gateway;
+    result->settings.enabled = settings->enabled;
+    result->settings.port = settings->port;
+    result->settings.unit_id = settings->unit_id;
+    edge_copy_text(result->settings.interface_name,
+                   sizeof(result->settings.interface_name), settings->interface_name);
+    if (result->success && !request->has_settings && app->gateway.error[0])
+        edge_copy_text(result->message, sizeof(result->message), app->gateway.error);
+    if (!result->success || !request->include_points)
+        return;
+
+    edge_modbus_gateway *loaded = NULL;
+    const edge_modbus_gateway *map = app->gateway.map;
+    if (!map) {
+        loaded = edge_modbus_gateway_load(EDGE_GATEWAY_MAP_PATH);
+        map = loaded;
+        if (!map) {
+            edge_copy_text(result->message, sizeof(result->message), "无法读取寄存器地址预留表");
+            result->success = false;
+            return;
+        }
+    }
+    if (!edge_modbus_gateway_digest(map, platform->config->id,
+                                    result->mapping_digest.bytes)) {
+        edge_modbus_gateway_free(loaded);
+        edge_copy_text(result->message, sizeof(result->message), "无法计算映射表版本");
+        result->success = false;
+        return;
+    }
+    result->mapping_digest.size = 32;
+    result->success = edge_modbus_gateway_points(
+        map, platform->config->id, &platform->runtime_config,
+        app->config.gateway.enabled,
+        edge_modbus_gateway_listening(app->gateway.server), request,
+        result, edge_monotonic_ms());
+    edge_modbus_gateway_free(loaded);
 }
