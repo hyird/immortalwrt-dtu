@@ -136,8 +136,8 @@ static void copy_runtime(iot_edge_v1_NetworkCapability *network,
     safe_copy(network->gateway, sizeof(network->gateway), runtime->gateway);
 }
 
-static void collect_logical_networks(iot_edge_v1_CapabilityReport *report,
-                                     const char *excluded,
+static bool collect_logical_networks(iot_edge_v1_CapabilityReport *report,
+                                     int fd, const char *excluded,
                                      struct uci_context *context,
                                      struct uci_package *package, struct uci_package *dhcp) {
     struct uci_element *element;
@@ -202,7 +202,16 @@ static void collect_logical_networks(iot_edge_v1_CapabilityReport *report,
         }
         const iot_edge_v1_InterfaceCapability *runtime =
             find_interface(report, runtime_name);
-        /* UCI describes intent, never evidence that the kernel owns an address. */
+        /* VLAN parents are hidden from the selectable interfaces, but can
+         * still own a logical network's address. Never substitute UCI intent. */
+        iot_edge_v1_InterfaceCapability hidden;
+        if (!runtime && strlen(runtime_name) < IFNAMSIZ &&
+            !protected_device(runtime_name, excluded)) {
+            memset(&hidden, 0, sizeof(hidden));
+            if (!read_interface(fd, runtime_name, true, &hidden))
+                return false;
+            runtime = &hidden;
+        }
         copy_runtime(network, runtime);
         if (!network->bridge && runtime != NULL && runtime->bridge) {
             network->bridge = true;
@@ -217,6 +226,7 @@ static void collect_logical_networks(iot_edge_v1_CapabilityReport *report,
             }
         }
     }
+    return true;
 }
 
 bool edge_capability_has_terminal(void) {
@@ -299,20 +309,25 @@ bool edge_capability_collect_network(iot_edge_v1_CapabilityReport *report,
         }
         ++report->interfaces_count;
     }
-    close(fd);
     if (package) {
         struct uci_package *dhcp = NULL;
         const int dhcp_loaded = uci_load(context, "dhcp", &dhcp);
         if (dhcp_loaded == UCI_ERR_IO || dhcp_loaded == UCI_ERR_MEM) {
+            close(fd);
             uci_free_context(context);
             return false;
         }
         if (dhcp_loaded != UCI_OK)
             dhcp = NULL;
-        collect_logical_networks(report, protected_name, context, package, dhcp);
+        if (!collect_logical_networks(report, fd, protected_name, context, package, dhcp)) {
+            close(fd);
+            uci_free_context(context);
+            return false;
+        }
         report->has_managed_network = edge_network_collect_managed(
             context, package, dhcp, protected_name, &report->managed_network);
     }
+    close(fd);
     uci_free_context(context);
     return true;
 }

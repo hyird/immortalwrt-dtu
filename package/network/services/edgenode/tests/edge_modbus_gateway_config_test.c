@@ -19,6 +19,8 @@
 #include <time.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
+#include <signal.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <uci.h>
 #include <libubus.h>
@@ -36,7 +38,9 @@ static struct ubus_context lan_status_bus;
 static uint64_t now_ms;
 static bool fixture_exists(const char *name);
 
-enum { PAUSE_RELOAD = 1, PAUSE_WINDOW = 2, PAUSE_RESTORE = 4 };
+enum { PAUSE_RELOAD = 1, PAUSE_WINDOW = 2, PAUSE_RESTORE = 4, PAUSE_COMMIT = 8,
+       PAUSE_PREPARE = 16 };
+static bool interrupt_commit;
 static unsigned pause_stages;
 static int event_read = -1, event_write, resume_read, resume_write;
 
@@ -269,8 +273,21 @@ int __wrap_clock_gettime(clockid_t clock, struct timespec *time) {
 
 /* Link-time wrapping changes only the test's real libuci configuration root.
  * Production keeps its normal /etc/config path and has no test switches. */
+int __real_uci_commit(struct uci_context *, struct uci_package **, bool);
+int __wrap_uci_commit(struct uci_context *context, struct uci_package **package, bool overwrite) {
+    const int result = __real_uci_commit(context, package, overwrite);
+    if (!overwrite && result == UCI_OK) {
+        checkpoint(PAUSE_COMMIT, 'W');
+        if (interrupt_commit)
+            raise(SIGKILL);
+    }
+    return result;
+}
+
 struct uci_context *__real_uci_alloc_context(void);
 struct uci_context *__wrap_uci_alloc_context(void) {
+    if (!restoring)
+        checkpoint(PAUSE_PREPARE, 'P');
     struct uci_context *context = __real_uci_alloc_context();
     if (context) {
         assert(uci_set_confdir(context, directory) == UCI_OK);
@@ -532,6 +549,67 @@ static void expect_rollback(const uint8_t platform[16], const uint8_t request[16
     assert(!edge_network_take_rollback(owner, id, &restored));
 }
 
+static void supervised_network_checks(void) {
+    const uint8_t owner[16] = {1, 2, 3};
+    iot_edge_v1_NetworkConfigRequest request = network_request();
+    reset_network();
+    char *baseline = network_snapshot();
+    char error[257] = {0};
+    assert(!edge_network_start(&request, "protected-test", owner, -1, error, sizeof(error)));
+    assert(!edge_network_pending() && !fixture_exists("network.backup"));
+    expect_network(baseline);
+
+    /* Stop observing after reservation, after commit, or after activation.
+     * In the fourth case the writer itself dies immediately after commit. */
+    const unsigned stages[] = {PAUSE_PREPARE, PAUSE_COMMIT, PAUSE_WINDOW, PAUSE_COMMIT};
+    const char checkpoints[] = {'P', 'W', 'C', 'W'};
+    for (size_t index = 0; index < sizeof(stages) / sizeof(stages[0]); ++index) {
+        reset_network();
+        int sockets[2], events[2], resume[2];
+        assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sockets));
+        assert(!pipe(events) && !pipe(resume));
+        const pid_t worker = fork();
+        assert(worker >= 0);
+        if (!worker) {
+            close(sockets[0]);
+            close(events[0]);
+            close(resume[1]);
+            event_write = events[1];
+            resume_read = resume[0];
+            pause_stages = stages[index];
+            interrupt_commit = index == 3;
+            detach_result = 0;
+            (void)edge_network_start(&request, "protected-test", owner, sockets[1], error, sizeof(error));
+            _exit(99);
+        }
+        close(sockets[1]);
+        close(events[1]);
+        close(resume[0]);
+        event_read = events[0];
+        resume_write = resume[1];
+        expect_checkpoint(checkpoints[index]);
+        assert(edge_network_pending());
+        uint8_t id[16];
+        if (stages[index] != PAUSE_WINDOW)
+            assert(!edge_network_probe_ready(owner, id));
+        if (index != 3)
+            close(sockets[0]);
+        resume_worker();
+        if (index == 3) {
+            edge_network_job_reply reply;
+            assert(recv(sockets[0], &reply, sizeof(reply), 0) == sizeof(reply));
+            assert(!reply.activated);
+            close(sockets[0]);
+        }
+        finish_worker(worker, index == 3 ? 1 : 0);
+        assert(!edge_network_pending() && !fixture_exists("network.backup"));
+        expect_network(baseline);
+        expect_rollback(owner, request.request_id.bytes, true);
+        assert(reload_count() == (index == 3 ? 1U : 2U));
+    }
+    free(baseline);
+}
+
 static void network_confirmation_checks(iot_edge_v1_NetworkConfigRequest request,
                                         const char *baseline) {
     const uint8_t owner[16] = {1, 2, 3};
@@ -726,12 +804,7 @@ static void reject_dhcp(const iot_edge_v1_NetworkConfigRequest *request, const c
     assert(!fixture_exists("network.backup") && !fixture_exists("dhcp.backup"));
 }
 
-static void network_address_checks(void) {
-    reset_network();
-    char path[512];
-    snprintf(path, sizeof(path), "%s/sys-net", directory);
-    assert(!mkdir(path, 0700));
-    config_file("sys-net/br-test", "");
+static void check_runtime_addresses(bool vlan_parent) {
     for (unsigned dhcp = 0; dhcp <= 1; ++dhcp) {
         config_file("network", dhcp ?
             "config interface 'test'\n option proto 'dhcp'\n option device 'br-test'\n" :
@@ -748,6 +821,8 @@ static void network_address_checks(void) {
                 continue;
             }
             assert(collected && report.networks_count == 1U);
+            assert(report.interfaces_count == 1U);
+            assert(!strcmp(report.interfaces[0].name, vlan_parent ? "br-test.10" : "br-test"));
             const iot_edge_v1_NetworkCapability *lan = report.networks;
             assert(lan->up && !strcmp(lan->device, "br-test"));
             assert(lan->mode == (dhcp ? iot_edge_v1_NetworkAddressMode_NETWORK_ADDRESS_DHCP :
@@ -757,6 +832,19 @@ static void network_address_checks(void) {
             assert(!lan->gateway[0]);
         }
     }
+}
+
+static void network_address_checks(void) {
+    reset_network();
+    char path[512];
+    snprintf(path, sizeof(path), "%s/sys-net", directory);
+    assert(!mkdir(path, 0700));
+    config_file("sys-net/br-test", "");
+    check_runtime_addresses(false);
+    config_file("sys-net/br-test.10", "");
+    check_runtime_addresses(true);
+    snprintf(path, sizeof(path), "%s/sys-net/br-test.10", directory);
+    assert(!unlink(path));
     snprintf(path, sizeof(path), "%s/sys-net/br-test", directory);
     assert(!unlink(path));
     snprintf(path, sizeof(path), "%s/sys-net", directory);
@@ -1508,6 +1596,7 @@ int main(void) {
     }
     network_dhcp_checks();
     managed_network_checks();
+    supervised_network_checks();
     network_rollback_checks();
     char path[256];
     snprintf(path, sizeof(path), "%s/network", directory); assert(!unlink(path));

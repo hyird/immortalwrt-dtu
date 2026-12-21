@@ -1807,6 +1807,25 @@ static bool acknowledged_readback_command(void *context, const uint8_t platform[
     return true;
 }
 
+static iot_edge_v1_CommandRequest holding_write_request(uint8_t id) {
+    iot_edge_v1_CommandRequest request = iot_edge_v1_CommandRequest_init_zero;
+    const uint8_t command_id[16] = {id}, device_id[16] = {2U};
+    set_id(&request.command_id, command_id);
+    set_id(&request.device_id, device_id);
+    request.values_count = 1U;
+    copy_text(request.values[0].element_id, sizeof(request.values[0].element_id),
+              "holding-1");
+    request.values[0].has_expected = true;
+    request.values[0].expected.kind = iot_edge_v1_ValueKind_VALUE_STRING;
+    request.values[0].expected.which_value = iot_edge_v1_ScalarValue_string_value_tag;
+    copy_text(request.values[0].expected.value.string_value,
+              sizeof(request.values[0].expected.value.string_value), "43");
+    request.timeout_ms = 5000U;
+    request.has_start_before_ms = true;
+    request.start_before_ms = 1700000005000LL;
+    return request;
+}
+
 static void verify_acknowledged_write_with_offline_readback(void) {
     const int listener = socket(AF_INET, SOCK_STREAM, 0);
     assert(listener >= 0);
@@ -1843,21 +1862,7 @@ static void verify_acknowledged_write_with_offline_readback(void) {
     assert(request_frame[7] == 3U);
     send_modbus_read_response(peer, request_frame, 42U);
 
-    iot_edge_v1_CommandRequest request = iot_edge_v1_CommandRequest_init_zero;
-    const uint8_t command_id[16] = {0x73U}, device_id[16] = {2U};
-    set_id(&request.command_id, command_id);
-    set_id(&request.device_id, device_id);
-    request.values_count = 1U;
-    copy_text(request.values[0].element_id, sizeof(request.values[0].element_id),
-              "holding-1");
-    request.values[0].has_expected = true;
-    request.values[0].expected.kind = iot_edge_v1_ValueKind_VALUE_STRING;
-    request.values[0].expected.which_value = iot_edge_v1_ScalarValue_string_value_tag;
-    copy_text(request.values[0].expected.value.string_value,
-              sizeof(request.values[0].expected.value.string_value), "43");
-    request.timeout_ms = 5000U;
-    request.has_start_before_ms = true;
-    request.start_before_ms = 1700000005000LL;
+    const iot_edge_v1_CommandRequest request = holding_write_request(0x73U);
     assert(edge_acquisition_command_for_platform_until(
         acquisition, (const uint8_t[16]){0}, &request,
         monotonic_ms() + 60000U, UINT64_MAX, error, sizeof(error)));
@@ -2628,6 +2633,113 @@ static void verify_node_io_without_device(void) {
     edge_acquisition_destroy(acquisition);
 }
 
+typedef struct {
+    edge_acquisition *active;
+    uint8_t writer[16];
+    unsigned results;
+} swap_fixture;
+
+static bool swap_write_result(void *context, const uint8_t platform[16],
+                              const iot_edge_v1_CommandResult *result) {
+    swap_fixture *fixture = context;
+    assert(!memcmp(platform, fixture->writer, 16U));
+    assert(fixture->results < 2U);
+    const uint8_t expected[16] = {(uint8_t)(0x74U + fixture->results)};
+    assert(same_id(&result->command_id, expected));
+    assert(result->state == iot_edge_v1_CommandState_COMMAND_STATE_SUCCEEDED);
+    assert(!result->write_ack_missing);
+    ++fixture->results;
+    /* Gateway completions can synchronously submit the next point. It must
+     * not be accepted behind the old worker's swap barrier. */
+    const iot_edge_v1_CommandRequest next = holding_write_request(0x76U);
+    char error[128];
+    assert(!edge_acquisition_command_for_platform_until(
+        fixture->active, platform, &next, monotonic_ms() + 5000U,
+        UINT64_MAX, error, sizeof(error)));
+    return true;
+}
+
+static void acknowledge_modbus_write(int fd, uint8_t frame[12]) {
+    receive_modbus_request(fd, frame);
+    assert(frame[7] == 6U && frame[10] == 0U && frame[11] == 43U);
+    assert(send(fd, frame, 12U, 0) == 12);
+    receive_modbus_request(fd, frame);
+    assert(frame[7] == 3U);
+}
+
+static void verify_swap_drains_other_platform_writes(void) {
+    struct sockaddr_in address;
+    const int listener = open_s7_listener(&address);
+    iot_edge_v1_ConfigItem items[3];
+    edge_runtime_config config = make_config(items);
+    items[0].item.endpoint.port = ntohs(address.sin_port);
+    items[1].item.device.io_interval_ms = 300000U;
+    items[1].item.device.report_interval_sec = 300U;
+    items[2].item.modbus_register.writable = true;
+    const edge_runtime_config empty = {0};
+    const uint8_t committer[16] = {0x31U};
+    swap_fixture fixture = {.writer = {0x32U}};
+    edge_acquisition_source sources[] = {
+        {.platform_id = committer, .config = &empty},
+        {.platform_id = fixture.writer, .config = &config},
+    };
+    char error[256] = {0};
+    edge_acquisition *active = edge_acquisition_create(telemetry, swap_write_result, &fixture);
+    fixture.active = active;
+    assert(active && edge_acquisition_apply_multi(active, sources, 2U, monotonic_ms(),
+                                                   error, sizeof(error)));
+    assert(edge_acquisition_start(active, error, sizeof(error)));
+    const int fd = accept_s7_with_ticks(listener, active, 3000U);
+    assert(fd >= 0);
+    uint8_t frame[12];
+    receive_modbus_request(fd, frame);
+    assert(frame[7] == 3U);
+    send_modbus_read_response(fd, frame, 42U);
+
+    /* Leave a completed write unread and another queued behind it. */
+    iot_edge_v1_CommandRequest request = holding_write_request(0x74U);
+    assert(edge_acquisition_command_for_platform_until(
+        active, fixture.writer, &request, monotonic_ms() + 5000U,
+        UINT64_MAX, error, sizeof(error)));
+    acknowledge_modbus_write(fd, frame);
+    /* Drain the initial scan while the worker is blocked on readback, then
+     * wait for its result without running the parent callback. */
+    edge_acquisition_tick(active, monotonic_ms());
+    send_modbus_read_response(fd, frame, 43U);
+    struct pollfd completed = {.fd = edge_acquisition_event_fd(active), .events = POLLIN};
+    assert(poll(&completed, 1U, 3000) == 1 && (completed.revents & POLLIN));
+
+    sources[0].config = &config;
+    edge_acquisition *replacement = edge_acquisition_create(telemetry, swap_write_result, &fixture);
+    assert(replacement && edge_acquisition_apply_multi(replacement, sources, 2U, monotonic_ms(),
+                                                       error, sizeof(error)));
+    const pid_t responder = fork();
+    assert(responder >= 0);
+    if (responder == 0) {
+        close(edge_acquisition_event_fd(active));
+        acknowledge_modbus_write(fd, frame);
+        send_modbus_read_response(fd, frame, 43U);
+        _exit(0);
+    }
+    request.command_id.bytes[0] = 0x75U;
+    assert(edge_acquisition_command_for_platform_until(
+        active, fixture.writer, &request, monotonic_ms() + 5000U,
+        UINT64_MAX, error, sizeof(error)));
+    assert(fixture.results == 0U);
+    assert(edge_acquisition_prepare_io_swap(active));
+    assert(fixture.results == 2U);
+    edge_acquisition_stop(active);
+    assert(edge_acquisition_start(replacement, error, sizeof(error)));
+    fixture.active = replacement;
+    edge_acquisition_destroy(active);
+    edge_acquisition_destroy(replacement);
+    int status;
+    assert(waitpid(responder, &status, 0) == responder && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    assert(fixture.results == 2U);
+    close(fd);
+    close(listener);
+}
+
 extern unsigned edge_test_io_read_delay_ms;
 extern const char *edge_test_io_read_signal_path;
 static void verify_io_swap_waits_for_current_read(void) {
@@ -3247,6 +3359,7 @@ static void verify_scheduled_fins_heartbeat_handshake(void) {
 }
 
 static void verify_acquisition_audit_regressions(void) {
+    verify_swap_drains_other_platform_writes();
     verify_record_ids_without_entropy();
     verify_stopped_worker_not_renewed_by_dtu();
     verify_worker_progress_with_saturated_ipc();

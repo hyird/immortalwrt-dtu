@@ -151,10 +151,11 @@ if(EDGENODE_WS_TRANSPORT_TESTS)
     add_test(NAME edge_ws_vpn COMMAND edge_ws_vpn_test)
     set_tests_properties(edge_ws_vpn PROPERTIES TIMEOUT 15)
     add_executable(edge_ws_vpn_report_test edge_ws_vpn_report_test.c
-        "${EDGENODE_ROOT}/src/edge_protocol.c" "${EDGENODE_ROOT}/src/edge_report.c")
+        "${EDGENODE_ROOT}/src/edge_protocol.c" "${EDGENODE_ROOT}/src/edge_report.c"
+        "${EDGENODE_ROOT}/src/edge_config.c" "${EDGENODE_ROOT}/src/edge_ws_network.c")
     target_include_directories(edge_ws_vpn_report_test PRIVATE
         "${EDGENODE_ROOT}/src" "${LWS_INCLUDE_DIR}" "${LWS_CONFIG_INCLUDE_DIR}"
-        "${LIBEV_INCLUDE_DIR}" "${MBEDTLS_INCLUDE_DIR}")
+        "${LIBEV_INCLUDE_DIR}" "${MBEDTLS_INCLUDE_DIR}" "${VPN_UCI_INCLUDE_DIR}")
     target_compile_options(edge_ws_vpn_report_test PRIVATE -ffunction-sections -fdata-sections)
     target_link_options(edge_ws_vpn_report_test PRIVATE -Wl,--gc-sections)
     target_link_libraries(edge_ws_vpn_report_test PRIVATE edgenode_nanopb "${LIBEV_LIBRARY}")
@@ -329,7 +330,7 @@ if(UNIX)
             "${EDGENODE_ROOT}/src/edge_protocol.c" "${EDGENODE_ROOT}/src/edge_url.c")
         target_compile_options(edge_modbus_gateway_config_test PRIVATE -UNDEBUG)
         target_link_options(edge_modbus_gateway_config_test PRIVATE
-            -Wl,--wrap=uci_alloc_context -Wl,--wrap=open -Wl,--wrap=fopen
+            -Wl,--wrap=uci_alloc_context -Wl,--wrap=uci_commit -Wl,--wrap=open -Wl,--wrap=fopen
             -Wl,--wrap=if_nametoindex -Wl,--wrap=opendir -Wl,--wrap=ioctl
             -Wl,--wrap=inotify_add_watch
             -Wl,--wrap=access -Wl,--wrap=unlink -Wl,--wrap=edge_process_run

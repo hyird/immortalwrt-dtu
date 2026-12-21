@@ -1,6 +1,10 @@
 #include "edge_network_internal.h"
 
 #include <sys/file.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
 
 typedef struct {
     uint8_t platform_id[16];
@@ -575,7 +579,7 @@ void edge_net_discard_backups(void) {
     unlink(MWAN3_BACKUP);
 }
 
-bool edge_net_failed_commit(bool switch_mode, char *error, size_t error_size) {
+static bool failed_commit(bool switch_mode, char *error, size_t error_size) {
     if (restore_network_once(switch_mode)) {
         edge_net_discard_backups();
         edge_net_set_error(error, error_size, "UCI rejected the network configuration");
@@ -586,9 +590,25 @@ bool edge_net_failed_commit(bool switch_mode, char *error, size_t error_size) {
     return false;
 }
 
+bool edge_net_commit_changes(struct uci_context *context, struct uci_package *network,
+                             struct uci_package *dhcp, struct uci_package *mwan3,
+                             bool switch_mode, int guard_fd, char *error, size_t error_size) {
+    /* No save (including UCI deltas) until the owner knows all backups are complete. */
+    if (guard_fd >= 0 && send(guard_fd, "C", 1, MSG_NOSIGNAL) != 1)
+        return false;
+    if ((!network || edge_net_commit_package(context, &network)) &&
+        (!dhcp || edge_net_commit_package(context, &dhcp)) &&
+        (!mwan3 || edge_net_commit_package(context, &mwan3)))
+        return true;
+    if (guard_fd < 0)
+        return failed_commit(switch_mode, error, error_size);
+    edge_net_set_error(error, error_size, "UCI rejected the network configuration");
+    return false; /* The owner restores even if this process is killed. */
+}
+
 static bool prepare_interfaces(struct uci_context *context, struct uci_package *network,
     const iot_edge_v1_NetworkConfigRequest *request, const char *protected_name,
-    char *error, size_t error_size) {
+    int guard_fd, char *error, size_t error_size) {
     edge_net_selection selection = {0};
     if (!edge_net_validate_interfaces(context, network, request, protected_name, error, error_size, &selection))
         return false;
@@ -622,17 +642,18 @@ static bool prepare_interfaces(struct uci_context *context, struct uci_package *
         return false;
     }
     for (pb_size_t index = 0; index < request->interfaces_count; ++index)
-        if (!edge_net_apply_interface(context, network, &request->interfaces[index], selection.bridges[index]))
-            return edge_net_failed_commit(false, error, error_size);
-    if (!edge_net_commit_package(context, &network) ||
-        (dhcp_changed && !edge_net_commit_package(context, &dhcp)))
-        return edge_net_failed_commit(false, error, error_size);
-    return true;
+        if (!edge_net_apply_interface(context, network, &request->interfaces[index], selection.bridges[index])) {
+            if (guard_fd < 0)
+                return failed_commit(false, error, error_size);
+            edge_net_set_error(error, error_size, "UCI rejected the network configuration");
+            return false;
+        }
+    return edge_net_commit_changes(context, network, dhcp_changed ? dhcp : NULL, NULL,
+                                   false, guard_fd, error, error_size);
 }
 
-bool edge_network_prepare(const iot_edge_v1_NetworkConfigRequest *request,
-                          const char *protected_device_name, char *error,
-                          size_t error_size) {
+static bool validate_request(const iot_edge_v1_NetworkConfigRequest *request,
+                             char *error, size_t error_size) {
     if (edge_network_pending()) {
         edge_net_set_error(error, error_size, "another network change is waiting for confirmation");
         return false;
@@ -661,18 +682,34 @@ bool edge_network_prepare(const iot_edge_v1_NetworkConfigRequest *request,
                            "managed networking cannot be combined with manual interface edits");
         return false;
     }
+    return true;
+}
+
+static bool prepare_request(const iot_edge_v1_NetworkConfigRequest *request,
+                            const char *protected_device_name, int guard_fd,
+                            char *error, size_t error_size) {
+    const bool managed = request->switch_mode || request->uplink_preference != 0;
     struct uci_context *context = uci_alloc_context();
     struct uci_package *network = NULL;
     bool ok = false;
     if (!context || uci_load(context, "network", &network) != UCI_OK)
         edge_net_set_error(error, error_size, "cannot read UCI network configuration");
     else if (managed)
-        ok = edge_net_prepare_managed(context, network, request, protected_device_name, error, error_size);
+        ok = edge_net_prepare_managed(context, network, request, protected_device_name,
+                                      guard_fd, error, error_size);
     else
-        ok = prepare_interfaces(context, network, request, protected_device_name, error, error_size);
+        ok = prepare_interfaces(context, network, request, protected_device_name,
+                                guard_fd, error, error_size);
     if (context)
         uci_free_context(context);
     return ok;
+}
+
+bool edge_network_prepare(const iot_edge_v1_NetworkConfigRequest *request,
+                          const char *protected_device_name, char *error,
+                          size_t error_size) {
+    return validate_request(request, error, error_size) &&
+           prepare_request(request, protected_device_name, -1, error, error_size);
 }
 
 static bool restore_package(const char *name, const char *backup) {
@@ -817,6 +854,31 @@ static bool finish_rollback(const edge_network_marker *marker, bool restored) {
     return restored && reported;
 }
 
+static int reserve_transaction(const edge_network_transaction *transaction) {
+    const int fd = open(NETWORK_PENDING, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return -1;
+    if (!pending_lock(fd, LOCK_EX) ||
+        write(fd, transaction, sizeof(*transaction)) != (ssize_t)sizeof(*transaction)) {
+        unlink(NETWORK_PENDING);
+        close(fd);
+        errno = EIO;
+        return -1;
+    }
+    return fd;
+}
+
+static _Noreturn void watch_transaction(int fd, const edge_network_transaction *transaction,
+                                        uint32_t timeout_sec) {
+    sleep(1U);
+    if (reload_network(transaction->switch_mode, false) && wait_for_confirmation(fd, timeout_sec)) {
+        edge_net_discard_backups();
+        unlink(NETWORK_PENDING);
+        _exit(0);
+    }
+    _exit(finish_rollback(&transaction->ids, restore_network(transaction->switch_mode)) ? 0 : 1);
+}
+
 bool edge_network_activate(uint32_t rollback_timeout_sec,
                            bool switch_mode,
                            const uint8_t platform_id[16],
@@ -827,16 +889,10 @@ bool edge_network_activate(uint32_t rollback_timeout_sec,
     edge_network_transaction transaction = {.switch_mode = switch_mode};
     memcpy(transaction.ids.platform_id, platform_id, 16U);
     memcpy(transaction.ids.request_id, request_id, 16U);
-    const int fd = open(NETWORK_PENDING, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    const int fd = reserve_transaction(&transaction);
     if (fd < 0) {
         if (errno != EEXIST)
             (void)finish_rollback(&transaction.ids, restore_network_once(switch_mode));
-        return false;
-    }
-    if (!pending_lock(fd, LOCK_EX) ||
-        write(fd, &transaction, sizeof(transaction)) != (ssize_t)sizeof(transaction)) {
-        (void)finish_rollback(&transaction.ids, restore_network_once(switch_mode));
-        close(fd);
         return false;
     }
     const int worker = edge_process_detach();
@@ -844,16 +900,111 @@ bool edge_network_activate(uint32_t rollback_timeout_sec,
         (void)finish_rollback(&transaction.ids, restore_network_once(switch_mode));
     if (worker == 0) {
         edge_process_close_inherited_fds(fd);
-        sleep(1U);
-        if (reload_network(switch_mode, false) && wait_for_confirmation(fd, rollback_timeout_sec)) {
-            edge_net_discard_backups();
-            unlink(NETWORK_PENDING);
-            _exit(0);
-        }
-        _exit(finish_rollback(&transaction.ids, restore_network(switch_mode)) ? 0 : 1);
+        watch_transaction(fd, &transaction, rollback_timeout_sec);
     }
     close(fd);
     return worker > 0;
+}
+
+/* Only the writer is subject to the preparation timeout. The detached owner
+ * survives daemon reload, closes the transaction and performs any recovery. */
+static bool prepare_supervised(const iot_edge_v1_NetworkConfigRequest *request,
+                               const char *protected_name, edge_network_job_reply *reply) {
+    int channel[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, channel) != 0)
+        return false;
+    const pid_t writer = fork();
+    if (writer == 0) {
+        close(channel[0]);
+        edge_process_close_inherited_fds(channel[1]);
+        reply->activated = prepare_request(request, protected_name, channel[1],
+                                           reply->message, sizeof(reply->message));
+        _exit(send(channel[1], reply, sizeof(*reply), MSG_NOSIGNAL) == (ssize_t)sizeof(*reply)
+                  ? 0 : 1);
+    }
+    close(channel[1]);
+    bool committing = false;
+    if (writer > 0) {
+        const uint64_t deadline = edge_monotonic_ms() + 120000U;
+        struct pollfd event = {.fd = channel[0], .events = POLLIN};
+        for (;;) {
+            const uint64_t now = edge_monotonic_ms();
+            const int ready = now < deadline ? poll(&event, 1, (int)(deadline - now)) : 0;
+            if (ready < 0 && errno == EINTR)
+                continue;
+            if (ready <= 0) {
+                (void)kill(writer, SIGKILL);
+                break;
+            }
+            const ssize_t size = recv(channel[0], reply, sizeof(*reply), 0);
+            if (size == 1) {
+                committing = true;
+                *reply = (edge_network_job_reply){0};
+                continue;
+            }
+            if (size != (ssize_t)sizeof(*reply))
+                *reply = (edge_network_job_reply){0};
+            break;
+        }
+        while (waitpid(writer, NULL, 0) < 0 && errno == EINTR) {}
+        /* The first save can race the timeout between poll and kill. */
+        char phase;
+        if (!committing && recv(channel[0], &phase, 1, MSG_DONTWAIT) == 1 && phase == 'C')
+            committing = true;
+    }
+    close(channel[0]);
+    return committing;
+}
+
+bool edge_network_start(const iot_edge_v1_NetworkConfigRequest *request,
+                        const char *protected_device_name, const uint8_t platform_id[16],
+                        int notify_fd, char *error, size_t error_size) {
+    if (!validate_request(request, error, error_size))
+        return false;
+    const int owner = edge_process_detach();
+    if (owner < 0)
+        edge_net_set_error(error, error_size, "cannot start network rollback watchdog");
+    if (owner != 0)
+        return owner > 0;
+
+    edge_process_reset_signals();
+    edge_process_close_inherited_fds(notify_fd);
+    edge_network_transaction transaction = {.switch_mode = request->switch_mode};
+    memcpy(transaction.ids.platform_id, platform_id, 16U);
+    memcpy(transaction.ids.request_id, request->request_id.bytes, 16U);
+    edge_network_job_reply reply = {0};
+    const int fd = reserve_transaction(&transaction);
+    if (fd < 0) {
+        edge_net_set_error(reply.message, sizeof(reply.message), "cannot reserve network configuration");
+    } else {
+        /* If stop won the race before reservation, a replacement daemon may
+         * already have admitted another mutation. Do not start new writes. */
+        char unused;
+        if (recv(notify_fd, &unused, 1, MSG_PEEK | MSG_DONTWAIT) == 0) {
+            unlink(NETWORK_PENDING);
+            _exit(1);
+        }
+        const bool committing = prepare_supervised(request, protected_device_name, &reply);
+        if (!reply.activated) {
+            if (committing)
+                (void)finish_rollback(&transaction.ids, restore_network(request->switch_mode));
+            else {
+                edge_net_discard_backups();
+                unlink(NETWORK_PENDING);
+            }
+            if (!reply.message[0])
+                edge_net_set_error(reply.message, sizeof(reply.message),
+                                   "network configuration worker timed out or exited");
+        }
+    }
+    ssize_t sent;
+    do {
+        sent = send(notify_fd, &reply, sizeof(reply), MSG_NOSIGNAL);
+    } while (sent < 0 && errno == EINTR);
+    close(notify_fd);
+    if (!reply.activated)
+        _exit(1);
+    watch_transaction(fd, &transaction, request->rollback_timeout_sec);
 }
 
 static int open_confirmation(const uint8_t platform_id[16],

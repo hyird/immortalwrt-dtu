@@ -1,5 +1,7 @@
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <pty.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -91,6 +93,50 @@ static void read_exact(int fd, const char *expected) {
             "acknowledged terminal input changed bytes");
 }
 
+static void test_inherited_slave(const uint8_t id[16], const char *tail) {
+    int master, slave;
+    require(openpty(&master, &slave, NULL, NULL, NULL) == 0, "cannot open PTY");
+    const int flags = fcntl(master, F_GETFL, 0);
+    require(flags >= 0 && fcntl(master, F_SETFL, flags | O_NONBLOCK) == 0,
+            "cannot make PTY nonblocking");
+    require(edge_terminal_test_attach(master, id), "cannot reopen terminal");
+    const size_t length = strlen(tail);
+    const pid_t shell = fork();
+    require(shell >= 0, "cannot fork PTY child");
+    if (shell == 0) {
+        close(master);
+        raise(SIGSTOP);
+        if (length && write(slave, tail, length) != (ssize_t)length)
+            _exit(1);
+        _exit(37);
+    }
+    /* Keep a copy of the slave, as a silent background job would. */
+    edge_terminal_test_set_child(id, shell);
+    int status;
+    require(waitpid(shell, &status, WUNTRACED) == shell && WIFSTOPPED(status),
+            "shell did not stop");
+    require(kill(shell, SIGCONT) == 0, "cannot resume shell");
+    require(!edge_terminal_child_exited(id, shell, status), "stop closed the terminal");
+    require(waitpid(shell, &status, 0) == shell, "cannot collect shell exit");
+    require(edge_terminal_child_exited(id, shell, status), "shell exit was ignored");
+
+    bool closed = false;
+    int32_t exit_code = -1;
+    uint8_t byte;
+    struct pollfd pfd = {.fd = master, .events = POLLIN};
+    for (size_t i = 0; i < length; ++i) {
+        require(poll(&pfd, 1, 1000) == 1, "missing final PTY output");
+        require(edge_terminal_read(id, &byte, 1, &closed, &exit_code) == 1 &&
+                    !closed && byte == (uint8_t)tail[i],
+                "shell exit truncated final output");
+    }
+    require(poll(&pfd, 1, 0) == 0, "retained slave did not keep the PTY idle");
+    require(edge_terminal_read(id, &byte, 1, &closed, &exit_code) == 0 &&
+                closed && exit_code == 37 && edge_terminal_fd(id) == -1,
+            "idle PTY did not close with the shell's exit status");
+    close(slave);
+}
+
 int main(void) {
     int pipes[2];
     require(pipe(pipes) == 0, "cannot create test pipe");
@@ -169,6 +215,8 @@ int main(void) {
     edge_terminal_close(other_terminal_id);
     close(pipes[0]);
     close(other_pipes[0]);
+    test_inherited_slave(terminal_id, "tail");
+    test_inherited_slave(terminal_id, "");
     /* A shell that ignores HUP must not hold up the event loop on close. */
     int ready[2], transport[2];
     require(pipe(ready) == 0 && pipe(transport) == 0, "cleanup pipes");

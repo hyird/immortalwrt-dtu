@@ -273,12 +273,19 @@ void edge_acq_external_io_tick(edge_acquisition *acquisition, uint64_t now) {
         }
     }
     if (acquisition->io_quiesce_requested && !acquisition->io_quiesce_sent) {
-        bool pending = false;
-        for (size_t i = 0; i < acquisition->platform_count; ++i) pending = pending || acquisition->node_io[i].pending;
-        for (size_t i = 0; i < acquisition->device_count; ++i)
-            pending = pending || (acquisition->devices[i].extio &&
-                                  (acquisition->devices[i].extio->pending || acquisition->devices[i].extio->result));
-        if (!pending && acquisition->platform_count) {
+        /* A command preceding QUIESCE may still be queued for a later tick,
+         * including an acknowledged write with a deferred readback. */
+        for (size_t i = 0; i < acquisition->platform_count; ++i)
+            if (acquisition->node_io[i].pending)
+                return;
+        for (size_t i = 0; i < acquisition->device_count; ++i) {
+            const edge_acquisition_device *device = &acquisition->devices[i];
+            if (device->runtime.write_count ||
+                (device->sl651 && (device->sl651->query_active || device->sl651->result_pending)) ||
+                (device->extio && (device->extio->pending || device->extio->result)))
+                return;
+        }
+        if (acquisition->platform_count) {
             edge_acquisition_message *ready = acquisition->ipc_tx;
             acquisition_init_message(ready, EDGE_ACQUISITION_EVENT_IO_QUIESCED, 1U);
             ready->report_token = acquisition->io_quiesce_token;
@@ -290,25 +297,10 @@ void edge_acq_external_io_tick(edge_acquisition *acquisition, uint64_t now) {
     }
 }
 
-static bool acquisition_has_external_io_activity(const edge_acquisition *acquisition) {
-    if (acquisition->io_enabled || acquisition->io_capability_seen)
-        return true;
-    for (size_t i = 0; i < acquisition->platform_count; ++i)
-        if (acquisition->node_io[i].pending)
-            return true;
-    for (size_t i = 0; i < acquisition->device_count; ++i)
-        if (acquisition->devices[i].extio != NULL ||
-            acquisition->devices[i].external_io_enabled)
-            return true;
-    return false;
-}
-
 bool edge_acquisition_prepare_io_swap(edge_acquisition *acquisition) {
     if (!acquisition || acquisition->worker_pid <= 0 || acquisition->worker_fd < 0) return acquisition != NULL;
-    /* Short-circuit when no platform or device uses external IO, avoiding a
-     * synchronous main-loop wait during ordinary config commits. */
-    if (!acquisition_has_external_io_activity(acquisition))
-        return true;
+    /* All platforms share this ordered channel. Even without external IO,
+     * the worker's reply fences ordinary command results still in transit. */
     ++acquisition->io_quiesce_token;
     if (!acquisition->io_quiesce_token) ++acquisition->io_quiesce_token;
     acquisition->io_quiesced_ack = false;
@@ -316,6 +308,8 @@ bool edge_acquisition_prepare_io_swap(edge_acquisition *acquisition) {
     acquisition_init_message(message, EDGE_ACQUISITION_CONTROL_IO_QUIESCE, 0U);
     message->report_token = acquisition->io_quiesce_token;
     if (send(acquisition->worker_fd, message, acquisition_message_size(0U), MSG_DONTWAIT | MSG_NOSIGNAL) != (ssize_t)acquisition_message_size(0U)) return false;
+    /* A gateway completion callback can submit another write while draining. */
+    acquisition->io_quiesce_requested = true;
     /* Allow the current bounded I/O exchange and one outbox retry to finish. */
     const uint64_t deadline = monotonic_milliseconds() + EDGE_IO_TIMEOUT_MS + 1200U;
     while (monotonic_milliseconds() < deadline) {
@@ -323,8 +317,10 @@ bool edge_acquisition_prepare_io_swap(edge_acquisition *acquisition) {
         (void)poll(&event, 1U, 10);
         edge_acq_drain_worker(acquisition, monotonic_milliseconds());
         if (acquisition->io_quiesced_ack) return true;
-        if (acquisition->worker_fd < 0) return false;
+        if (acquisition->worker_fd < 0) break;
     }
+    acquisition->io_quiesce_requested = false;
+    if (acquisition->worker_fd < 0) return false;
     acquisition_init_message(message, EDGE_ACQUISITION_CONTROL_IO_RESUME, 0U);
     message->report_token = acquisition->io_quiesce_token;
     (void)send(acquisition->worker_fd, message, acquisition_message_size(0U), MSG_DONTWAIT | MSG_NOSIGNAL);

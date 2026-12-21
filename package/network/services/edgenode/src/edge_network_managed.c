@@ -658,7 +658,7 @@ rejected:
 
 bool edge_net_prepare_managed(struct uci_context *context, struct uci_package *network,
                               const iot_edge_v1_NetworkConfigRequest *request,
-                              const char *protected_name, char *error, size_t error_size) {
+                              const char *protected_name, int guard_fd, char *error, size_t error_size) {
     struct json_object *metadata = read_board();
     const managed_board *board = find_managed_board(metadata);
     struct uci_package *mwan3 = NULL, *dhcp = NULL;
@@ -706,9 +706,7 @@ bool edge_net_prepare_managed(struct uci_context *context, struct uci_package *n
         edge_net_set_error(error, error_size, "UCI rejected the uplink preference");
         return false;
     }
-    if ((request->switch_mode &&
-         (!edge_net_commit_package(context, &network) || !edge_net_commit_package(context, &dhcp))) ||
-        (priority && !edge_net_commit_package(context, &mwan3)))
-        return edge_net_failed_commit(request->switch_mode, error, error_size);
-    return true;
+    return edge_net_commit_changes(context, request->switch_mode ? network : NULL, dhcp,
+                                   priority ? mwan3 : NULL, request->switch_mode,
+                                   guard_fd, error, error_size);
 }

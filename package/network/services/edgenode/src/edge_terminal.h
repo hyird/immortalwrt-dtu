@@ -7,8 +7,11 @@
 
 #include "edge.pb.h"
 
-bool edge_terminal_open(const iot_edge_v1_TerminalOpen *request,
-                        char *error, size_t error_size);
+/* Returns the shell PID to watch for exit, or -1 on failure. */
+pid_t edge_terminal_open(const iot_edge_v1_TerminalOpen *request,
+                         char *error, size_t error_size);
+/* Record the watcher's wait status before draining the remaining PTY output. */
+bool edge_terminal_child_exited(const uint8_t terminal_id[16], pid_t child, int status);
 
 typedef enum {
     EDGE_TERMINAL_INPUT_ERROR = -1,
@@ -30,7 +33,7 @@ void edge_terminal_close(const uint8_t terminal_id[16]);
 /* Poll from the event loop even when no terminal is active. Never blocks. */
 void edge_terminal_reap(void);
 
-/* Nonblocking. Returns output bytes; closed is set once the shell exits. */
+/* Nonblocking. After shell exit, keep reading until closed, even without EOF. */
 ssize_t edge_terminal_read(const uint8_t terminal_id[16], uint8_t *output, size_t capacity,
                            bool *closed, int32_t *exit_code);
 /* Returns the active PTY master descriptor for event-driven I/O, or -1. */

@@ -20,6 +20,8 @@ typedef struct {
     bool active;
     int master;
     pid_t child;
+    int32_t exit_code;
+    size_t drain_remaining;
     uint64_t kill_after_ms;
     bool kill_sent;
     uint8_t id[16];
@@ -46,7 +48,7 @@ void edge_terminal_reap(void) {
         const pid_t waited = waitpid(terminal->child, NULL, WNOHANG);
         if (waited == terminal->child || (waited < 0 && errno == ECHILD)) {
             memset(terminal, 0, sizeof(*terminal));
-        } else if (!terminal->kill_sent && now >= terminal->kill_after_ms) {
+        } else if (waited == 0 && !terminal->kill_sent && now >= terminal->kill_after_ms) {
             (void)kill(terminal->child, SIGKILL);
             terminal->kill_sent = true;
         }
@@ -56,7 +58,15 @@ void edge_terminal_reap(void) {
 static void terminate_later(terminal_state *terminal) {
     terminal->active = false;
     if (terminal->child > 0) {
-        (void)kill(terminal->child, SIGHUP);
+        /* libev may already have reaped the shell before disconnect/stop
+         * cancels its pending callback. Never signal a recycled PID. */
+        const pid_t waited = waitpid(terminal->child, NULL, WNOHANG);
+        if (waited == terminal->child || (waited < 0 && errno == ECHILD)) {
+            memset(terminal, 0, sizeof(*terminal));
+            return;
+        }
+        if (waited == 0)
+            (void)kill(terminal->child, SIGHUP);
         terminal->kill_after_ms = terminal_now_ms() + 100U;
         terminal->kill_sent = false;
     } else {
@@ -97,26 +107,26 @@ static terminal_state *available_terminal(void) {
     return NULL;
 }
 
-bool edge_terminal_open(const iot_edge_v1_TerminalOpen *request,
-                        char *error, size_t error_size) {
+pid_t edge_terminal_open(const iot_edge_v1_TerminalOpen *request,
+                         char *error, size_t error_size) {
     if (!edge_capability_has_terminal()) {
         set_error(error, error_size, "terminal PTY is unavailable");
-        return false;
+        return -1;
     }
     if (request == NULL || request->terminal_id.size != 16U ||
         request->columns < 20U || request->columns > 500U ||
         request->rows < 5U || request->rows > 200U) {
         set_error(error, error_size, "terminal request is invalid");
-        return false;
+        return -1;
     }
     if (find_terminal(request->terminal_id.bytes) != NULL) {
         set_error(error, error_size, "terminal is already active");
-        return false;
+        return -1;
     }
     terminal_state *terminal = available_terminal();
     if (terminal == NULL) {
         set_error(error, error_size, "terminal capacity reached");
-        return false;
+        return -1;
     }
     struct winsize size = {
         .ws_row = (unsigned short)request->rows,
@@ -126,7 +136,7 @@ bool edge_terminal_open(const iot_edge_v1_TerminalOpen *request,
     const pid_t child = forkpty(&master, NULL, NULL, &size);
     if (child < 0) {
         set_error(error, error_size, "cannot open terminal pty");
-        return false;
+        return -1;
     }
     if (child == 0) {
         edge_process_close_inherited_fds(-1);
@@ -141,13 +151,27 @@ bool edge_terminal_open(const iot_edge_v1_TerminalOpen *request,
         terminal->child = child;
         terminate_later(terminal);
         set_error(error, error_size, "cannot configure terminal pty");
-        return false;
+        return -1;
     }
     memset(terminal, 0, sizeof(*terminal));
     terminal->active = true;
     terminal->master = master;
     terminal->child = child;
     memcpy(terminal->id, request->terminal_id.bytes, sizeof(terminal->id));
+    return child;
+}
+
+bool edge_terminal_child_exited(const uint8_t terminal_id[16], pid_t child, int status) {
+    terminal_state *terminal = find_terminal(terminal_id);
+    if (terminal == NULL || child <= 0 || terminal->child != child ||
+        (!WIFEXITED(status) && !WIFSIGNALED(status)))
+        return false;
+    terminal->child = 0;
+    terminal->exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    terminal->pending_input_size = 0U;
+    /* Allow more than the Linux PTY backlog, but don't let a continuously
+     * writing descendant keep the session alive after its shell has exited. */
+    terminal->drain_remaining = 64U * 1024U;
     return true;
 }
 
@@ -271,21 +295,28 @@ ssize_t edge_terminal_read(const uint8_t terminal_id[16], uint8_t *output, size_
     terminal_state *terminal = find_terminal(terminal_id);
     if (terminal == NULL || output == NULL || capacity == 0U)
         return 0;
-    const ssize_t size = read(terminal->master, output, capacity);
-    const int read_error = errno;
-    if (size > 0)
+    if (terminal->child == 0 && capacity > terminal->drain_remaining)
+        capacity = terminal->drain_remaining;
+    const ssize_t size = capacity != 0U ? read(terminal->master, output, capacity) : 0;
+    if (size > 0) {
+        if (terminal->child == 0)
+            terminal->drain_remaining -= (size_t)size;
         return size;
-    int status = 0;
-    const pid_t result = waitpid(terminal->child, &status, WNOHANG);
-    if (result == terminal->child || (result < 0 && errno == ECHILD))
-        terminal->child = 0;
-    if (terminal->child == 0 || (size == 0) ||
-        (size < 0 && read_error != EAGAIN && read_error != EWOULDBLOCK && read_error != EINTR)) {
-        if (closed != NULL)
-            *closed = true;
-        if (exit_code != NULL)
-            *exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-        edge_terminal_close(terminal->id);
     }
+    if (size < 0 && (errno == EINTR ||
+                     (terminal->child != 0 && (errno == EAGAIN || errno == EWOULDBLOCK))))
+        return 0;
+    /* A normal PTY hangup can arrive before the child watcher runs. */
+    if (terminal->child > 0) {
+        int status;
+        const pid_t waited = waitpid(terminal->child, &status, WNOHANG);
+        if (waited > 0)
+            edge_terminal_child_exited(terminal->id, waited, status);
+    }
+    if (closed != NULL)
+        *closed = true;
+    if (exit_code != NULL)
+        *exit_code = terminal->exit_code;
+    edge_terminal_close(terminal->id);
     return 0;
 }

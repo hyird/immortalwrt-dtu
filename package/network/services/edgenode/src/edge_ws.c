@@ -618,7 +618,7 @@ static void capability_report_timer(struct ev_loop *loop, struct ev_timer *timer
     (void)events;
     edge_ws_app *app = timer->data;
     /* Confirmation or rollback schedules a fresh snapshot, not an intermediate one. */
-    if (!capability_pending(app) || edge_network_pending()) {
+    if (!capability_pending(app) || edge_mutation_network_active(app)) {
         app->capability_retry_sec = 0U;
         return;
     }
@@ -1038,6 +1038,9 @@ static void confirm_network_for_session(edge_ws_session *session) {
 }
 
 bool edge_ws_report_network_rollback(edge_ws_app *app, const uint8_t *expected_id) {
+    /* The completion handler owns the outcome until it can correlate the ID. */
+    if (app->network_mutating)
+        return false;
     uint8_t owner_platform_id[16];
     uint8_t request_id[16];
     bool restored;

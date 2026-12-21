@@ -112,7 +112,9 @@ bool edge_net_apply_interface(struct uci_context *context, struct uci_package *p
                               const iot_edge_v1_NetworkInterfaceConfig *config,
                               const char *bridge_name);
 void edge_net_discard_backups(void);
-bool edge_net_failed_commit(bool switch_mode, char *error, size_t error_size);
+bool edge_net_commit_changes(struct uci_context *context, struct uci_package *network,
+                             struct uci_package *dhcp, struct uci_package *mwan3,
+                             bool switch_mode, int guard_fd, char *error, size_t error_size);
 
 /* Runtime status / ubus helpers (edge_network_watch.c). */
 bool edge_net_switch_management_ready(void);
@@ -124,4 +126,4 @@ bool edge_net_mwan3_dependency_conflicts(struct uci_context *context,
                                          struct uci_package *mwan3);
 bool edge_net_prepare_managed(struct uci_context *context, struct uci_package *network,
                               const iot_edge_v1_NetworkConfigRequest *request,
-                              const char *protected_name, char *error, size_t error_size);
+                              const char *protected_name, int guard_fd, char *error, size_t error_size);

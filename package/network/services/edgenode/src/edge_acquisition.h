@@ -81,7 +81,8 @@ bool edge_acquisition_apply_multi(edge_acquisition *acquisition,
 /* Starts the supervised acquisition worker without blocking the WebSocket loop. */
 bool edge_acquisition_start(edge_acquisition *acquisition,
                             char *error, size_t error_size);
-/* Pause new IO work and wait until pending IO records and results are queued. */
+/* Stop accepting commands and drain all platforms' writes and external IO
+ * before replacement. A timeout leaves the current worker in service. */
 bool edge_acquisition_prepare_io_swap(edge_acquisition *acquisition);
 void edge_acquisition_stop(edge_acquisition *acquisition);
 int edge_acquisition_event_fd(const edge_acquisition *acquisition);

@@ -1597,7 +1597,8 @@ static void acquisition_worker(edge_acquisition *acquisition, int worker_fd) {
                 /* Manual control owns the port; leave other physical links running. */
             } else if (device->sl651) {
                 edge_acq_sl651_poll(device, schedule_ms);
-            } else if (device->runtime.write_count == 0U && !wrote_current_device) {
+            } else if (!acquisition->io_quiesce_requested &&
+                       device->runtime.write_count == 0U && !wrote_current_device) {
                 edge_device_runtime_tick(&device->runtime, schedule_ms, current_ms());
             }
         }
@@ -1648,6 +1649,7 @@ static bool start_worker(edge_acquisition *acquisition,
      * new generation before fork so the parent cannot overwrite its progress. */
     acquisition->worker_last_progress_ms = monotonic_milliseconds();
     acquisition->worker_progress_sent_ms = 0U;
+    acquisition->io_quiesce_requested = false;
     atomic_store_explicit(&acquisition->shared->worker_progress_ms,
                           (uint32_t)acquisition->worker_last_progress_ms, memory_order_relaxed);
     const pid_t child = fork();
@@ -1910,7 +1912,7 @@ bool edge_acquisition_command_for_platform_until(
         return false;
     }
     if (acquisition == NULL || acquisition->worker_pid <= 0 ||
-        acquisition->worker_fd < 0 || platform_id == NULL) {
+        acquisition->worker_fd < 0 || acquisition->io_quiesce_requested || platform_id == NULL) {
         set_error(error, error_size, "acquisition worker is unavailable");
         return false;
     }

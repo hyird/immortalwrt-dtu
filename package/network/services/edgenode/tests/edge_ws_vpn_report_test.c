@@ -18,6 +18,10 @@ static edge_ws_app *application;
 static bool blocked, network_ready, transaction_pending, link_up;
 static unsigned collected, delivered[2];
 static bool seen_up[2], seen_vpn[2];
+static int notify_fd;
+static bool rollback_ready;
+static unsigned applied[2], restored[2], rejected[2], probes[2];
+static const uint8_t change_id[16] = {42};
 
 bool edge_ws_transport_send(edge_ws_transport *transport, const void *data, size_t size) {
     if (transport == &application->sessions[0].transport && blocked)
@@ -25,9 +29,27 @@ bool edge_ws_transport_send(edge_ws_transport *transport, const void *data, size
     iot_edge_v1_Envelope incoming = iot_edge_v1_Envelope_init_zero;
     const char *error = NULL;
     assert(edge_protocol_decode(data, size, &incoming, &error));
-    assert(incoming.which_payload == iot_edge_v1_Envelope_capability_report_tag);
     const unsigned slot = incoming.platform_id.bytes[0] - 1U;
     assert(slot < 2U && transport == &application->sessions[slot].transport);
+    if (incoming.which_payload == iot_edge_v1_Envelope_network_config_result_tag) {
+        const iot_edge_v1_NetworkConfigResult *result = &incoming.payload.network_config_result;
+        assert(result->request_id.size == 16 && !memcmp(result->request_id.bytes, change_id, 16));
+        if (result->success)
+            ++applied[slot];
+        else if (result->rolled_back)
+            ++restored[slot];
+        else
+            ++rejected[slot];
+        edge_protocol_release(&incoming);
+        return true;
+    }
+    if (incoming.which_payload == iot_edge_v1_Envelope_ping_tag) {
+        assert(incoming.session_epoch == 2 && incoming.payload.ping.nonce != 0);
+        ++probes[slot];
+        edge_protocol_release(&incoming);
+        return true;
+    }
+    assert(incoming.which_payload == iot_edge_v1_Envelope_capability_report_tag);
     const iot_edge_v1_CapabilityReport *report = &incoming.payload.capability_report;
     assert(report->interfaces_count == 1U && !strcmp(report->interfaces[0].name, "eth0.2"));
     ++delivered[slot];
@@ -54,6 +76,35 @@ const edge_external_io_snapshot *edge_acquisition_io_capability(const edge_acqui
     return NULL;
 }
 bool edge_network_pending(void) { return transaction_pending; }
+bool edge_firmware_active(void) { return false; }
+bool edge_ws_vpn_mutating(const edge_ws_app *app) { (void)app; return false; }
+void edge_ws_gateway_network_changed(void *context, bool available) {
+    assert(context == application && available == application->gateway_network_available);
+}
+bool edge_network_start(const iot_edge_v1_NetworkConfigRequest *request,
+                        const char *protected_name, const uint8_t owner[16],
+                        int fd, char *error, size_t error_size) {
+    (void)protected_name; (void)error; (void)error_size;
+    assert(owner[0] == 1 && !memcmp(request->request_id.bytes, change_id, 16));
+    notify_fd = dup(fd);
+    assert(notify_fd >= 0);
+    return true;
+}
+bool edge_network_take_rollback(uint8_t owner[16], uint8_t id[16], bool *success) {
+    if (!rollback_ready)
+        return false;
+    rollback_ready = false;
+    memcpy(owner, application->sessions[0].config->id, 16);
+    memcpy(id, change_id, 16);
+    *success = true;
+    return true;
+}
+bool edge_network_probe_ready(const uint8_t owner[16], uint8_t id[16]) {
+    if (!transaction_pending || owner[0] != 1)
+        return false;
+    memcpy(id, change_id, 16);
+    return true;
+}
 void edge_log_local_fault(const uint8_t platform[16], const uint8_t device[16], unsigned protocol,
                            edge_local_fault fault, unsigned reason) {
     (void)platform; (void)device; (void)protocol; (void)fault; (void)reason;
@@ -64,6 +115,51 @@ void edge_log_write(const char *level, const char *source, const char *message, 
 static void expect_delivered(unsigned first, unsigned second) {
     assert(delivered[0] == first && delivered[1] == second);
 }
+static void complete_change(edge_ws_app *app, bool activated) {
+    const edge_network_job_reply reply = {.activated = activated};
+    assert(send(notify_fd, &reply, sizeof(reply), MSG_NOSIGNAL) == sizeof(reply));
+    close(notify_fd);
+    ev_run(app->loop, EVRUN_NOWAIT);
+    assert(!app->network_mutating);
+}
+
+static void network_job_checks(edge_ws_app *app) {
+    edge_ws_session *owner = &app->sessions[0];
+    iot_edge_v1_NetworkConfigRequest request = iot_edge_v1_NetworkConfigRequest_init_zero;
+    request.request_id.size = 16;
+    memcpy(request.request_id.bytes, change_id, 16);
+    owner->session_epoch = 1;
+    for (unsigned i = 0; i < 2; ++i)
+        ev_timer_init(&app->sessions[i].network_probe.timer, network_timer, 0., 1.);
+    edge_ws_handle_network_config(owner, &request);
+    const unsigned before = collected;
+    network_inventory_changed(app);
+    ev_timer_stop(app->loop, &app->capability_timer);
+    ev_invoke(app->loop, &app->capability_timer, EV_TIMER);
+    assert(collected == before);
+    complete_change(app, false);
+    assert(rejected[0] == 1 && !rejected[1]);
+    ev_run(app->loop, 0);
+    assert(collected == before + 1);
+
+    edge_ws_handle_network_config(owner, &request);
+    rollback_ready = true;
+    assert(!edge_ws_report_network_rollback(app, NULL) && rollback_ready);
+    complete_change(app, false);
+    assert(!rollback_ready && restored[0] == 1 && restored[1] == 1);
+    assert(rejected[0] == 1 && !rejected[1]);
+
+    edge_ws_handle_network_config(owner, &request);
+    owner->session_epoch = 2; /* re-enrolled before pending was visible */
+    transaction_pending = true;
+    complete_change(app, true);
+    ev_run(app->loop, EVRUN_NOWAIT);
+    assert(applied[0] == 1 && applied[1] == 1);
+    assert(probes[0] == 1 && probes[1] == 0);
+    transaction_pending = false;
+    ev_timer_stop(app->loop, &owner->network_probe.timer);
+}
+
 int main(void) {
     edge_ws_app *app = calloc(1, sizeof(*app));
     assert(app);
@@ -169,7 +265,9 @@ int main(void) {
     queue_capability_report(first, true);
     ev_run(app->loop, 0);
     expect_delivered(5, 3);
+    network_job_checks(app);
     clear_report_snapshots(first);
+    clear_report_snapshots(second);
     ev_loop_destroy(app->loop);
     free(app);
     puts("network capability snapshots wait for readiness and recover on real scheduling events");

@@ -4,6 +4,8 @@ static void terminal_sync_watchers(edge_ws_session *session);
 
 void edge_ws_reset_terminal_flow(edge_ws_session *session) {
     edge_ws_terminal_state *term = &session->terminal;
+    if (ev_is_active(&term->child))
+        ev_child_stop(session->app->loop, &term->child);
     memset(term->output, 0, sizeof(term->output));
     term->output_size = 0U;
     term->output_sequence = 0U;
@@ -120,6 +122,11 @@ static void terminal_sync_watchers(edge_ws_session *session) {
         ev_io_start(session->app->loop, &term->io);
     }
 
+    /* After exit, a descendant may keep the slave open indefinitely. Force
+     * one nonblocking drain on exit and after each ACK, even without EOF. */
+    if (fd >= 0 && !ev_is_active(&term->child) && !term->output_pending)
+        ev_feed_event(session->app->loop, &term->io, EV_READ);
+
     if (term->output_pending) {
         const uint64_t now = monotonic_ms();
         const uint64_t remaining_ms =
@@ -141,6 +148,15 @@ static void terminal_sync_watchers(edge_ws_session *session) {
     } else {
         ev_timer_stop(session->app->loop, &term->timer);
     }
+}
+
+static void terminal_child(struct ev_loop *loop, struct ev_child *watcher, int events) {
+    (void)events;
+    edge_ws_session *session = watcher->data;
+    if (!edge_terminal_child_exited(session->terminal.id, watcher->rpid, watcher->rstatus))
+        return;
+    ev_child_stop(loop, watcher);
+    terminal_sync_watchers(session);
 }
 
 static void terminal_transport_writable(edge_ws_session *session) {
@@ -178,7 +194,8 @@ void edge_ws_handle_terminal_open(edge_ws_session *session,
         return;
     }
     char error[129] = {0};
-    if (!edge_terminal_open(request, error, sizeof(error))) {
+    const pid_t child = edge_terminal_open(request, error, sizeof(error));
+    if (child < 0) {
         send_terminal_close(session, terminal_id, -1, error);
         return;
     }
@@ -186,6 +203,9 @@ void edge_ws_handle_terminal_open(edge_ws_session *session,
     memcpy(term->id, terminal_id, sizeof(term->id));
     term->open = true;
     term->on_writable = terminal_transport_writable;
+    ev_child_init(&term->child, terminal_child, child, 0);
+    term->child.data = session;
+    ev_child_start(session->app->loop, &term->child);
     if (!send_terminal_opened(session, terminal_id)) {
         edge_terminal_close(terminal_id);
         term->open = false;
@@ -198,7 +218,7 @@ void edge_ws_handle_terminal_open(edge_ws_session *session,
 void edge_ws_handle_terminal_data(edge_ws_session *session,
                                   const iot_edge_v1_TerminalData *data) {
     edge_ws_terminal_state *term = &session->terminal;
-    if (!term->open)
+    if (!term->open || !ev_is_active(&term->child))
         return;
     if (data->terminal_id.size != 16U ||
         memcmp(data->terminal_id.bytes, term->id, sizeof(term->id)) != 0) {
@@ -240,7 +260,7 @@ void edge_ws_handle_terminal_data_ack(edge_ws_session *session,
 void edge_ws_handle_terminal_resize(edge_ws_session *session,
                                     const iot_edge_v1_TerminalResize *resize) {
     edge_ws_terminal_state *term = &session->terminal;
-    if (!term->open)
+    if (!term->open || !ev_is_active(&term->child))
         return;
     if (resize->terminal_id.size != 16U ||
         memcmp(resize->terminal_id.bytes, term->id, sizeof(term->id)) != 0)

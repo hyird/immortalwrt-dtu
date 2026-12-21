@@ -94,13 +94,13 @@ int edge_process_detach(void) {
     if (intermediate < 0)
         return -1;
     if (intermediate == 0) {
+        if (setsid() < 0)
+            _exit(127);
         const pid_t worker = fork();
         if (worker < 0)
             _exit(127);
         if (worker > 0)
             _exit(0);
-        if (setsid() < 0)
-            _exit(127);
         return 0;
     }
     int status = 0;

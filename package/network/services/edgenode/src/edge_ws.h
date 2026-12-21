@@ -26,6 +26,7 @@ typedef struct edge_ws_network_job edge_ws_network_job;
 typedef struct {
     struct ev_io io;
     struct ev_timer timer;
+    struct ev_child child;
     void (*on_writable)(edge_ws_session *session);
     uint8_t id[16];
     uint8_t output[4096];

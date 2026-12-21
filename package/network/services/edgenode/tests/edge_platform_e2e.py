@@ -259,13 +259,17 @@ def main():
     report = {"cases": [], "binary_sha256": __import__("hashlib").sha256(
         (root / "usr/sbin/edgenode").read_bytes()).hexdigest()}
     try:
-        for directory in ("dev", "dev/pts", "proc", "tmp", "etc/config", "etc/ssl/certs"):
+        for directory in ("dev", "dev/pts", "proc", "sys", "tmp", "etc/config", "etc/ssl/certs"):
             (root / directory).mkdir(parents=True, exist_ok=True)
         for name, major, minor in (("null", 1, 3), ("zero", 1, 5), ("random", 1, 8), ("urandom", 1, 9)):
             path = root / "dev" / name
             if not path.exists():
                 os.mknod(path, stat.S_IFCHR | 0o666, os.makedev(major, minor))
-        for kind, destination, options in (("proc", "proc", ""), ("devpts", "dev/pts", "newinstance,ptmxmode=0666,mode=0620")):
+        for kind, destination, options in (
+            ("proc", "proc", ""),
+            ("sysfs", "sys", "ro,nosuid,nodev,noexec"),
+            ("devpts", "dev/pts", "newinstance,ptmxmode=0666,mode=0620"),
+        ):
             command = ["mount", "-t", kind]
             if options:
                 command += ["-o", options]

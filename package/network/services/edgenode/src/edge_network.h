@@ -47,6 +47,17 @@ bool edge_network_validate_static(const char *ip, uint32_t prefix_length,
 
 bool edge_network_pending(void);
 
+typedef struct {
+    bool activated;
+    char message[257];
+} edge_network_job_reply;
+
+/* Reserve the transaction and detach its rollback owner before any UCI write.
+ * The caller owns notify_fd; the owner sends one edge_network_job_reply. */
+bool edge_network_start(const iot_edge_v1_NetworkConfigRequest *request,
+                        const char *protected_device_name, const uint8_t platform_id[16],
+                        int notify_fd, char *error, size_t error_size);
+
 /* Validates, backs up, stages, and commits a bounded UCI interface transaction. */
 bool edge_network_prepare(const iot_edge_v1_NetworkConfigRequest *request,
                           const char *protected_device_name, char *error,
