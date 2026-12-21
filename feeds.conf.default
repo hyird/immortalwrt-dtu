@@ -1,3 +1,3 @@
-# Official openwrt-25.12 feed snapshots reviewed with core 3682a14dd5.
-src-git packages https://github.com/immortalwrt/packages.git^fa25995d74a720c1c98bf6265d3dd8b4eb620d1f
-src-git luci https://github.com/immortalwrt/luci.git^c38e5665e826f5e6e2ac9168e167ee368d0969d9
+# Official openwrt-25.12 feed snapshots reviewed with core 8801380bef.
+src-git packages https://github.com/immortalwrt/packages.git^8d87bed9f6714dfdafe807aedf63f0a35e36b8cc
+src-git luci https://github.com/immortalwrt/luci.git^f3a8385c9ed93ded6a6ed61ee481a08d6864dc99

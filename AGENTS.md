@@ -10,7 +10,7 @@
   LuCI application under `package/luci-app-edgenode`.
 - Base firmware on the official ImmortalWrt `openwrt-25.12` stable branch
   (Linux 6.12). The current synchronized upstream commit is
-  `3682a14dd5ec6382af65d7e72b5b415b5f3173a8`. Review each stable-branch
+  `8801380bef723c416a802c27d1d7fd09a87167bf`. Review each stable-branch
   update and preserve the device pruning and local customizations. Keep
   `packages` and `luci` pinned in `feeds.conf.default` to reviewed commits from
   their official `openwrt-25.12` branches; do not track master, add private
