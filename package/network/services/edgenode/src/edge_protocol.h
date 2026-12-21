@@ -26,6 +26,14 @@ bool edge_protocol_telemetry_slice(const iot_edge_v1_TelemetryRecord *record,
     size_t value_offset, size_t raw_offset, size_t byte_limit,
     iot_edge_v1_TelemetryRecord *part);
 
+/* Live enqueue, restart recovery and tmpfs eviction must agree. */
+static inline bool edge_protocol_outbox_priority(const iot_edge_v1_Envelope *envelope) {
+    return envelope->which_payload == iot_edge_v1_Envelope_command_result_tag ||
+           (envelope->which_payload == iot_edge_v1_Envelope_telemetry_batch_tag &&
+            envelope->payload.telemetry_batch.records_count == 1U &&
+            envelope->payload.telemetry_batch.records[0].protocol == iot_edge_v1_Protocol_PROTOCOL_EXTERNAL_IO);
+}
+
 void edge_protocol_release(iot_edge_v1_Envelope *envelope);
 
 bool edge_protocol_validate_imei(const char *imei);

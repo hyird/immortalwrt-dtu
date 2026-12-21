@@ -72,12 +72,8 @@ static bool protected_outbox_message(const char *path) {
     iot_edge_v1_Envelope *envelope = calloc(1, sizeof(*envelope));
     const char *error = NULL;
     bool protected = true;
-    if (bytes && envelope && edge_protocol_decode(bytes, size, envelope, &error)) {
-        protected = envelope->which_payload == iot_edge_v1_Envelope_command_result_tag ||
-            (envelope->which_payload == iot_edge_v1_Envelope_telemetry_batch_tag &&
-             envelope->payload.telemetry_batch.records_count == 1U &&
-             envelope->payload.telemetry_batch.records[0].protocol == iot_edge_v1_Protocol_PROTOCOL_EXTERNAL_IO);
-    }
+    if (bytes && envelope && edge_protocol_decode(bytes, size, envelope, &error))
+        protected = edge_protocol_outbox_priority(envelope);
     if (envelope) edge_protocol_release(envelope);
     free(envelope);
     free(bytes);
@@ -297,25 +293,31 @@ static bool parse_id_name(const char *name, uint8_t id[16]) {
     return edge_hex_to_bytes(name, id, 16U);
 }
 
-static bool verify_item_blob(const uint8_t *payload, size_t payload_size,
-                             iot_edge_v1_ConfigItem *item) {
-    *item = (iot_edge_v1_ConfigItem)iot_edge_v1_ConfigItem_init_zero;
-    if (!decode_message(iot_edge_v1_ConfigItem_fields, payload, payload_size, item) ||
-        item->sha256.size != 32U)
+static bool verify_config_item(iot_edge_v1_ConfigItem *item, uint8_t *scratch,
+                               size_t capacity) {
+    if (item->sha256.size != 32U)
         return false;
-    uint8_t expected[32];
-    memcpy(expected, item->sha256.bytes, 32U);
+    /* Omit the digest from its own encoding without changing the bytes. */
     item->sha256.size = 0U;
-    uint8_t canonical[EDGENODE_MAX_WS_MESSAGE];
-    size_t canonical_size = 0U;
-    if (!encode_message(iot_edge_v1_ConfigItem_fields, item, canonical,
-                        sizeof(canonical), &canonical_size))
-        return false;
-    uint8_t actual[32];
-    const bool ok = edge_sha256(canonical, canonical_size, actual, 0) == 0 &&
-                    memcmp(actual, expected, 32U) == 0;
-    memcpy(item->sha256.bytes, expected, 32U);
+    size_t size = 0U;
+    const bool encoded = encode_message(iot_edge_v1_ConfigItem_fields, item,
+                                        scratch, capacity, &size);
     item->sha256.size = 32U;
+    uint8_t actual[32];
+    return encoded && edge_sha256(scratch, size, actual, 0) == 0 &&
+           memcmp(actual, item->sha256.bytes, sizeof(actual)) == 0;
+}
+
+static bool restore_config_item(edge_memory_config_set *config, uint32_t index,
+                                const uint8_t *data, size_t size) {
+    iot_edge_v1_ConfigItem item = iot_edge_v1_ConfigItem_init_zero;
+    uint8_t scratch[EDGENODE_MAX_WS_MESSAGE];
+    const bool ok = decode_message(iot_edge_v1_ConfigItem_fields, data, size, &item) &&
+                    item.index == index && item.revision == config->revision &&
+                    verify_config_item(&item, scratch, sizeof(scratch)) &&
+                    edge_memory_config_put(config, item.revision, index, item.sha256.bytes,
+                                           data, size);
+    pb_release(iot_edge_v1_ConfigItem_fields, &item);
     return ok;
 }
 
@@ -343,17 +345,10 @@ static bool load_active(edge_spool *spool) {
         if (!path_join(path, sizeof(path), directory, name))
             return false;
         data = read_file(path, EDGENODE_MAX_WS_MESSAGE, &size);
-        iot_edge_v1_ConfigItem item = iot_edge_v1_ConfigItem_init_zero;
-        if (data == NULL || !verify_item_blob(data, size, &item) ||
-            item.revision != begin.revision || item.index != index ||
-            !edge_memory_config_put(&spool->staging_config, item.revision, item.index,
-                                    item.sha256.bytes, data, size)) {
-            pb_release(iot_edge_v1_ConfigItem_fields, &item);
-            free(data);
-            return false;
-        }
-        pb_release(iot_edge_v1_ConfigItem_fields, &item);
+        const bool restored = data && restore_config_item(&spool->staging_config, index, data, size);
         free(data);
+        if (!restored)
+            return false;
     }
     if (!path_join(path, sizeof(path), directory, "commit.pb"))
         return false;
@@ -410,10 +405,7 @@ static bool load_outbox(edge_spool *spool) {
                 ack_id = envelope.payload.command_result.command_id.bytes;
                 ack_id_size = envelope.payload.command_result.command_id.size;
             }
-            const bool priority = envelope.which_payload == iot_edge_v1_Envelope_command_result_tag ||
-                (envelope.which_payload == iot_edge_v1_Envelope_telemetry_batch_tag &&
-                 envelope.payload.telemetry_batch.records_count == 1U &&
-                 envelope.payload.telemetry_batch.records[0].protocol == iot_edge_v1_Protocol_PROTOCOL_EXTERNAL_IO);
+            const bool priority = edge_protocol_outbox_priority(&envelope);
             if (ack_id_size != 16U || memcmp(ack_id, message_id, 16U) != 0) {
                 entry_ok = false;
             } else if (!edge_memory_outbox_put_priority(&spool->outbox, message_id, data, size, priority)) {
@@ -459,8 +451,7 @@ static bool checkpoint_part(const uint8_t *bytes, size_t total, size_t *offset,
     return true;
 }
 
-static bool checkpoint_config(edge_spool *spool) {
-    const edge_memory_config_set *config = &spool->staging_config;
+static bool checkpoint_config(const edge_spool *spool, const edge_memory_config_set *config) {
     char name[37], path[192];
     edge_config_format_uuid(spool->platform_id, name);
     if (!path_join(path, sizeof(path), EDGE_DTU_CONFIG_ROOT, name)) return false;
@@ -510,26 +501,18 @@ static void restore_checkpoint(edge_spool *spool) {
     size_t offset = 8, size = 0;
     const uint8_t *part = NULL;
     iot_edge_v1_ConfigBegin begin = iot_edge_v1_ConfigBegin_init_zero;
-    edge_memory_config_set candidate = {0}, restored = {0};
+    edge_memory_config_set candidate = {0};
     bool ok = total >= 12 && !memcmp(bytes, "EDTU0001", 8) &&
         checkpoint_part(bytes, total, &offset, &part, &size) &&
         decode_message(iot_edge_v1_ConfigBegin_fields, part, size, &begin) && begin.sha256.size == 32 &&
         edge_memory_config_begin(&candidate, begin.revision, begin.item_count, begin.sha256.bytes);
-    for (uint32_t i = 0; ok && i < begin.item_count; ++i) {
-        iot_edge_v1_ConfigItem item = iot_edge_v1_ConfigItem_init_zero;
+    for (uint32_t i = 0; ok && i < begin.item_count; ++i)
         ok = checkpoint_part(bytes, total, &offset, &part, &size) &&
-            verify_item_blob(part, size, &item) && item.index == i && item.revision == begin.revision &&
-            edge_memory_config_put(&candidate, item.revision, i, item.sha256.bytes, part, size);
-        pb_release(iot_edge_v1_ConfigItem_fields, &item);
-    }
-    ok = ok && offset == total && edge_memory_config_commit(&restored, &candidate, begin.revision, begin.sha256.bytes);
-    if (ok) {
-        edge_memory_config_free(&spool->active_config);
-        spool->active_config = restored;
-    } else {
-        edge_memory_config_free(&restored);
+             restore_config_item(&candidate, i, part, size);
+    if (!ok || offset != total ||
+        !edge_memory_config_commit(&spool->active_config, &candidate, begin.revision,
+                                   begin.sha256.bytes))
         syslog(LOG_ERR, "invalid DTU checkpoint rejected for %s", name);
-    }
     edge_memory_config_free(&candidate);
     free(bytes);
 }
@@ -622,19 +605,22 @@ bool edge_spool_config_begin(edge_spool *spool, uint64_t revision,
     return ok;
 }
 
-bool edge_spool_config_put(edge_spool *spool, uint64_t revision, uint32_t index,
-                           const uint8_t digest[32], const uint8_t *payload,
-                           size_t payload_size) {
-    if (spool == NULL || index >= EDGE_MAX_CONFIG_ITEMS)
+bool edge_spool_config_put(edge_spool *spool, iot_edge_v1_ConfigItem *item,
+                           uint8_t *scratch, size_t capacity) {
+    size_t size = 0U;
+    if (!spool || !item || !scratch || item->revision != spool->staging_config.revision ||
+        item->index >= spool->staging_config.item_count ||
+        !verify_config_item(item, scratch, capacity) ||
+        !encode_message(iot_edge_v1_ConfigItem_fields, item, scratch, capacity, &size))
         return false;
     char staging[192];
     char name[32];
     if (!path_join(staging, sizeof(staging), spool->directory, "staging") ||
-        snprintf(name, sizeof(name), "%08lu.pb", (unsigned long)index) <= 0 ||
-        !write_atomic(staging, name, payload, payload_size))
+        snprintf(name, sizeof(name), "%08lu.pb", (unsigned long)item->index) <= 0 ||
+        !write_atomic(staging, name, scratch, size))
         return false;
-    if (!edge_memory_config_put(&spool->staging_config, revision, index, digest,
-                                payload, payload_size)) {
+    if (!edge_memory_config_put(&spool->staging_config, item->revision, item->index,
+                                item->sha256.bytes, scratch, size)) {
         char path[224];
         if (path_join(path, sizeof(path), staging, name))
             unlink(path);
@@ -643,26 +629,7 @@ bool edge_spool_config_put(edge_spool *spool, uint64_t revision, uint32_t index,
     return true;
 }
 
-bool edge_spool_config_commit(edge_spool *spool, uint64_t revision,
-                              const uint8_t digest[32]) {
-    if (spool == NULL || digest == NULL || spool->staging_config.revision != revision ||
-        spool->staging_config.received_count != spool->staging_config.item_count)
-        return false;
-    /* Validate on a shallow digest pass before changing filesystem state. */
-    mbedtls_sha256_context sha;
-    mbedtls_sha256_init(&sha);
-    bool valid = edge_sha256_starts(&sha, 0) == 0;
-    for (uint32_t index = 0; valid && index < spool->staging_config.item_count; ++index)
-        valid = spool->staging_config.items[index].present &&
-                edge_sha256_update(&sha, spool->staging_config.items[index].digest, 32U) == 0;
-    uint8_t actual[32];
-    valid = valid && edge_sha256_finish(&sha, actual) == 0 &&
-            memcmp(actual, digest, 32U) == 0 &&
-            memcmp(spool->staging_config.digest, digest, 32U) == 0;
-    mbedtls_sha256_free(&sha);
-    if (!valid)
-        return false;
-
+static bool persist_config(const edge_spool *spool, const edge_memory_config_set *config) {
     char staging[192];
     char active[192];
     char previous[192];
@@ -671,9 +638,9 @@ bool edge_spool_config_commit(edge_spool *spool, uint64_t revision,
         !path_join(previous, sizeof(previous), spool->directory, "active.previous"))
         return false;
     iot_edge_v1_ConfigCommit commit = iot_edge_v1_ConfigCommit_init_zero;
-    commit.revision = revision;
+    commit.revision = config->revision;
     commit.sha256.size = 32U;
-    memcpy(commit.sha256.bytes, digest, 32U);
+    memcpy(commit.sha256.bytes, config->digest, 32U);
     uint8_t encoded[iot_edge_v1_ConfigCommit_size];
     size_t encoded_size = 0U;
     if (!encode_message(iot_edge_v1_ConfigCommit_fields, &commit, encoded,
@@ -687,16 +654,32 @@ bool edge_spool_config_commit(edge_spool *spool, uint64_t revision,
             rename(previous, active);
         return false;
     }
-    if (!checkpoint_config(spool)) {
-        remove_tree(active);
+    if (!checkpoint_config(spool, config)) {
+        if (rename(active, staging) != 0)
+            remove_tree(active);
         if (had_active) rename(previous, active);
         sync_directory(spool->directory);
         return false;
     }
     sync_directory(spool->directory);
     remove_tree(previous);
-    return edge_memory_config_commit(&spool->active_config, &spool->staging_config,
-                                     revision, digest);
+    return true;
+}
+
+bool edge_spool_config_commit(edge_spool *spool, uint64_t revision,
+                              const uint8_t digest[32]) {
+    /* Validate once, before touching active files. Retain staging for a retry. */
+    edge_memory_config_set candidate = {0};
+    if (!spool || !edge_memory_config_commit(&candidate, &spool->staging_config,
+                                              revision, digest))
+        return false;
+    if (!persist_config(spool, &candidate)) {
+        spool->staging_config = candidate;
+        return false;
+    }
+    edge_memory_config_free(&spool->active_config);
+    spool->active_config = candidate;
+    return true;
 }
 
 bool edge_spool_outbox_put(edge_spool *spool, const uint8_t message_id[16],

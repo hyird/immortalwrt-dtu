@@ -44,7 +44,7 @@ int main(void) {
     session->config = &config.platforms[0];
     session->websocket_open = true;
     session->vpn.traffic.download = 19U;
-    session->active_revision = 42U;
+    session->spool.active_config.revision = 42U;
     edge_ws_bridge bridge = {.loop = app->loop, .polling = true, .connected = true,
                              .limit = EDGE_WS_IPC_MESSAGE_LIMIT};
     session->transport.worker = &bridge;
@@ -54,7 +54,7 @@ int main(void) {
     session->enrolled = true;
     session->node_id[0] = 2U;
     session->session_epoch = 7U;
-    queue_capability_report(session, true);
+    edge_ws_queue_capability_report(session, true);
     start_status_reports(session, 900U, true);
     report_transport_writable(session);
     check_report(session, 7U);

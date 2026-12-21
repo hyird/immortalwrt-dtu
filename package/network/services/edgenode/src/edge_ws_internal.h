@@ -200,7 +200,6 @@ void edge_ws_network_stop(edge_ws_app *app);
 
 /* Web terminal integration (edge_ws_terminal.c) */
 void edge_ws_reset_terminal_flow(edge_ws_session *session);
-void edge_ws_fail_terminal(edge_ws_session *session, const char *reason);
 void edge_ws_handle_terminal_open(edge_ws_session *session,
                                   const iot_edge_v1_TerminalOpen *request);
 void edge_ws_handle_terminal_data(edge_ws_session *session,

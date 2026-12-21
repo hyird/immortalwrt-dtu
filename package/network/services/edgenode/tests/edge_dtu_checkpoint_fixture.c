@@ -62,12 +62,27 @@ int main(int argc, char **argv) {
     require(!edge_sha256(wire, output.bytes_written, item.sha256.bytes, 0), "hash failed");
     item.sha256.size = 32;
     require(!edge_sha256(item.sha256.bytes, empty ? 0 : 32, digest, 0), "snapshot hash failed");
-    output = pb_ostream_from_buffer(wire, sizeof(wire));
-    require(pb_encode(&output, iot_edge_v1_ConfigItem_fields, &item), "encode hash failed");
     require(edge_spool_config_begin(&spool, revision, empty ? 0 : 1, digest), "begin failed");
-    if (!empty) require(edge_spool_config_put(&spool, revision, 0, item.sha256.bytes, wire, output.bytes_written), "put failed");
+    if (!empty) {
+        item.sha256.bytes[0] ^= 1U;
+        require(!edge_spool_config_put(&spool, &item, wire, sizeof(wire)), "corrupt item accepted");
+        item.sha256.bytes[0] ^= 1U;
+        require(edge_spool_config_put(&spool, &item, wire, sizeof(wire)), "put failed");
+    }
+    const uint64_t previous = spool.active_config.revision;
+    digest[0] ^= 1U;
+    require(!edge_spool_config_commit(&spool, revision, digest), "corrupt digest accepted");
+    digest[0] ^= 1U;
     bool committed = edge_spool_config_commit(&spool, revision, digest);
-    require(committed != !strcmp(argv[1], "reject"), "unexpected commit result");
+    const bool retry = !strcmp(argv[1], "retry");
+    require(committed == (strcmp(argv[1], "reject") != 0 && !retry), "unexpected commit result");
+    if (!committed)
+        require(spool.active_config.revision == previous && spool.staging_config.revision == revision,
+                "failed checkpoint changed active config or lost staging");
+    if (retry) {
+        require(remove("checkpoints") == 0, "cannot unblock checkpoint directory");
+        require(edge_spool_config_commit(&spool, revision, digest), "checkpoint retry failed");
+    }
     edge_spool_free(&spool);
     return 0;
 }

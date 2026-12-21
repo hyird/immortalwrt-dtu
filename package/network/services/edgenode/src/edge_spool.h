@@ -6,6 +6,7 @@
 
 #include "edge_memory.h"
 #include "edge_paths.h"
+#include "edge_protocol.h"
 
 typedef struct {
     char directory[160];
@@ -22,9 +23,9 @@ void edge_spool_free(edge_spool *spool);
 
 bool edge_spool_config_begin(edge_spool *spool, uint64_t revision,
                              uint32_t item_count, const uint8_t digest[32]);
-bool edge_spool_config_put(edge_spool *spool, uint64_t revision, uint32_t index,
-                           const uint8_t digest[32], const uint8_t *payload,
-                           size_t payload_size);
+/* The encoded bytes are copied before returning; scratch is caller-owned. */
+bool edge_spool_config_put(edge_spool *spool, iot_edge_v1_ConfigItem *item,
+                           uint8_t *scratch, size_t capacity);
 bool edge_spool_config_commit(edge_spool *spool, uint64_t revision,
                               const uint8_t digest[32]);
 

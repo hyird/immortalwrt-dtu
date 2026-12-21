@@ -1,18 +1,16 @@
 #include "edge_ws_internal.h"
 
 struct edge_ws_network_job {
-    edge_ws_app *app;
+    edge_ws_session *session;
     ev_io io;
-    uint8_t platform_id[16];
     uint8_t request_id[16];
 };
 
 static void finish_network_job(edge_ws_network_job *job, const edge_network_job_reply *reply) {
-    edge_ws_app *app = job->app;
+    edge_ws_session *session = job->session;
+    edge_ws_app *app = session->app;
     app->network_job = NULL;
-    app->network_mutating = false;
-    edge_ws_session *session = edge_ws_session_for_platform(app, job->platform_id);
-    const bool connected = session && session->websocket_open && session->enrolled;
+    const bool connected = session->websocket_open && session->enrolled;
     const bool rolled_back = edge_ws_report_network_rollback(app, job->request_id);
     const bool success = reply->activated && !rolled_back;
     const char *message = success ? "network configuration saved locally and is being applied" :
@@ -27,9 +25,8 @@ static void finish_network_job(edge_ws_network_job *job, const edge_network_job_
     } else if (!rolled_back && connected) {
         edge_ws_send_network_result(session, job->request_id, false, false, message);
     }
-    if (session)
-        edge_ws_log_uuid_task(session, "network-config", job->request_id,
-                              success ? "accepted" : "rejected", message);
+    edge_ws_log_uuid_task(session, "network-config", job->request_id,
+                          success ? "accepted" : "rejected", message);
     /* A failed preparation can leave no future pending-file event. */
     if (!success)
         for (size_t i = 0; i < app->config->platform_count; ++i)
@@ -78,14 +75,13 @@ void edge_ws_handle_network_config(edge_ws_session *session,
         free(job);
         goto rejected;
     }
-    job->app = app;
-    memcpy(job->platform_id, session->config->id, sizeof(job->platform_id));
+    /* Sessions survive reconnects; app shutdown cancels this watcher first. */
+    job->session = session;
     memcpy(job->request_id, request_id, sizeof(job->request_id));
     ev_io_init(&job->io, network_job_io_cb, sockets[0], EV_READ);
     job->io.data = job;
     ev_io_start(app->loop, &job->io);
     app->network_job = job;
-    app->network_mutating = true;
     return;
 
 rejected:
@@ -101,6 +97,5 @@ void edge_ws_network_stop(edge_ws_app *app) {
     ev_io_stop(app->loop, &job->io);
     close(job->io.fd);
     app->network_job = NULL;
-    app->network_mutating = false;
     free(job);
 }

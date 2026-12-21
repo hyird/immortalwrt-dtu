@@ -120,7 +120,7 @@ static void complete_change(edge_ws_app *app, bool activated) {
     assert(send(notify_fd, &reply, sizeof(reply), MSG_NOSIGNAL) == sizeof(reply));
     close(notify_fd);
     ev_run(app->loop, EVRUN_NOWAIT);
-    assert(!app->network_mutating);
+    assert(!app->network_job);
 }
 
 static void network_job_checks(edge_ws_app *app) {
@@ -176,7 +176,7 @@ int main(void) {
         session->app = app;
         session->config = &config.platforms[i];
         session->websocket_open = session->enrolled = true;
-        queue_capability_report(session, true);
+        edge_ws_queue_capability_report(session, true);
     }
     expect_delivered(0, 0);
     ev_run(app->loop, EVRUN_ONCE);
@@ -239,7 +239,7 @@ int main(void) {
     ev_run(app->loop, 0);
     expect_delivered(4, 2);
     second->enrolled = second->websocket_open = true;
-    queue_capability_report(second, true);
+    edge_ws_queue_capability_report(second, true);
     ev_run(app->loop, 0);
     expect_delivered(4, 3);
     assert(!seen_up[1]);
@@ -262,7 +262,7 @@ int main(void) {
     clear_report_snapshots(second);
     assert(!ev_is_active(timer));
     network_ready = true;
-    queue_capability_report(first, true);
+    edge_ws_queue_capability_report(first, true);
     ev_run(app->loop, 0);
     expect_delivered(5, 3);
     network_job_checks(app);

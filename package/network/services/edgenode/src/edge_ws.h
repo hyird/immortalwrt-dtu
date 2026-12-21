@@ -32,13 +32,10 @@ typedef struct {
     uint8_t output[4096];
     size_t output_size;
     uint64_t output_sequence;
-    uint64_t output_acked_sequence;
     uint64_t output_deadline_ms;
     uint64_t input_ack_sequence;
     bool open;
-    bool output_pending;
     bool output_sent;
-    bool input_ack_pending;
 } edge_ws_terminal_state;
 
 typedef struct {
@@ -89,13 +86,11 @@ struct edge_ws_session {
     char transport_url[EDGE_URL_MAX + 32U];
     uint8_t node_id[16];
     uint64_t session_epoch;
-    uint64_t active_revision;
     uint64_t sequence;
     uint64_t last_report_ms;
     uint64_t last_inbound_ms;
     uint64_t hello_sent_monotonic_ms;
     uint16_t report_interval_sec;
-    bool client_active;
     bool websocket_open;
     bool enrolled;
     bool initial_report_pending;
@@ -118,8 +113,7 @@ struct edge_ws_session {
     uint8_t firmware_request_id[16];
     uint64_t firmware_total_bytes;
     bool firmware_operation_active;
-    bool firmware_traffic_flush_pending;
-    bool firmware_traffic_flush_followup;
+    uint8_t firmware_traffic_reports_left;
 
     /* Grouped per-session subsystems */
     edge_ws_terminal_state terminal;
@@ -153,7 +147,6 @@ struct edge_ws_app {
     edge_acquisition *acquisition;
     edge_ws_vpn_worker *vpn_worker;
     edge_ws_network_job *network_job;
-    bool network_mutating;
     edge_modbus_gateway *gateway;
     edge_modbus_gateway_server *gateway_server;
     edge_network_watch *network_watch;
@@ -168,18 +161,9 @@ struct edge_ws_app {
     iot_edge_v1_Envelope outbox_envelope;
     iot_edge_v1_CapabilityReport capability_scratch;
     uint8_t wire[EDGENODE_MAX_WS_MESSAGE];
-    uint8_t config_wire[EDGENODE_MAX_WS_MESSAGE];
 };
 
 bool edge_ws_app_init(edge_ws_app *app, struct ev_loop *loop,
                       const edge_app_config *config);
 void edge_ws_app_start(edge_ws_app *app);
 void edge_ws_app_stop(edge_ws_app *app);
-
-/*
- * Queues a complete Envelope only in the origin platform's tmpfs outbox. ack_id
- * is the TelemetryRecord record_id or RawPacket packet_id acknowledged upstream.
- */
-bool edge_ws_app_enqueue(edge_ws_app *app, const uint8_t origin_platform_id[16],
-                         const uint8_t ack_id[16],
-                         const iot_edge_v1_Envelope *envelope);

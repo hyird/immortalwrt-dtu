@@ -25,4 +25,7 @@ with tempfile.TemporaryDirectory(prefix='edgenode-dtu-') as directory:
     (root / 'checkpoints').write_text('blocks directory creation')
     run('reject', 3)
     run('read', 0)
-print('PASS checkpoint reboot, empty replacement, corruption rejection and failed write rollback')
+    run('retry', 4)
+    shutil.rmtree(root / 'checkpoints')
+    run('read', 4)
+print('PASS checkpoint reboot, empty replacement, corruption rejection and failed write retry')

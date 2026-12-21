@@ -163,10 +163,6 @@ static void run_job(edge_ws_vpn_worker *worker, int fd, pid_t parent) {
     _exit(sent == (ssize_t)sizeof(reply) ? 0 : 1);
 }
 
-static bool reaped(pid_t *pid) {
-    return edge_process_reap_nonblock(pid);
-}
-
 static void close_worker_fd(edge_ws_vpn_worker *worker) {
     ev_io_stop(worker->loop, &worker->io);
     if (worker->fd >= 0) {
@@ -350,8 +346,8 @@ static void arm_idle_timer(edge_ws_vpn_worker *worker, uint64_t now, bool mutati
 
 static void vpn_schedule(edge_ws_vpn_worker *worker) {
     if (worker->app == NULL) {
-        bool done = reaped(&worker->pid);
-        done = reaped(&worker->cleanup_pid) && done;
+        bool done = edge_process_reap_nonblock(&worker->pid);
+        done = edge_process_reap_nonblock(&worker->cleanup_pid) && done;
         if (done) {
             close_worker_fd(worker);
             ev_timer_stop(worker->loop, &worker->timer);
@@ -370,7 +366,7 @@ static void vpn_schedule(edge_ws_vpn_worker *worker) {
             if (count >= 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK))
                 close_worker_fd(worker);
         }
-        if (!reaped(&worker->pid)) {
+        if (!edge_process_reap_nonblock(&worker->pid)) {
             if (now >= worker->deadline && !worker->killed) {
                 edge_process_kill_group(worker->pid, SIGKILL);
                 worker->killed = true;
@@ -507,7 +503,7 @@ void edge_ws_vpn_stop(edge_ws_app *app) {
     if (!worker)
         return;
     app->vpn_worker = NULL;
-    if (worker->pid > 0 && !reaped(&worker->pid))
+    if (worker->pid > 0 && !edge_process_reap_nonblock(&worker->pid))
         edge_process_kill_group(worker->pid, SIGKILL);
     close_worker_fd(worker);
     /* Reserve the generation barrier in the parent before fork. Locking only
