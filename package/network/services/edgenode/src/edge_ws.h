@@ -114,6 +114,8 @@ struct edge_ws_app {
     struct ev_timer acquisition_timer;
     struct ev_timer status_timer;
     struct ev_timer capability_timer;
+    uint64_t capability_deadline_ms;
+    unsigned capability_retry_sec;
     struct ev_io acquisition_io;
     struct ev_io traffic_io;
     edge_traffic traffic;

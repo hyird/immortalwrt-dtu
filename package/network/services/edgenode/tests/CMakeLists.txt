@@ -324,7 +324,7 @@ if(UNIX)
         target_compile_options(edge_modbus_gateway_config_test PRIVATE -UNDEBUG)
         target_link_options(edge_modbus_gateway_config_test PRIVATE
             -Wl,--wrap=uci_alloc_context -Wl,--wrap=open -Wl,--wrap=fopen
-            -Wl,--wrap=if_nametoindex -Wl,--wrap=opendir
+            -Wl,--wrap=if_nametoindex -Wl,--wrap=opendir -Wl,--wrap=ioctl
             -Wl,--wrap=inotify_add_watch
             -Wl,--wrap=access -Wl,--wrap=unlink -Wl,--wrap=edge_process_run
             -Wl,--wrap=edge_process_detach -Wl,--wrap=edge_process_close_inherited_fds

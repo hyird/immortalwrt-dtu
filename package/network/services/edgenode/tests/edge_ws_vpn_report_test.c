@@ -1,6 +1,18 @@
 #undef NDEBUG
 #include <assert.h>
+#include <time.h>
+
+static unsigned elapsed_ms;
+static int fixture_clock_gettime(clockid_t clock, struct timespec *value) {
+    if (clock != CLOCK_MONOTONIC)
+        return clock_gettime(clock, value);
+    value->tv_sec = elapsed_ms / 1000U;
+    value->tv_nsec = (long)(elapsed_ms % 1000U) * 1000000L;
+    return 0;
+}
+#define clock_gettime fixture_clock_gettime
 #include "../src/edge_ws.c"
+#undef clock_gettime
 
 static edge_ws_app *application;
 static bool blocked, network_ready, transaction_pending, link_up;
@@ -71,13 +83,13 @@ int main(void) {
         queue_capability_report(session, true);
     }
     expect_delivered(0, 0);
-    ev_run(app->loop, 0);
+    ev_run(app->loop, EVRUN_ONCE);
     expect_delivered(0, 0);
     assert(collected == 1U);
+    assert(ev_timer_remaining(app->loop, &app->capability_timer) == 1.);
 
+    /* The initial report must recover even if no further network event arrives. */
     network_ready = true;
-    network_inventory_changed(app);
-    network_inventory_changed(app);
     ev_run(app->loop, 0);
     expect_delivered(1, 1);
     assert(collected == 2U && !seen_up[0] && !seen_up[1]);
@@ -106,8 +118,13 @@ int main(void) {
     expect_delivered(2, 2);
     assert(seen_up[0] && collected == before_credit + 1U);
 
-    network_inventory_changed(app);
+    /* Events every 100 ms must not extend the last quiet window past 2 s. */
+    for (elapsed_ms = 0; elapsed_ms <= 2000U; elapsed_ms += 100U)
+        network_inventory_changed(app);
+    const double remaining = ev_timer_remaining(app->loop, &app->capability_timer);
+    assert(remaining > 0.09 && remaining < 0.11);
     ev_run(app->loop, 0);
+    assert(collected == before_credit + 2U);
     expect_delivered(2, 2); /* identical payloads do not send */
 
     edge_ws_session *first = &app->sessions[0];
@@ -130,8 +147,29 @@ int main(void) {
     ev_run(app->loop, 0);
     expect_delivered(4, 3);
     assert(!seen_up[1]);
-    for (size_t i = 0; i < 2; ++i)
-        clear_report_snapshots(&app->sessions[i]);
+
+    network_ready = false;
+    network_inventory_changed(app);
+    struct ev_timer *timer = &app->capability_timer;
+    const unsigned delays[] = {1, 2, 4, 8, 16, 30, 30};
+    for (size_t i = 0; i < sizeof(delays) / sizeof(delays[0]); ++i) {
+        /* Expire the scheduled one-shot without waiting out the backoff. */
+        assert(ev_is_active(timer));
+        ev_timer_stop(app->loop, timer);
+        ev_invoke(app->loop, timer, EV_TIMER);
+        network_inventory_changed(app);
+        assert(ev_timer_remaining(app->loop, timer) == delays[i]);
+    }
+    expect_delivered(4, 3);
+    clear_report_snapshots(first);
+    assert(ev_is_active(timer));
+    clear_report_snapshots(second);
+    assert(!ev_is_active(timer));
+    network_ready = true;
+    queue_capability_report(first, true);
+    ev_run(app->loop, 0);
+    expect_delivered(5, 3);
+    clear_report_snapshots(first);
     ev_loop_destroy(app->loop);
     free(app);
     puts("network capability snapshots wait for readiness and recover on real scheduling events");

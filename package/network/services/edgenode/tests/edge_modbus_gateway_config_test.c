@@ -3,10 +3,13 @@
 #include "edge_config.h"
 #include "edge_network.h"
 #include "edge_process.h"
+#include <arpa/inet.h>
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
 #include <ev.h>
+#include <net/if.h>
+#include <sys/ioctl.h>
 #include <stdio.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -69,6 +72,42 @@ unsigned __wrap_if_nametoindex(const char *name) {
         if (!strcmp(name, present[i]))
             return (unsigned)i + 1U;
     return 0U;
+}
+
+static int address_error;
+int __wrap_ioctl(int fd, unsigned long operation, ...) {
+    (void)fd;
+    va_list args;
+    va_start(args, operation);
+    struct ifreq *request = va_arg(args, struct ifreq *);
+    va_end(args);
+    if (strcmp(request->ifr_name, "br-test")) {
+        errno = ENODEV;
+        return -1;
+    }
+    switch (operation) {
+    case SIOCGIFFLAGS:
+        request->ifr_flags = IFF_UP | IFF_RUNNING;
+        return 0;
+    case SIOCGIFHWADDR:
+        memset(request->ifr_hwaddr.sa_data, 0, 6U);
+        return 0;
+    case SIOCGIFADDR:
+        if (address_error) {
+            errno = address_error;
+            return -1;
+        }
+        break;
+    case SIOCGIFNETMASK:
+        break;
+    default:
+        assert(!"unexpected interface query");
+    }
+    const char *text = operation == SIOCGIFADDR ? "192.0.2.117" : "255.255.255.0";
+    struct sockaddr_in address = {.sin_family = AF_INET};
+    assert(inet_pton(AF_INET, text, &address.sin_addr) == 1);
+    memcpy(&request->ifr_addr, &address, sizeof(address));
+    return 0;
 }
 
 DIR *__real_opendir(const char *path);
@@ -687,6 +726,43 @@ static void reject_dhcp(const iot_edge_v1_NetworkConfigRequest *request, const c
     assert(!fixture_exists("network.backup") && !fixture_exists("dhcp.backup"));
 }
 
+static void network_address_checks(void) {
+    reset_network();
+    char path[512];
+    snprintf(path, sizeof(path), "%s/sys-net", directory);
+    assert(!mkdir(path, 0700));
+    config_file("sys-net/br-test", "");
+    for (unsigned dhcp = 0; dhcp <= 1; ++dhcp) {
+        config_file("network", dhcp ?
+            "config interface 'test'\n option proto 'dhcp'\n option device 'br-test'\n" :
+            "config interface 'test'\n option proto 'static'\n option device 'br-test'\n"
+            " option ipaddr '198.51.100.1'\n option netmask '255.255.255.128'\n"
+            " option gateway '198.51.100.2'\n");
+        const int errors[] = {EADDRNOTAVAIL, EIO, 0, EADDRNOTAVAIL};
+        for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); ++i) {
+            address_error = errors[i];
+            iot_edge_v1_CapabilityReport report = iot_edge_v1_CapabilityReport_init_zero;
+            const bool collected = edge_capability_collect_network(&report, "protected-test");
+            if (address_error == EIO) {
+                assert(!collected);
+                continue;
+            }
+            assert(collected && report.networks_count == 1U);
+            const iot_edge_v1_NetworkCapability *lan = report.networks;
+            assert(lan->up && !strcmp(lan->device, "br-test"));
+            assert(lan->mode == (dhcp ? iot_edge_v1_NetworkAddressMode_NETWORK_ADDRESS_DHCP :
+                                       iot_edge_v1_NetworkAddressMode_NETWORK_ADDRESS_STATIC));
+            assert(!strcmp(lan->ipv4, address_error ? "" : "192.0.2.117"));
+            assert(lan->prefix_length == (address_error ? 0U : 24U));
+            assert(!lan->gateway[0]);
+        }
+    }
+    snprintf(path, sizeof(path), "%s/sys-net/br-test", directory);
+    assert(!unlink(path));
+    snprintf(path, sizeof(path), "%s/sys-net", directory);
+    assert(!rmdir(path));
+}
+
 static void network_dhcp_checks(void) {
     static const char pools[] =
         "config dnsmasq\n option domain 'home'\n"
@@ -708,8 +784,9 @@ static void network_dhcp_checks(void) {
     strcpy(lan->logical_name, "lan");
     strcpy(lan->device, "eth0");
     lan->mode = iot_edge_v1_NetworkAddressMode_NETWORK_ADDRESS_STATIC;
-    strcpy(lan->ip, "192.0.2.1");
     lan->prefix_length = 24U;
+    reject_dhcp(&request, "static IPv4 address is invalid");
+    strcpy(lan->ip, "192.0.2.1");
     lan->dhcp_server = true; /* Value alone must not set the optional field. */
     config_file("dhcp", pools);
     char *baseline = uci_snapshot("dhcp");
@@ -1420,6 +1497,7 @@ int main(void) {
     assert(edge_network_gateway_resolve("lan", false, device, error, sizeof(error)));
     assert(!strcmp(device, "new-device"));
     network_bridge_checks();
+    network_address_checks();
     network_dhcp_checks();
     managed_network_checks();
     network_rollback_checks();

@@ -6,6 +6,7 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <stddef.h>
@@ -84,42 +85,35 @@ static void read_bridge_ports(const char *name, iot_edge_v1_InterfaceCapability 
     closedir(directory);
 }
 
-static void read_interface(const char *name, bool present, iot_edge_v1_InterfaceCapability *output) {
+static bool read_interface(int fd, const char *name, bool present,
+                           iot_edge_v1_InterfaceCapability *output) {
     safe_copy(output->name, sizeof(output->name), name);
     safe_copy(output->display_name, sizeof(output->display_name), name);
     if (!present)
-        return;
-    const int socket_fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (socket_fd >= 0) {
-        struct ifreq request;
-        memset(&request, 0, sizeof(request));
-        safe_copy(request.ifr_name, sizeof(request.ifr_name), name);
-        if (ioctl(socket_fd, SIOCGIFFLAGS, &request) == 0)
-            output->up = (request.ifr_flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING);
+        return true;
+    struct ifreq request = {0};
+    safe_copy(request.ifr_name, sizeof(request.ifr_name), name);
+    if (ioctl(fd, SIOCGIFFLAGS, &request) != 0)
+        return errno == ENODEV;
+    output->up = (request.ifr_flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING);
 #ifdef SIOCGIFHWADDR
-        safe_copy(request.ifr_name, sizeof(request.ifr_name), name);
-        if (ioctl(socket_fd, SIOCGIFHWADDR, &request) == 0) {
-            output->mac.size = 6U;
-            memcpy(output->mac.bytes, request.ifr_hwaddr.sa_data, 6U);
-        }
-#endif
-        safe_copy(request.ifr_name, sizeof(request.ifr_name), name);
-        if (ioctl(socket_fd, SIOCGIFADDR, &request) == 0) {
-            const struct sockaddr_in *address =
-                (const struct sockaddr_in *)&request.ifr_addr;
-            (void)inet_ntop(AF_INET, &address->sin_addr, output->ipv4,
-                            sizeof(output->ipv4));
-        }
-        safe_copy(request.ifr_name, sizeof(request.ifr_name), name);
-        if (ioctl(socket_fd, SIOCGIFNETMASK, &request) == 0) {
-            const struct sockaddr_in *mask =
-                (const struct sockaddr_in *)&request.ifr_netmask;
-            output->prefix_length = prefix_length(mask->sin_addr);
-        }
-        close(socket_fd);
+    if (ioctl(fd, SIOCGIFHWADDR, &request) == 0) {
+        output->mac.size = 6U;
+        memcpy(output->mac.bytes, request.ifr_hwaddr.sa_data, 6U);
     }
-    read_default_gateway(name, output->gateway);
+#endif
     read_bridge_ports(name, output);
+    /* Link state and IPv4 availability are independent, including during DHCP. */
+    if (ioctl(fd, SIOCGIFADDR, &request) != 0)
+        return errno == EADDRNOTAVAIL || errno == ENODEV;
+    const struct sockaddr_in *address = (const struct sockaddr_in *)&request.ifr_addr;
+    if (!inet_ntop(AF_INET, &address->sin_addr, output->ipv4, sizeof(output->ipv4)) ||
+        ioctl(fd, SIOCGIFNETMASK, &request) != 0)
+        return false;
+    const struct sockaddr_in *mask = (const struct sockaddr_in *)&request.ifr_netmask;
+    output->prefix_length = prefix_length(mask->sin_addr);
+    read_default_gateway(name, output->gateway);
+    return true;
 }
 
 static iot_edge_v1_InterfaceCapability *
@@ -256,6 +250,7 @@ static void collect_logical_networks(iot_edge_v1_CapabilityReport *report,
         }
         const iot_edge_v1_InterfaceCapability *runtime =
             find_interface(report, runtime_name);
+        /* UCI describes intent, never evidence that the kernel owns an address. */
         copy_runtime(network, runtime);
         if (!network->bridge && runtime != NULL && runtime->bridge) {
             network->bridge = true;
@@ -268,16 +263,6 @@ static void collect_logical_networks(iot_edge_v1_CapabilityReport *report,
                           runtime->bridge_ports[index]);
                 ++network->bridge_ports_count;
             }
-        }
-        if (network->ipv4[0] == '\0' && mode == iot_edge_v1_NetworkAddressMode_NETWORK_ADDRESS_STATIC) {
-            const char *ip = uci_lookup_option_string(context, section, "ipaddr");
-            const char *netmask = uci_lookup_option_string(context, section, "netmask");
-            const char *gateway = uci_lookup_option_string(context, section, "gateway");
-            safe_copy(network->ipv4, sizeof(network->ipv4), ip);
-            safe_copy(network->gateway, sizeof(network->gateway), gateway);
-            struct in_addr mask;
-            if (netmask != NULL && inet_pton(AF_INET, netmask, &mask) == 1)
-                network->prefix_length = prefix_length(mask);
         }
     }
 }
@@ -297,9 +282,16 @@ bool edge_capability_collect_network(iot_edge_v1_CapabilityReport *report,
     char interface_names[sizeof(report->interfaces) / sizeof(report->interfaces[0])]
                         [EDGE_INTERFACE_NAME_CAPACITY] = {{0}};
     size_t interface_count = 0U;
-    struct dirent *entry;
-    while ((entry = readdir(directory)) != NULL &&
-           interface_count < sizeof(interface_names) / sizeof(interface_names[0])) {
+    while (interface_count < sizeof(interface_names) / sizeof(interface_names[0])) {
+        errno = 0;
+        const struct dirent *entry = readdir(directory);
+        if (!entry) {
+            if (errno != 0) {
+                closedir(directory);
+                return false;
+            }
+            break;
+        }
         if (entry->d_name[0] == '.' || strcmp(entry->d_name, "lo") == 0 ||
             strlen(entry->d_name) > 32U || edge_interface_is_ap_device(entry->d_name) ||
             protected_device(entry->d_name, protected_name))
@@ -314,8 +306,13 @@ bool edge_capability_collect_network(iot_edge_v1_CapabilityReport *report,
     struct uci_package *package = NULL;
     if (context == NULL)
         return false;
-    /* A removed/unreadable UCI network package withdraws managed support. */
-    if (uci_load(context, "network", &package) != UCI_OK)
+    /* Missing/invalid configuration withdraws support; a failed read is not a removal. */
+    const int loaded = uci_load(context, "network", &package);
+    if (loaded == UCI_ERR_IO || loaded == UCI_ERR_MEM) {
+        uci_free_context(context);
+        return false;
+    }
+    if (loaded != UCI_OK)
         package = NULL;
     char vlans[sizeof(interface_names) / sizeof(interface_names[0])][33];
     const size_t vlan_count = package ?
@@ -333,17 +330,32 @@ bool edge_capability_collect_network(iot_edge_v1_CapabilityReport *report,
             ++interface_count;
         }
     }
+    const int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        uci_free_context(context);
+        return false;
+    }
     for (size_t index = 0; index < interface_count; ++index) {
         if (edge_interface_has_subinterface(interface_names[index], interface_names,
                                             interface_count))
             continue;
-        read_interface(interface_names[index], index < runtime_interface_count,
-                       &report->interfaces[report->interfaces_count]);
+        if (!read_interface(fd, interface_names[index], index < runtime_interface_count,
+                            &report->interfaces[report->interfaces_count])) {
+            close(fd);
+            uci_free_context(context);
+            return false;
+        }
         ++report->interfaces_count;
     }
+    close(fd);
     if (package) {
         struct uci_package *dhcp = NULL;
-        if (uci_load(context, "dhcp", &dhcp) != UCI_OK)
+        const int dhcp_loaded = uci_load(context, "dhcp", &dhcp);
+        if (dhcp_loaded == UCI_ERR_IO || dhcp_loaded == UCI_ERR_MEM) {
+            uci_free_context(context);
+            return false;
+        }
+        if (dhcp_loaded != UCI_OK)
             dhcp = NULL;
         collect_logical_networks(report, protected_name, context, package, dhcp);
         report->has_managed_network = edge_network_collect_managed(

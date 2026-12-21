@@ -169,12 +169,23 @@ static bool send_report(edge_ws_session *session, iot_edge_v1_Envelope *envelope
     return sent;
 }
 
+static bool capability_pending(const edge_ws_app *app) {
+    for (size_t i = 0; i < app->config->platform_count; ++i)
+        if (app->sessions[i].capability_pending)
+            return true;
+    return false;
+}
+
 static void clear_report_snapshots(edge_ws_session *session) {
     edge_report_free(&session->capability_snapshot);
     edge_report_free(&session->device_snapshot);
     for (size_t i = 0; i < 8; ++i) edge_report_free(&session->dtu_snapshots[i]);
     session->capability_config_retry_done = false;
     session->capability_pending = session->capability_force = session->capability_blocked = false;
+    if (!capability_pending(session->app)) {
+        ev_timer_stop(session->app->loop, &session->app->capability_timer);
+        session->app->capability_retry_sec = 0U;
+    }
 }
 
 static void send_dtu_status(edge_ws_session *session) {
@@ -563,14 +574,24 @@ static bool send_capability_report(edge_ws_session *session,
 }
 
 static void arm_capability_report(edge_ws_app *app, bool reset) {
-    if (ev_is_active(&app->capability_timer)) {
-        if (!reset)
+    struct ev_timer *timer = &app->capability_timer;
+    /* A queued callback or a collection retry already covers the latest state. */
+    if (ev_is_pending(timer) || app->capability_retry_sec)
+        return;
+    const uint64_t now = monotonic_ms();
+    uint64_t delay = 250U;
+    if (ev_is_active(timer)) {
+        if (!reset || now >= app->capability_deadline_ms)
             return;
-        ev_timer_stop(app->loop, &app->capability_timer);
+        const uint64_t remaining = app->capability_deadline_ms - now;
+        if (remaining < delay)
+            delay = remaining;
+        ev_timer_stop(app->loop, timer);
+    } else {
+        app->capability_deadline_ms = now + 2000U;
     }
-    /* One quiet window for boot and for a netifd reload's link/address burst. */
-    ev_timer_set(&app->capability_timer, 0.25, 0.0);
-    ev_timer_start(app->loop, &app->capability_timer);
+    ev_timer_set(timer, (ev_tstamp)delay / 1000.0, 0.);
+    ev_timer_start(app->loop, timer);
 }
 
 static void queue_capability_report(edge_ws_session *session, bool force) {
@@ -594,19 +615,22 @@ static void network_inventory_changed(void *context) {
 }
 
 static void capability_report_timer(struct ev_loop *loop, struct ev_timer *timer, int events) {
-    (void)loop;
     (void)events;
     edge_ws_app *app = timer->data;
-    if (edge_network_pending())
+    /* Confirmation or rollback schedules a fresh snapshot, not an intermediate one. */
+    if (!capability_pending(app) || edge_network_pending()) {
+        app->capability_retry_sec = 0U;
         return;
-    bool pending = false;
-    for (size_t index = 0; index < app->config->platform_count; ++index)
-        pending |= app->sessions[index].capability_pending;
-    if (!pending)
-        return;
+    }
     iot_edge_v1_CapabilityReport network = iot_edge_v1_CapabilityReport_init_zero;
-    if (!edge_capability_collect_network(&network, app->config->wan_interface))
+    if (!edge_capability_collect_network(&network, app->config->wan_interface)) {
+        const unsigned previous = app->capability_retry_sec;
+        app->capability_retry_sec = !previous ? 1U : previous >= 15U ? 30U : previous * 2U;
+        ev_timer_set(timer, app->capability_retry_sec, 0.);
+        ev_timer_start(loop, timer);
         return;
+    }
+    app->capability_retry_sec = 0U;
     for (size_t index = 0; index < app->config->platform_count; ++index) {
         edge_ws_session *session = &app->sessions[index];
         if (!session->capability_pending || !session->websocket_open || !session->enrolled)
