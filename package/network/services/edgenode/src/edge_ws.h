@@ -83,6 +83,7 @@ typedef struct {
     bool client_active;
     bool websocket_open;
     bool enrolled;
+    bool initial_report_pending;
     bool raw_telemetry;
     bool external_io;
     bool node_io;

@@ -173,6 +173,22 @@ if(EDGENODE_WS_TRANSPORT_TESTS)
         edgenode_nanopb edgenode_gateway_crypto "${LIBEV_LIBRARY}")
     add_test(NAME edge_ws_firmware COMMAND edge_ws_firmware_test)
     set_tests_properties(edge_ws_firmware PROPERTIES TIMEOUT 5)
+    add_executable(edge_ws_heartbeat_test edge_ws_heartbeat_test.c
+        "${EDGENODE_ROOT}/src/edge_protocol.c" "${EDGENODE_ROOT}/src/edge_report.c"
+        "${EDGENODE_ROOT}/src/edge_device_runtime.c" "${EDGENODE_ROOT}/src/edge_acquisition.c"
+        "${EDGENODE_ROOT}/src/edge_modem.c" "${EDGENODE_ROOT}/src/edge_traffic.c"
+        "${EDGENODE_ROOT}/src/edge_vpn.c" "${EDGENODE_ROOT}/src/edge_spool.c"
+        "${EDGENODE_ROOT}/src/edge_outbox.c" "${EDGENODE_ROOT}/src/log.c")
+    target_compile_definitions(edge_ws_heartbeat_test PRIVATE
+        EDGE_LOG_ROOT="./heartbeat-test" EDGE_SPOOL_ROOT="./heartbeat-test")
+    target_include_directories(edge_ws_heartbeat_test PRIVATE
+        "${EDGENODE_ROOT}/src" "${LWS_INCLUDE_DIR}" "${LWS_CONFIG_INCLUDE_DIR}"
+        "${LIBEV_INCLUDE_DIR}" "${VPN_UCI_INCLUDE_DIR}" "${MBEDTLS_INCLUDE_DIR}")
+    target_compile_options(edge_ws_heartbeat_test PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(edge_ws_heartbeat_test PRIVATE -Wl,--gc-sections)
+    target_link_libraries(edge_ws_heartbeat_test PRIVATE edgenode_nanopb edgenode_gateway_crypto "${LIBEV_LIBRARY}")
+    add_test(NAME edge_ws_heartbeat COMMAND edge_ws_heartbeat_test)
+    set_tests_properties(edge_ws_heartbeat PROPERTIES TIMEOUT 5)
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

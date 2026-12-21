@@ -150,7 +150,9 @@ Linux 主机测试在 CMake 配置时增加 `-DEDGENODE_GATEWAY_NETWORK_TESTS=ON
 
 ## 平台连接节流
 
-- 0.3.65 通过 Hello 的 `supports_status_reporting` 声明只定时上报状态和流量，新平台协商周期为 900 秒。
+- 0.3.98 起，每次首次获批或重连收到有效 HelloAck 后立即上报一次 Heartbeat，携带时钟探测 nonce 和可用的流量样本。
+  首次上报遇到发送队列背压时，等队列可写再发；从首次成功入队起按协商周期上报（新平台为 900 秒）。
+  同一会话的重复 HelloAck 不触发额外上报，也不重置周期。能力上报仍独立发送。
   没有应用 Ping 或连接后的应用心跳超时；现有 Heartbeat/HeartbeatAck 字段保留为报告与确认，兼容旧平台。
 - libwebsockets 原生 WS Ping/Pong 在空闲 300 秒后探活，360 秒内没有有效流量则断开。
   首次 Hello 握手仍有截止时间；未声明新能力的旧固件保留服务端原有保活时序。

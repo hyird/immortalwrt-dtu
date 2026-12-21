@@ -81,6 +81,7 @@ class Connection:
         self.ready = False
         self.closed = False
         self.heartbeats = 0
+        self.capability_received = False
         self.output = bytearray()
         self.terminal_opened = False
         self.terminal_closed = False
@@ -115,12 +116,27 @@ class Connection:
                     self.platform.observer(self, envelope)
                 if 20 in envelope:
                     hello = decode(envelope[20])
-                    assert hello[3] == b"0.3.81", hello.get(3)
-                    self.send(21, field(1, self.node) + field(2, self.epoch) +
-                              field(3, 6) + field(4, 1) + field(5, 16384))
-                    self.ready = True
+                    assert re.fullmatch(rb"\d+\.\d+\.\d+", hello[3]), hello.get(3)
+                    # The reconnecting platform must not wait for its 15-minute timer.
+                    interval = 1 if self.platform.tls else 900
+                    ack = (field(1, self.node) + field(2, self.epoch) +
+                           field(3, 6) + field(4, interval) + field(5, 16384))
+                    if not self.platform.tls:
+                        self.send(22, b"")
+                    self.send(21, ack)
+                    if not self.platform.tls:
+                        self.send(21, ack)
                 elif 24 in envelope:
+                    assert envelope[3] == self.node and envelope[5] == self.epoch
+                    assert decode(envelope[24]).get(26), "missing heartbeat nonce"
                     self.heartbeats += 1
+                    if not self.platform.tls:
+                        assert self.heartbeats == 1, "duplicate initial heartbeat"
+                    self.ready = self.capability_received
+                elif 26 in envelope:
+                    assert decode(envelope[26])[3] == b"netifd"
+                    self.capability_received = True
+                    self.ready = self.heartbeats > 0
                 elif 76 in envelope:
                     assert decode(envelope[76])[1] == self.terminal
                     self.terminal_opened = True

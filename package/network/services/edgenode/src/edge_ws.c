@@ -2,6 +2,7 @@
 
 static void queue_capability_report(edge_ws_session *session, bool force);
 static bool send_io_status(edge_ws_session *session);
+static bool send_heartbeat(edge_ws_session *session);
 
 static void invalidate_command_clock(edge_ws_session *session) {
     const bool was_valid = session->command_clock.valid;
@@ -625,6 +626,13 @@ static void capability_transport_writable(void *context) {
     }
 }
 
+static void report_transport_writable(void *context) {
+    edge_ws_session *session = context;
+    capability_transport_writable(session);
+    if (session->initial_report_pending)
+        (void)send_heartbeat(session);
+}
+
 static void handle_log_request(edge_ws_session *session,
                                const iot_edge_v1_Envelope *input) {
     iot_edge_v1_LogRequest request = input->payload.log_request;
@@ -715,6 +723,7 @@ static void schedule_reconnect(edge_ws_session *session) {
     session->enrolled = false;
     session->session_epoch = 0U;
     session->last_report_ms = 0U;
+    session->initial_report_pending = false;
     session->client_active = false;
     session->network_probe_nonce = 0U;
     session->hello_sent_monotonic_ms = 0U;
@@ -1296,7 +1305,7 @@ static void handle_network_config(edge_ws_session *session,
         arm_network_probe(session);
 }
 
-static bool send_status_report(edge_ws_session *session) {
+static bool send_heartbeat(edge_ws_session *session) {
     const uint64_t probe_sent_ms = monotonic_ms();
     const bool mapping_was_valid = session->command_clock.valid;
     uint64_t clock_nonce = 0U;
@@ -1310,10 +1319,8 @@ static bool send_status_report(edge_ws_session *session) {
         edge_acquisition_invalidate_command_clock(session->app->acquisition,
                                                  session->config->id);
     iot_edge_v1_Envelope *envelope = &session->app->envelope;
-    if (!init_envelope(session, envelope)) {
-        invalidate_command_clock(session);
-        return false;
-    }
+    if (!init_envelope(session, envelope))
+        goto failed;
     envelope->which_payload = iot_edge_v1_Envelope_heartbeat_tag;
     iot_edge_v1_Heartbeat *heartbeat = &envelope->payload.heartbeat;
     edge_traffic_sample(&session->app->traffic,
@@ -1344,11 +1351,42 @@ static bool send_status_report(edge_ws_session *session) {
     edge_spool_maintain(&session->spool);
     heartbeat->outbox_records = session->spool.outbox.count;
     heartbeat->outbox_bytes = session->spool.outbox.bytes;
-    if (!send_envelope(session, envelope)) {
-        invalidate_command_clock(session);
-        return false;
-    }
+    if (!send_envelope(session, envelope))
+        goto failed;
     session->last_report_ms = monotonic_ms();
+    if (session->initial_report_pending) {
+        session->initial_report_pending = false;
+        ev_timer_again(session->app->loop, &session->status_report_timer);
+    }
+    return true;
+
+failed:
+    if (session->initial_report_pending) {
+        /* No probe left the node. Keep the HelloAck time mapping and start
+         * a fresh RTT measurement when the transport releases credit. */
+        session->command_clock.pending = false;
+        session->command_clock.pending_nonce = 0U;
+        session->command_clock.pending_sent_monotonic_ms = 0U;
+    } else {
+        invalidate_command_clock(session);
+    }
+    return false;
+}
+
+static void start_status_reports(edge_ws_session *session, unsigned interval, bool immediate) {
+    session->report_interval_sec = (uint16_t)interval;
+    session->initial_report_pending = immediate;
+    ev_timer_stop(session->app->loop, &session->status_report_timer);
+    ev_timer_set(&session->status_report_timer, (ev_tstamp)interval, (ev_tstamp)interval);
+    /* Keep the regular timer as a fallback even if enqueue failed without
+     * outstanding transport credit. HelloAck already handles outbox/rollback. */
+    if (!immediate || !send_heartbeat(session))
+        ev_timer_start(session->app->loop, &session->status_report_timer);
+}
+
+static bool send_status_report(edge_ws_session *session) {
+    if (!send_heartbeat(session))
+        return false;
     send_outbox_window(session);
     (void)report_network_rollback(session->app, NULL);
     return true;
@@ -1429,6 +1467,8 @@ static void dispatch_platform_message(edge_ws_session *session,
             edge_ws_transport_close(&session->transport, 1002, "invalid hello ack");
             return;
         }
+        if (session->enrolled && session->session_epoch == ack->session_epoch)
+            break;
         const uint64_t hello_ack_received_ms = session->last_inbound_ms;
         if (ack->has_database_time_ms && session->hello_sent_monotonic_ms != 0U) {
             const bool was_valid = session->command_clock.valid;
@@ -1462,11 +1502,7 @@ static void dispatch_platform_message(edge_ws_session *session,
         const unsigned heartbeat = ack->heartbeat_interval_sec != 0U
                                        ? ack->heartbeat_interval_sec
                                        : session->app->config->heartbeat_interval_sec;
-        session->report_interval_sec = (uint16_t)heartbeat;
         edge_retry_application_ready(&session->retry, monotonic_ms());
-        ev_timer_stop(session->app->loop, &session->status_report_timer);
-        ev_timer_set(&session->status_report_timer, (ev_tstamp)heartbeat, (ev_tstamp)heartbeat);
-        ev_timer_start(session->app->loop, &session->status_report_timer);
         clear_report_snapshots(session);
         queue_capability_report(session, true);
         (void)send_io_status(session);
@@ -1476,6 +1512,7 @@ static void dispatch_platform_message(edge_ws_session *session,
         (void)report_network_rollback(session->app, NULL);
         for (size_t i = 0; i < session->dtu_status_count; ++i) session->dtu_status_dirty[i] = true;
         send_dtu_status(session);
+        start_status_reports(session, heartbeat, true);
         send_outbox_window(session);
         send_pending_modem_result(session);
         break;
@@ -1636,11 +1673,8 @@ static void dispatch_platform_message(edge_ws_session *session,
     case iot_edge_v1_Envelope_enrollment_pending_tag:
         syslog(LOG_INFO, "platform %s enrollment pending", session->config->name);
         // 待审批是有效应用响应，不应每 30 秒重连。仅发送心跳等待原连接获批。
-        session->report_interval_sec = 300U;
         edge_retry_application_ready(&session->retry, monotonic_ms());
-        ev_timer_stop(session->app->loop, &session->status_report_timer);
-        ev_timer_set(&session->status_report_timer, 300.0, 300.0);
-        ev_timer_start(session->app->loop, &session->status_report_timer);
+        start_status_reports(session, 300U, false);
         break;
     case iot_edge_v1_Envelope_enrollment_rejected_tag:
         syslog(LOG_WARNING, "platform %s enrollment rejected", session->config->name);
@@ -1848,7 +1882,7 @@ static void start_connection(edge_ws_session *session) {
         schedule_reconnect(session);
         return;
     }
-    edge_ws_transport_set_writable_callback(&session->transport, capability_transport_writable);
+    edge_ws_transport_set_writable_callback(&session->transport, report_transport_writable);
     session->client_active = true;
     arm_reconnect_timer(session);
 }
