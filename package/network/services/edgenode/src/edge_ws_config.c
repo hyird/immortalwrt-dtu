@@ -16,9 +16,9 @@ static void send_config_result(edge_ws_session *session, uint64_t revision, bool
     } else {
         out->which_payload = iot_edge_v1_Envelope_config_rejected_tag;
         out->payload.config_rejected.revision = revision;
-        safe_copy(out->payload.config_rejected.code,
+        edge_copy_text(out->payload.config_rejected.code,
                   sizeof(out->payload.config_rejected.code), code);
-        safe_copy(out->payload.config_rejected.message,
+        edge_copy_text(out->payload.config_rejected.message,
                   sizeof(out->payload.config_rejected.message), message);
     }
     edge_ws_send_envelope(session, out);
@@ -50,22 +50,6 @@ size_t edge_ws_build_acquisition_sources(
                                     : &session->runtime_config;
     }
     return count;
-}
-
-edge_acquisition *edge_ws_create_acquisition(edge_ws_app *app) {
-    edge_acquisition *acquisition = edge_acquisition_create(
-        edge_ws_acquisition_telemetry, edge_ws_acquisition_command_result, app);
-    if (acquisition == NULL)
-        return NULL;
-    edge_acquisition_set_sample_callback(acquisition, edge_ws_acquisition_sample);
-    (void)edge_acquisition_set_gateway_enabled(acquisition, app->config->modbus_gateway);
-    edge_acquisition_set_debug_callback(acquisition, edge_ws_acquisition_debug);
-    edge_acquisition_set_dtu_callback(acquisition, edge_ws_acquisition_dtu);
-    edge_acquisition_set_io_callback(acquisition, edge_ws_acquisition_io_capability);
-    edge_acquisition_enable_serial_debug(acquisition, app->config->serial_port,
-                                         app->config->serial_rs485,
-                                         edge_ws_acquisition_serial);
-    return acquisition;
 }
 
 void edge_ws_handle_config(edge_ws_session *session,
@@ -122,7 +106,7 @@ void edge_ws_handle_config(edge_ws_session *session,
     code = "config_runtime_invalid";
     if (!candidate_acquisition ||
         !edge_acquisition_apply_multi(candidate_acquisition, sources, source_count,
-                                      monotonic_ms(), apply_error, sizeof(apply_error)))
+                                      edge_monotonic_ms(), apply_error, sizeof(apply_error)))
         goto rejected;
     if (app->config->modbus_gateway) {
         candidate_gateway = edge_ws_prepare_gateway(

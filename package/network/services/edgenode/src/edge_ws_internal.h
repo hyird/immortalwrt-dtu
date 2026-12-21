@@ -45,75 +45,7 @@
 #define EDGE_LIVENESS_CHECK_INTERVAL_SEC 1.0
 #define EDGE_TERMINAL_ACK_TIMEOUT_MS 15000U
 
-static inline int64_t now_ms(void) {
-    return edge_realtime_ms();
-}
-
-static inline uint64_t monotonic_ms(void) {
-    return edge_monotonic_ms();
-}
-
-static inline bool random_bytes(uint8_t *output, size_t size) {
-    return edge_random_bytes(output, size);
-}
-
-static inline void safe_copy(char *output, size_t capacity, const char *input) {
-    edge_copy_text(output, capacity, input);
-}
-
-static inline edge_ws_session *session_from_reconnect(struct ev_timer *timer) {
-    return (edge_ws_session *)((uint8_t *)timer - offsetof(edge_ws_session, reconnect_timer));
-}
-
-static inline edge_ws_session *session_from_liveness(struct ev_timer *timer) {
-    return (edge_ws_session *)((uint8_t *)timer - offsetof(edge_ws_session, liveness_timer));
-}
-
-static inline edge_ws_session *session_from_status_report(struct ev_timer *timer) {
-    return (edge_ws_session *)((uint8_t *)timer - offsetof(edge_ws_session, status_report_timer));
-}
-
-static inline edge_ws_session *session_from_firmware(struct ev_timer *timer) {
-    return (edge_ws_session *)((uint8_t *)timer - offsetof(edge_ws_session, firmware_timer));
-}
-
-static inline edge_ws_session *session_from_modem(struct ev_timer *timer) {
-    return (edge_ws_session *)((uint8_t *)timer - offsetof(edge_ws_session, modem.timer));
-}
-
-static inline edge_ws_session *session_from_modem_io(struct ev_io *watcher) {
-    return (edge_ws_session *)((uint8_t *)watcher - offsetof(edge_ws_session, modem.io));
-}
-
-static inline edge_ws_session *session_from_modem_child(struct ev_child *watcher) {
-    return (edge_ws_session *)((uint8_t *)watcher - offsetof(edge_ws_session, modem.child));
-}
-
-static inline edge_ws_session *session_from_network(struct ev_timer *timer) {
-    return (edge_ws_session *)((uint8_t *)timer - offsetof(edge_ws_session, network_probe.timer));
-}
-
-static inline edge_ws_session *session_from_terminal_io(struct ev_io *watcher) {
-    return (edge_ws_session *)((uint8_t *)watcher - offsetof(edge_ws_session, terminal.io));
-}
-
-static inline edge_ws_session *session_from_terminal(struct ev_timer *timer) {
-    return (edge_ws_session *)((uint8_t *)timer - offsetof(edge_ws_session, terminal.timer));
-}
-
-static inline edge_ws_app *app_from_acquisition(struct ev_timer *timer) {
-    return (edge_ws_app *)((uint8_t *)timer - offsetof(edge_ws_app, acquisition_timer));
-}
-
-static inline edge_ws_app *app_from_status(struct ev_timer *timer) {
-    return (edge_ws_app *)((uint8_t *)timer - offsetof(edge_ws_app, status_timer));
-}
-
-static inline edge_ws_app *app_from_acquisition_io(struct ev_io *watcher) {
-    return (edge_ws_app *)((uint8_t *)watcher - offsetof(edge_ws_app, acquisition_io));
-}
-
-/* Core session/envelope/acquisition-callback hooks (edge_ws.c) */
+/* Session lifecycle and wire I/O */
 edge_ws_session *edge_ws_session_for_platform(edge_ws_app *app,
                                               const uint8_t platform_id[16]);
 void edge_ws_log_uuid_task(const edge_ws_session *session, const char *type,
@@ -123,29 +55,54 @@ bool edge_ws_init_envelope(edge_ws_session *session,
                            iot_edge_v1_Envelope *envelope);
 bool edge_ws_send_envelope(edge_ws_session *session,
                            iot_edge_v1_Envelope *envelope);
-void edge_ws_sync_acquisition_io(edge_ws_app *app);
-void edge_ws_close_serial_debug(edge_ws_session *session, const char *reason);
+void edge_ws_receive(void *user, void *data, size_t size, bool binary);
+
+/* Enrollment, heartbeat and clock mapping */
+void edge_ws_heartbeat_init(edge_ws_session *session);
+bool edge_ws_send_hello(edge_ws_session *session);
+void edge_ws_handle_hello_ack(edge_ws_session *session, const iot_edge_v1_HelloAck *ack);
+void edge_ws_handle_heartbeat_ack(edge_ws_session *session, const iot_edge_v1_HeartbeatAck *ack);
+void edge_ws_invalidate_command_clock(edge_ws_session *session);
+void edge_ws_start_status_reports(edge_ws_session *session, unsigned interval, bool immediate);
+bool edge_ws_send_status_report(edge_ws_session *session);
+void edge_ws_report_transport_writable(void *context);
+
+/* Report snapshots and scheduling */
+void edge_ws_reports_init(edge_ws_app *app);
+void edge_ws_initial_reports(edge_ws_session *session);
+void edge_ws_clear_report_snapshots(edge_ws_session *session);
+void edge_ws_network_inventory_changed(void *context);
+void edge_ws_capability_transport_writable(edge_ws_session *session);
+void edge_ws_send_dtu_status(edge_ws_session *session);
 void edge_ws_queue_capability_report(edge_ws_session *session, bool force);
 bool edge_ws_send_device_status(edge_ws_session *session, bool force);
-bool edge_ws_acquisition_telemetry(void *context, const uint8_t platform_id[16],
-                                   const iot_edge_v1_TelemetryRecord *record);
-bool edge_ws_acquisition_command_result(void *context, const uint8_t platform_id[16],
-                                        const iot_edge_v1_CommandResult *result);
-void edge_ws_acquisition_debug(void *context, const uint8_t platform_id[16],
-                               const iot_edge_v1_RawPacket *packet);
 void edge_ws_acquisition_dtu(void *context, const uint8_t platform_id[16],
                              const iot_edge_v1_DtuStatus *status);
 void edge_ws_acquisition_io_capability(void *context,
                                        const edge_external_io_snapshot *snapshot);
-void edge_ws_acquisition_serial(void *context, const uint8_t platform_id[16],
-                                const iot_edge_v1_SerialDebugEvent *event);
+
+/* Acquisition bridge and per-platform outbox */
+void edge_ws_acquisition_init(edge_ws_app *app);
+edge_acquisition *edge_ws_create_acquisition(edge_ws_app *app);
+void edge_ws_sync_acquisition_io(edge_ws_app *app);
+void edge_ws_close_serial_debug(edge_ws_session *session, const char *reason);
+void edge_ws_send_outbox_window(edge_ws_session *session);
+void edge_ws_handle_device_command(edge_ws_session *session, const iot_edge_v1_CommandRequest *request);
+void edge_ws_handle_serial_debug(edge_ws_session *session, const iot_edge_v1_SerialDebugRequest *request);
+
+/* Firmware transfer and status delivery */
+void edge_ws_firmware_init(edge_ws_session *session);
+void edge_ws_firmware_resume(edge_ws_session *session);
+void edge_ws_firmware_traffic_ack(edge_ws_session *session);
+void edge_ws_handle_firmware_update(edge_ws_session *session,
+                                    const iot_edge_v1_FirmwareUpdateRequest *request);
+void edge_ws_handle_firmware_chunk(edge_ws_session *session, const iot_edge_v1_FirmwareChunk *chunk);
 
 /* Config & acquisition staging/swap (edge_ws_config.c) */
 size_t edge_ws_build_acquisition_sources(
     edge_ws_app *app, const edge_ws_session *replacement_session,
     const edge_runtime_config *replacement_config,
     edge_acquisition_source sources[EDGE_MAX_PLATFORMS]);
-edge_acquisition *edge_ws_create_acquisition(edge_ws_app *app);
 void edge_ws_handle_config(edge_ws_session *session,
                            iot_edge_v1_Envelope *envelope);
 
@@ -170,9 +127,8 @@ void edge_ws_handle_gateway_request(edge_ws_session *session,
 void edge_ws_handle_modem_control(edge_ws_session *session,
                                   const iot_edge_v1_ModemControlRequest *request);
 void edge_ws_send_pending_modem_result(edge_ws_session *session);
-void edge_ws_modem_io(struct ev_loop *loop, struct ev_io *watcher, int events);
-void edge_ws_modem_child(struct ev_loop *loop, struct ev_child *watcher, int events);
-void edge_ws_modem_timer(struct ev_loop *loop, struct ev_timer *timer, int events);
+void edge_ws_modem_init(edge_ws_session *session);
+void edge_ws_modem_stop(edge_ws_session *session);
 
 /* VPN worker integration (edge_ws_vpn.c) */
 void edge_ws_vpn_start(edge_ws_app *app);
@@ -185,13 +141,9 @@ void edge_ws_vpn_completed(edge_ws_session *session,
                            bool applied, const char *error);
 void edge_ws_vpn_capability_ready(edge_ws_session *session);
 
-/* Network config worker & rollback reporting (edge_ws.c + edge_ws_network.c) */
-void edge_ws_send_network_result(edge_ws_session *session,
-                                 const uint8_t request_id[16], bool success,
-                                 bool rolled_back, const char *message);
-void edge_ws_broadcast_network_result(edge_ws_app *app,
-                                      const uint8_t request_id[16], bool success,
-                                      bool rolled_back, const char *message);
+/* Network config worker, probe and rollback */
+void edge_ws_network_probe_init(edge_ws_session *session);
+void edge_ws_network_pong(edge_ws_session *session, uint64_t nonce);
 void edge_ws_arm_network_probe(edge_ws_session *session);
 bool edge_ws_report_network_rollback(edge_ws_app *app, const uint8_t *expected_id);
 void edge_ws_handle_network_config(edge_ws_session *session,
@@ -199,6 +151,7 @@ void edge_ws_handle_network_config(edge_ws_session *session,
 void edge_ws_network_stop(edge_ws_app *app);
 
 /* Web terminal integration (edge_ws_terminal.c) */
+void edge_ws_terminal_init(edge_ws_session *session);
 void edge_ws_reset_terminal_flow(edge_ws_session *session);
 void edge_ws_handle_terminal_open(edge_ws_session *session,
                                   const iot_edge_v1_TerminalOpen *request);
@@ -210,7 +163,3 @@ void edge_ws_handle_terminal_resize(edge_ws_session *session,
                                     const iot_edge_v1_TerminalResize *resize);
 void edge_ws_handle_terminal_close(edge_ws_session *session,
                                    const iot_edge_v1_TerminalClose *close_msg);
-void edge_ws_terminal_io(struct ev_loop *loop, struct ev_io *watcher,
-                         int events);
-void edge_ws_terminal_timer(struct ev_loop *loop, struct ev_timer *timer,
-                            int events);

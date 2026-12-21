@@ -387,27 +387,6 @@ static bool decode_scalar(const iot_edge_v1_ConfigItem *item, const uint8_t *raw
     return false;
 }
 
-/* Share the decoded value with debug before history policy or outbox work. */
-void edge_acq_publish_debug_value(edge_acquisition_device *device, const uint8_t packet_id[16],
-                         const iot_edge_v1_TelemetryValue *value) {
-    if (!automatic_debug_enabled(device) ||
-        (!device->endpoint->debug_enabled && !device->config->debug_enabled) || !device->owner->debug)
-        return;
-    iot_edge_v1_RawPacket packet = iot_edge_v1_RawPacket_init_zero;
-    packet.debug = true;
-    packet.packet_id.size = packet.endpoint_id.size = packet.device_id.size = packet.acquisition_id.size = 16;
-    memcpy(packet.packet_id.bytes, packet_id, 16);
-    memcpy(packet.endpoint_id.bytes, device->endpoint->endpoint_id.bytes, 16);
-    memcpy(packet.device_id.bytes, device->config->device_id.bytes, 16);
-    memcpy(packet.acquisition_id.bytes, device->acquisition_id, 16);
-    copy_text(packet.direction, sizeof(packet.direction), "RX");
-    copy_text(packet.status, sizeof(packet.status), "received");
-    packet.observed_at_ms = current_ms();
-    packet.has_parsed_value = true;
-    packet.parsed_value = *value;
-    device->owner->debug(device->owner->callback_context, device->platform_id, &packet);
-}
-
 void edge_acq_fill_point_value(edge_acquisition_device *device, edge_acquisition_point *point, const uint8_t *raw, size_t size,
                       edge_acquisition_response *response) {
     if (response != NULL)
@@ -422,25 +401,25 @@ void edge_acq_fill_point_value(edge_acquisition_device *device, edge_acquisition
     point->value = (iot_edge_v1_TelemetryValue)iot_edge_v1_TelemetryValue_init_zero;
     if (point->item->which_item == iot_edge_v1_ConfigItem_modbus_register_tag) {
         const iot_edge_v1_ModbusRegisterConfig *config = &point->item->item.modbus_register;
-        copy_text(point->value.element_id, sizeof(point->value.element_id), config->element_id);
-        copy_text(point->value.name, sizeof(point->value.name), config->name);
-        copy_text(point->value.unit, sizeof(point->value.unit), config->unit);
+        edge_copy_text(point->value.element_id, sizeof(point->value.element_id), config->element_id);
+        edge_copy_text(point->value.name, sizeof(point->value.name), config->name);
+        edge_copy_text(point->value.unit, sizeof(point->value.unit), config->unit);
     } else if (point->item->which_item == iot_edge_v1_ConfigItem_industrial_point_tag) {
         const iot_edge_v1_IndustrialPointConfig *config = &point->item->item.industrial_point;
-        copy_text(point->value.element_id, sizeof(point->value.element_id), config->element_id);
-        copy_text(point->value.name, sizeof(point->value.name), config->name);
-        copy_text(point->value.unit, sizeof(point->value.unit), config->unit);
+        edge_copy_text(point->value.element_id, sizeof(point->value.element_id), config->element_id);
+        edge_copy_text(point->value.name, sizeof(point->value.name), config->name);
+        edge_copy_text(point->value.unit, sizeof(point->value.unit), config->unit);
     } else {
         const iot_edge_v1_S7AreaConfig *config = &point->item->item.s7_area;
-        copy_text(point->value.element_id, sizeof(point->value.element_id), config->element_id);
-        copy_text(point->value.name, sizeof(point->value.name), config->name);
-        copy_text(point->value.unit, sizeof(point->value.unit), config->unit);
+        edge_copy_text(point->value.element_id, sizeof(point->value.element_id), config->element_id);
+        edge_copy_text(point->value.name, sizeof(point->value.name), config->name);
+        edge_copy_text(point->value.unit, sizeof(point->value.unit), config->unit);
     }
     point->value.has_value = decode_scalar(point->item, raw, size, &point->value.value);
     /* Raw telemetry validity depends on the exchange, not the optional local decoder. */
     point->valid = device->raw_telemetry && device->acquisition_active && device->runtime.write_count == 0
         ? response != NULL : point->value.has_value;
-    edge_acq_publish_gateway_value(device, &point->value, response ? response->observed_at_ms : current_ms());
+    edge_acq_publish_gateway_value(device, &point->value, response ? response->observed_at_ms : edge_realtime_ms());
     if (point->value.has_value && response) edge_acq_publish_debug_value(device, response->packet_id, &point->value);
 }
 
@@ -823,14 +802,14 @@ static void update_derived_samples(edge_acquisition_device *device) {
     }
     size_t count = 0;
     for (size_t i = 0; i < device->point_count; ++i) if (device->points[i].valid) values[count++] = device->points[i].value;
-    const int64_t now = current_ms();
+    const int64_t now = edge_realtime_ms();
     (void)edge_acq_update_derived(device, values, count, now);
     free(values);
 }
 
 edge_io_result edge_acq_device_read(void *context, edge_device_sample *sample) {
     edge_acquisition_device *device = context;
-    record_id((uint64_t)current_ms(), device->acquisition_id);
+    record_id((uint64_t)edge_realtime_ms(), device->acquisition_id);
     device->acquisition_active = true;
     edge_acq_debug_acquisition_state(device, "running");
     for (size_t index = 0; index < device->point_count; ++index) device->points[index].valid = false;
@@ -850,8 +829,8 @@ edge_io_result edge_acq_device_read(void *context, edge_device_sample *sample) {
             ? point->item->item.modbus_register.element_id
             : point->item->which_item == iot_edge_v1_ConfigItem_industrial_point_tag
                 ? point->item->item.industrial_point.element_id : point->item->item.s7_area.element_id;
-        copy_text(invalid.element_id, sizeof(invalid.element_id), element);
-        edge_acq_publish_gateway_value(device, &invalid, current_ms());
+        edge_copy_text(invalid.element_id, sizeof(invalid.element_id), element);
+        edge_acq_publish_gateway_value(device, &invalid, edge_realtime_ms());
     }
     edge_acq_finish_debug_acquisition(device, result);
     device->acquisition_active = false;
@@ -897,29 +876,29 @@ bool edge_acq_build_write_command(edge_acquisition *acquisition,
     if (acquisition == NULL || platform_id == NULL || request == NULL ||
         request->command_id.size != 16U ||
         request->device_id.size != 16U || request->values_count != 1U) {
-        set_error(error, error_size, "edge command requires one device and one value");
+        edge_set_error(error, error_size, "edge command requires one device and one value");
         return false;
     }
     edge_acquisition_device *device =
         edge_acq_find_device(acquisition, platform_id, request->device_id.bytes);
     if (device == NULL) {
-        set_error(error, error_size, "edge device is not active in this platform config");
+        edge_set_error(error, error_size, "edge device is not active in this platform config");
         return false;
     }
     const iot_edge_v1_CommandValue *value = &request->values[0];
     edge_acquisition_point *point = edge_acq_find_point(device, value->element_id);
     if (point == NULL || !writable_point(point)) {
-        set_error(error, error_size, "command element is missing or not writable");
+        edge_set_error(error, error_size, "command element is missing or not writable");
         return false;
     }
     if (!value->has_expected ||
         value->expected.which_value != iot_edge_v1_ScalarValue_string_value_tag) {
-        set_error(error, error_size, "command value must be a string scalar");
+        edge_set_error(error, error_size, "command value must be a string scalar");
         return false;
     }
     edge_write_command command = {0};
     memcpy(command.command_id, request->command_id.bytes, 16U);
-    copy_text(command.element_id, sizeof(command.element_id), value->element_id);
+    edge_copy_text(command.element_id, sizeof(command.element_id), value->element_id);
     command.fast_read_duration_sec = request->fast_read_duration_sec != 0U
                                          ? request->fast_read_duration_sec
                                          : device->config->command_fast_read_duration_sec;
@@ -931,14 +910,14 @@ bool edge_acq_build_write_command(edge_acquisition *acquisition,
     command.command_clock_generation = command_clock_generation;
     if (command.fast_read_duration_sec > 3600U ||
         command.fast_read_interval_sec > 3600U) {
-        set_error(error, error_size, "command fast-read policy is invalid");
+        edge_set_error(error, error_size, "command fast-read policy is invalid");
         return false;
     }
     if (command.fast_read_duration_sec != 0U && command.fast_read_interval_sec == 0U)
         command.fast_read_interval_sec = 1U;
     if (!encode_scalar(point->item, value->expected.value.string_value,
                        command.value, sizeof(command.value), &command.value_size)) {
-        set_error(error, error_size, "command value cannot be encoded for the configured type");
+        edge_set_error(error, error_size, "command value cannot be encoded for the configured type");
         return false;
     }
     *output_device = device;

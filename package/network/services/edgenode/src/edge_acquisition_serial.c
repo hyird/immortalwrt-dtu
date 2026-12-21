@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "edge_acquisition_internal.h"
+#include "edge_serial.h"
 
 bool edge_acq_serial_paused(const edge_acquisition_device *device) {
     if (device->endpoint->transport != iot_edge_v1_Transport_TRANSPORT_SERIAL) return false;
@@ -25,13 +26,13 @@ static void serial_emit(edge_acquisition *acquisition, edge_serial_session *sess
     event->request_sequence = request;
     event->sequence = ++session->event_sequence;
     event->manual = session->manual;
-    event->occurred_at_ms = current_ms();
+    event->occurred_at_ms = edge_realtime_ms();
     event->dropped_bytes = session->dropped_bytes;
     event->has_settings = true;
     event->settings = session->settings;
-    copy_text(event->kind, sizeof(event->kind), kind);
-    copy_text(event->direction, sizeof(event->direction), direction);
-    copy_text(event->message, sizeof(event->message), reason);
+    edge_copy_text(event->kind, sizeof(event->kind), kind);
+    edge_copy_text(event->direction, sizeof(event->direction), direction);
+    edge_copy_text(event->message, sizeof(event->message), reason);
     edge_protocol_set_bytes(&event->data, sizeof(event->data.bytes), bytes, size);
     const size_t wire_size = acquisition_message_size(message->payload_size);
     if (send(acquisition->worker_fd, message, wire_size, MSG_DONTWAIT | MSG_NOSIGNAL) != (ssize_t)wire_size)
@@ -74,12 +75,6 @@ static bool serial_configured(edge_acquisition *acquisition, edge_serial_session
         }
     }
     return false;
-}
-
-static bool serial_settings_valid(const iot_edge_v1_SerialSettings *settings) {
-    return baud_rate(settings->baud_rate) != 0 && settings->data_bits >= 5 &&
-        settings->data_bits <= 8 && (settings->stop_bits == 1 || settings->stop_bits == 2) &&
-        (!strcmp(settings->parity, "none") || !strcmp(settings->parity, "even") || !strcmp(settings->parity, "odd"));
 }
 
 void edge_acq_serial_control(edge_acquisition *acquisition, const uint8_t platform_id[16],
@@ -129,7 +124,7 @@ void edge_acq_serial_control(edge_acquisition *acquisition, const uint8_t platfo
         session->settings.data_bits = 8;
         session->settings.stop_bits = 1;
         session->settings.rs485 = acquisition->serial_rs485;
-        copy_text(session->settings.parity, sizeof(session->settings.parity), "none");
+        edge_copy_text(session->settings.parity, sizeof(session->settings.parity), "none");
         (void)serial_configured(acquisition, session, true);
     } else if (!session || memcmp(session->id, request->session_id.bytes, 16)) {
         if (strcmp(request->action, "close")) {
@@ -145,7 +140,7 @@ void edge_acq_serial_control(edge_acquisition *acquisition, const uint8_t platfo
     if (!strcmp(request->action, "close")) {
         serial_release(acquisition, session, request->request_sequence, "serial debug closed"); return;
     }
-    session->expires_ms = monotonic_milliseconds() + 60000;
+    session->expires_ms = edge_monotonic_ms() + 60000;
     if (!strcmp(request->action, "keepalive")) {
         serial_emit(acquisition, session, request->request_sequence, "state", "", NULL, 0, ""); return;
     }
@@ -154,7 +149,7 @@ void edge_acq_serial_control(edge_acquisition *acquisition, const uint8_t platfo
     }
     if (!strcmp(request->action, "manual")) {
         if (!request->has_settings || strcmp(request->settings.channel, session->settings.channel) ||
-            !serial_settings_valid(&request->settings)) {
+            !edge_serial_settings_valid(&request->settings)) {
             serial_emit(acquisition, session, request->request_sequence, "error", "", NULL, 0, "invalid serial settings"); return;
         }
         for (size_t i = 0; i < 4; ++i)
@@ -206,7 +201,7 @@ void edge_acq_serial_control(edge_acquisition *acquisition, const uint8_t platfo
         session->pending_size = request->data.size;
         session->pending_offset = 0;
         session->pending_request = request->request_sequence;
-        session->pending_deadline = monotonic_milliseconds() + 10000;
+        session->pending_deadline = edge_monotonic_ms() + 10000;
         return;
     } else if (strcmp(request->action, "open")) {
         serial_emit(acquisition, session, request->request_sequence, "error", "", NULL, 0, "unknown serial action"); return;
@@ -266,7 +261,7 @@ void edge_acq_serial_tick(edge_acquisition *acquisition, uint64_t now) {
 void edge_acquisition_enable_serial_debug(edge_acquisition *acquisition, const char *path,
                                           bool rs485, edge_acquisition_serial_callback callback) {
     if (!acquisition) return;
-    copy_text(acquisition->serial_path, sizeof(acquisition->serial_path), path);
+    edge_copy_text(acquisition->serial_path, sizeof(acquisition->serial_path), path);
     acquisition->serial_rs485 = rs485;
     acquisition->serial_callback = callback;
     for (size_t i = 0; i < 4; ++i) acquisition->serial_sessions[i].fd = -1;

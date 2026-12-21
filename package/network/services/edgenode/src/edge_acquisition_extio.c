@@ -61,7 +61,7 @@ typedef struct {
 
 static bool external_io_write_permitted(void *context) {
     const external_io_write_guard *guard = context;
-    const uint64_t now = monotonic_milliseconds();
+    const uint64_t now = edge_monotonic_ms();
     return (!guard->node_channel || node_io_channel_unbound(guard->acquisition, guard->node_channel)) && now && now < guard->deadline && now < guard->mapping_valid_until &&
         command_clock_generation_is_current(guard->acquisition, guard->platform_id, guard->generation);
 }
@@ -84,7 +84,7 @@ bool edge_acq_external_io_command(edge_acquisition *acquisition, const edge_acqu
     if (!edge_device_runtime_claim_command_id(commands, request->command_id.bytes)) { free(result); return false; }
     result->command_id.size = 16U;
     memcpy(result->command_id.bytes, request->command_id.bytes, 16U);
-    if (node_command) copy_text(result->node_io_channel, sizeof(result->node_io_channel), request->node_io_channel);
+    if (node_command) edge_copy_text(result->node_io_channel, sizeof(result->node_io_channel), request->node_io_channel);
     else {
         result->device_id.size = 16U;
         memcpy(result->device_id.bytes, request->device_id.bytes, 16U);
@@ -96,14 +96,14 @@ bool edge_acq_external_io_command(edge_acquisition *acquisition, const edge_acqu
     result->state = success ? iot_edge_v1_CommandState_COMMAND_STATE_SUCCEEDED :
         started ? iot_edge_v1_CommandState_COMMAND_STATE_FAILED : iot_edge_v1_CommandState_COMMAND_STATE_REJECTED;
     result->write_ack_missing = started && !success;
-    result->completed_at_ms = current_ms();
-    copy_text(result->message, sizeof(result->message), success ? "external IO output readback confirmed" :
+    result->completed_at_ms = edge_realtime_ms();
+    edge_copy_text(result->message, sizeof(result->message), success ? "external IO output readback confirmed" :
               started ? "external IO write result is uncertain" : "external IO write was not started");
     if (success) {
         result->actual_values_count = 1U;
         iot_edge_v1_TelemetryValue *value = &result->actual_values[0];
-        copy_text(value->element_id, sizeof(value->element_id), node_command ? channel : point->point_id);
-        copy_text(value->name, sizeof(value->name), node_command ? channel : point->name);
+        edge_copy_text(value->element_id, sizeof(value->element_id), node_command ? channel : point->point_id);
+        edge_copy_text(value->name, sizeof(value->name), node_command ? channel : point->name);
         value->has_value = true;
         value->value.kind = iot_edge_v1_ValueKind_VALUE_BOOL;
         value->value.which_value = iot_edge_v1_ScalarValue_bool_value_tag;
@@ -179,9 +179,9 @@ static bool prepare_external_io(edge_acquisition_device *device, const edge_exte
     for (size_t i = 0; i < extio->count; ++i) {
         const iot_edge_v1_ExternalIoPointConfig *point = extio->points[i];
         iot_edge_v1_TelemetryValue *value = &values[i];
-        copy_text(value->element_id, sizeof(value->element_id), point->point_id);
-        copy_text(value->name, sizeof(value->name), point->name);
-        copy_text(value->unit, sizeof(value->unit), point->unit);
+        edge_copy_text(value->element_id, sizeof(value->element_id), point->point_id);
+        edge_copy_text(value->name, sizeof(value->name), point->name);
+        edge_copy_text(value->unit, sizeof(value->unit), point->unit);
         value->hidden = point->hidden;
         for (size_t j = 0; j < snapshot->count; ++j) {
             const edge_external_io_channel *channel = &snapshot->channels[j];
@@ -201,25 +201,25 @@ static bool prepare_external_io(edge_acquisition_device *device, const edge_exte
         }
     }
     for (size_t i = 0; i < extio->count; ++i)
-        edge_acq_publish_gateway_value(device, &values[i], current_ms());
-    (void)edge_acq_update_derived(device, values, extio->count, current_ms());
+        edge_acq_publish_gateway_value(device, &values[i], edge_realtime_ms());
+    (void)edge_acq_update_derived(device, values, extio->count, edge_realtime_ms());
     const uint64_t interval = device->config->io_interval_ms ? device->config->io_interval_ms : (uint64_t)device->config->report_interval_sec * 1000U;
     extio->next_ms = now + interval;
     if (!any_available && extio->unavailable) return true;
     extio->unavailable = !any_available;
     iot_edge_v1_TelemetryRecord record = iot_edge_v1_TelemetryRecord_init_zero;
     record.record_id.size = record.device_id.size = record.endpoint_id.size = record.model_id.size = 16U;
-    record_id((uint64_t)current_ms(), record.record_id.bytes);
+    record_id((uint64_t)edge_realtime_ms(), record.record_id.bytes);
     memcpy(record.device_id.bytes, device->config->device_id.bytes, 16U);
     memcpy(record.endpoint_id.bytes, device->config->endpoint_id.bytes, 16U);
     memcpy(record.model_id.bytes, extio->points[0]->model_id.bytes, 16U);
     record.protocol = iot_edge_v1_Protocol_PROTOCOL_EXTERNAL_IO;
     record.configuration_sha256.size = 32U;
     memcpy(record.configuration_sha256.bytes, device->configuration_digest, 32U);
-    record.observed_at_ms = current_ms();
+    record.observed_at_ms = edge_realtime_ms();
     record.values = values;
     record.values_count = (pb_size_t)extio->count;
-    copy_text(record.direction, sizeof(record.direction), "UP");
+    edge_copy_text(record.direction, sizeof(record.direction), "UP");
     size_t size = 0;
     if (!pb_get_encoded_size(&size, iot_edge_v1_TelemetryRecord_fields, &record) || size > 14000U) return false;
     uint8_t *wire = malloc(size);
@@ -311,11 +311,11 @@ bool edge_acquisition_prepare_io_swap(edge_acquisition *acquisition) {
     /* A gateway completion callback can submit another write while draining. */
     acquisition->io_quiesce_requested = true;
     /* Allow the current bounded I/O exchange and one outbox retry to finish. */
-    const uint64_t deadline = monotonic_milliseconds() + EDGE_IO_TIMEOUT_MS + 1200U;
-    while (monotonic_milliseconds() < deadline) {
+    const uint64_t deadline = edge_monotonic_ms() + EDGE_IO_TIMEOUT_MS + 1200U;
+    while (edge_monotonic_ms() < deadline) {
         struct pollfd event = {.fd = acquisition->worker_fd, .events = POLLIN};
         (void)poll(&event, 1U, 10);
-        edge_acq_drain_worker(acquisition, monotonic_milliseconds());
+        edge_acq_drain_worker(acquisition, edge_monotonic_ms());
         if (acquisition->io_quiesced_ack) return true;
         if (acquisition->worker_fd < 0) break;
     }

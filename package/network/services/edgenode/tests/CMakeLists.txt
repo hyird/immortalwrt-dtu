@@ -100,9 +100,18 @@ if(EDGENODE_WS_TRANSPORT_TESTS)
     # firmware application broken while isolated transport fixtures still pass.
     add_library(edge_ws_application_compile OBJECT
         "${EDGENODE_ROOT}/src/edge_ws.c" "${EDGENODE_ROOT}/src/main.c"
+        "${EDGENODE_ROOT}/src/edge_ws_acquisition.c"
         "${EDGENODE_ROOT}/src/edge_ws_config.c"
+        "${EDGENODE_ROOT}/src/edge_ws_dispatch.c"
+        "${EDGENODE_ROOT}/src/edge_ws_firmware.c"
+        "${EDGENODE_ROOT}/src/edge_ws_gateway.c"
+        "${EDGENODE_ROOT}/src/edge_ws_heartbeat.c"
+        "${EDGENODE_ROOT}/src/edge_ws_modem.c"
         "${EDGENODE_ROOT}/src/edge_ws_network.c"
-        "${EDGENODE_ROOT}/src/edge_ws_vpn.c" "${EDGENODE_ROOT}/src/edge_vpn.c")
+        "${EDGENODE_ROOT}/src/edge_ws_report.c"
+        "${EDGENODE_ROOT}/src/edge_ws_terminal.c"
+        "${EDGENODE_ROOT}/src/edge_ws_vpn.c"
+        "${EDGENODE_ROOT}/src/edge_vpn.c")
     target_include_directories(edge_ws_application_compile PRIVATE
         "${EDGENODE_ROOT}/src" "${LWS_INCLUDE_DIR}" "${LWS_CONFIG_INCLUDE_DIR}"
         "${LIBEV_INCLUDE_DIR}" "${MBEDTLS_INCLUDE_DIR}" "${VPN_UCI_INCLUDE_DIR}")
@@ -151,6 +160,7 @@ if(EDGENODE_WS_TRANSPORT_TESTS)
     add_test(NAME edge_ws_vpn COMMAND edge_ws_vpn_test)
     set_tests_properties(edge_ws_vpn PROPERTIES TIMEOUT 15)
     add_executable(edge_ws_vpn_report_test edge_ws_vpn_report_test.c
+        "${EDGENODE_ROOT}/src/edge_ws.c"
         "${EDGENODE_ROOT}/src/edge_protocol.c" "${EDGENODE_ROOT}/src/edge_report.c"
         "${EDGENODE_ROOT}/src/edge_config.c" "${EDGENODE_ROOT}/src/edge_ws_network.c")
     target_include_directories(edge_ws_vpn_report_test PRIVATE
@@ -162,6 +172,8 @@ if(EDGENODE_WS_TRANSPORT_TESTS)
     add_test(NAME edge_ws_vpn_report COMMAND edge_ws_vpn_report_test)
     set_tests_properties(edge_ws_vpn_report PROPERTIES TIMEOUT 5)
     add_executable(edge_ws_firmware_test edge_ws_firmware_test.c
+        "${EDGENODE_ROOT}/src/edge_ws.c"
+        "${EDGENODE_ROOT}/src/edge_ws_firmware.c"
         "${EDGENODE_ROOT}/src/edge_config.c" "${EDGENODE_ROOT}/src/edge_protocol.c"
         "${EDGENODE_ROOT}/src/edge_firmware.c" "${EDGENODE_ROOT}/src/edge_firmware_stream.c"
         "${EDGENODE_ROOT}/src/edge_process.c"
@@ -177,6 +189,9 @@ if(EDGENODE_WS_TRANSPORT_TESTS)
     add_test(NAME edge_ws_firmware COMMAND edge_ws_firmware_test)
     set_tests_properties(edge_ws_firmware PROPERTIES TIMEOUT 5)
     add_executable(edge_ws_heartbeat_test edge_ws_heartbeat_test.c
+        "${EDGENODE_ROOT}/src/edge_ws.c"
+        "${EDGENODE_ROOT}/src/edge_ws_heartbeat.c"
+        "${EDGENODE_ROOT}/src/edge_ws_report.c"
         "${EDGENODE_ROOT}/src/edge_protocol.c" "${EDGENODE_ROOT}/src/edge_report.c"
         "${EDGENODE_ROOT}/src/edge_device_runtime.c" "${EDGENODE_ROOT}/src/edge_acquisition.c"
         "${EDGENODE_ROOT}/src/edge_modem.c" "${EDGENODE_ROOT}/src/edge_traffic.c"
@@ -428,6 +443,9 @@ if(UNIX)
         edge_external_io_stub.c
         "${EDGENODE_ROOT}/src/edge_sl651.c"
         "${EDGENODE_ROOT}/src/edge_acquisition.c"
+        "${EDGENODE_ROOT}/src/edge_acquisition_config.c"
+        "${EDGENODE_ROOT}/src/edge_acquisition_report.c"
+        "${EDGENODE_ROOT}/src/edge_acquisition_debug.c"
         "${EDGENODE_ROOT}/src/edge_acquisition_transport.c"
         "${EDGENODE_ROOT}/src/edge_acquisition_codec.c"
         "${EDGENODE_ROOT}/src/edge_acquisition_sl651.c"
@@ -463,11 +481,9 @@ if(UNIX)
         find_path(GATEWAY_LWS_CONFIG_INCLUDE_DIR lws_config.h REQUIRED)
         add_executable(edge_modbus_gateway_write_test edge_modbus_gateway_write_test.c
             ${EDGENODE_ACQUISITION_TEST_SOURCES}
+            "${EDGENODE_ROOT}/src/edge_ws.c"
             "${EDGENODE_ROOT}/src/edge_ws_config.c"
             "${EDGENODE_ROOT}/src/edge_ws_gateway.c"
-            "${EDGENODE_ROOT}/src/edge_ws_modem.c"
-            "${EDGENODE_ROOT}/src/edge_ws_network.c"
-            "${EDGENODE_ROOT}/src/edge_ws_terminal.c"
             "${EDGENODE_ROOT}/src/edge_modbus_gateway.c"
             "${EDGENODE_ROOT}/src/edge_modbus_gateway_transport.c")
         target_compile_options(edge_modbus_gateway_write_test PRIVATE

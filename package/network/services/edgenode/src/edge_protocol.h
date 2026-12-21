@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "edge.pb.h"
 
@@ -25,6 +26,13 @@ edge_config_replay edge_protocol_config_replay(const iot_edge_v1_Envelope *envel
 bool edge_protocol_telemetry_slice(const iot_edge_v1_TelemetryRecord *record,
     size_t value_offset, size_t raw_offset, size_t byte_limit,
     iot_edge_v1_TelemetryRecord *part);
+
+/* Nanopb generates distinct field types with the same size/bytes layout. */
+static inline bool edge_protocol_same_id(const void *field, const uint8_t id[16]) {
+    pb_size_t size;
+    memcpy(&size, field, sizeof(size));
+    return size == 16U && memcmp((const uint8_t *)field + sizeof(size), id, 16U) == 0;
+}
 
 /* Live enqueue, restart recovery and tmpfs eviction must agree. */
 static inline bool edge_protocol_outbox_priority(const iot_edge_v1_Envelope *envelope) {

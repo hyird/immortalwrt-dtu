@@ -357,7 +357,7 @@ static void vpn_schedule(edge_ws_vpn_worker *worker) {
         }
         return;
     }
-    const uint64_t now = monotonic_ms();
+    const uint64_t now = edge_monotonic_ms();
     if (worker->pid > 0) {
         if (worker->fd >= 0 && !worker->received) {
             ssize_t count = recv(worker->fd, &worker->reply, sizeof(worker->reply), 0);
@@ -475,7 +475,7 @@ bool edge_ws_vpn_submit(edge_ws_session *session,
         return false;
     pending->request = *request;
     pending->epoch = session->session_epoch;
-    pending->deadline = monotonic_ms() + VPN_QUEUE_TIMEOUT_MS;
+    pending->deadline = edge_monotonic_ms() + VPN_QUEUE_TIMEOUT_MS;
     pending->apply = true;
     if (worker->pid <= 0)
         arm_timer_once(worker, 0.0);

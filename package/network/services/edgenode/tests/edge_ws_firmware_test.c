@@ -4,7 +4,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-#include "../src/edge_ws.c"
+#include "edge_ws_internal.h"
 
 static bool blocked;
 static unsigned delivered;
@@ -47,7 +47,8 @@ int main(void) {
     session->app = app;
     session->config = &config;
     session->websocket_open = session->enrolled = true;
-    ev_timer_init(&session->firmware_timer, firmware_timer, 0., .5);
+    edge_ws_firmware_init(session);
+    ev_timer_set(&session->firmware_timer, 0., .5);
     ev_timer_start(app->loop, &session->firmware_timer);
 
     iot_edge_v1_FirmwareUpdateRequest request = iot_edge_v1_FirmwareUpdateRequest_init_zero;
@@ -67,10 +68,10 @@ int main(void) {
     assert(delivered == 0U && ev_is_active(&session->firmware_timer));
     session->websocket_open = session->enrolled = false;
     blocked = false;
-    firmware_timer(app->loop, &session->firmware_timer, EV_TIMER);
+    ev_invoke(app->loop, &session->firmware_timer, EV_TIMER);
     assert(delivered == 0U);
     session->websocket_open = session->enrolled = true;
-    firmware_timer(app->loop, &session->firmware_timer, EV_TIMER);
+    ev_invoke(app->loop, &session->firmware_timer, EV_TIMER);
     assert(delivered == 1U && !ev_is_active(&session->firmware_timer));
     assert(!edge_firmware_has_status(config.id));
 

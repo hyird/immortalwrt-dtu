@@ -6,6 +6,109 @@ struct edge_ws_network_job {
     uint8_t request_id[16];
 };
 
+static void edge_ws_send_network_result(edge_ws_session *session,
+                                 const uint8_t request_id[16], bool success,
+                                 bool rolled_back, const char *message) {
+    if (!success || rolled_back)
+        edge_log_local_fault(session->config->id, NULL, 0U,
+                             EDGE_LOCAL_FAULT_NETWORK_CONFIG,
+                             rolled_back ? 2U : 1U);
+    iot_edge_v1_Envelope *output = &session->app->envelope;
+    if (!edge_ws_init_envelope(session, output))
+        return;
+    output->which_payload = iot_edge_v1_Envelope_network_config_result_tag;
+    edge_protocol_set_bytes(&output->payload.network_config_result.request_id,
+                            sizeof(output->payload.network_config_result.request_id.bytes),
+                            request_id, 16U);
+    output->payload.network_config_result.success = success;
+    output->payload.network_config_result.rolled_back = rolled_back;
+    edge_copy_text(output->payload.network_config_result.message,
+              sizeof(output->payload.network_config_result.message), message);
+    edge_ws_send_envelope(session, output);
+}
+
+static void edge_ws_broadcast_network_result(edge_ws_app *app,
+                                      const uint8_t request_id[16], bool success,
+                                      bool rolled_back, const char *message) {
+    for (size_t index = 0U; index < app->config->platform_count; ++index) {
+        edge_ws_session *session = &app->sessions[index];
+        if (session->websocket_open && session->enrolled)
+            edge_ws_send_network_result(session, request_id, success, rolled_back, message);
+    }
+}
+
+void edge_ws_arm_network_probe(edge_ws_session *session) {
+    session->network_probe.nonce = 0U;
+    ev_timer_stop(session->app->loop, &session->network_probe.timer);
+    ev_timer_set(&session->network_probe.timer, 0., 1.);
+    ev_timer_start(session->app->loop, &session->network_probe.timer);
+}
+
+void edge_ws_network_pong(edge_ws_session *session, uint64_t nonce) {
+    if (!nonce || nonce != session->network_probe.nonce)
+        return;
+    const uint8_t *request_id = session->network_probe.request_id;
+    if (!edge_network_confirm(session->config->id, request_id))
+        return;
+    session->network_probe.nonce = 0U;
+    ev_timer_stop(session->app->loop, &session->network_probe.timer);
+    edge_ws_broadcast_network_result(session->app, request_id, true, false,
+                                     "network configuration confirmed");
+    edge_ws_network_inventory_changed(session->app);
+}
+
+bool edge_ws_report_network_rollback(edge_ws_app *app, const uint8_t *expected_id) {
+    /* The completion handler owns the outcome until it can correlate the ID. */
+    if (app->network_job)
+        return false;
+    uint8_t owner_platform_id[16];
+    uint8_t request_id[16];
+    bool restored;
+    if (!edge_network_take_rollback(owner_platform_id, request_id, &restored))
+        return false;
+    (void)owner_platform_id;
+    edge_ws_broadcast_network_result(app, request_id, false, restored,
+        restored ? "network configuration rolled back"
+                 : "network rollback failed; backup retained for recovery");
+    edge_ws_network_inventory_changed(app);
+    return expected_id != NULL && memcmp(expected_id, request_id, sizeof(request_id)) == 0;
+}
+
+static void network_timer(struct ev_loop *loop, struct ev_timer *timer, int events) {
+    (void)events;
+    edge_ws_session *session = timer->data;
+    if (!session->websocket_open || !session->enrolled) {
+        session->network_probe.nonce = 0U;
+        ev_timer_stop(loop, timer);
+        return;
+    }
+    if (!edge_network_pending()) {
+        session->network_probe.nonce = 0U;
+        ev_timer_stop(loop, timer);
+        (void)edge_ws_report_network_rollback(session->app, NULL);
+        return;
+    }
+    uint8_t request_id[16];
+    if (!edge_network_probe_ready(session->config->id, request_id))
+        return;
+    iot_edge_v1_Envelope *envelope = &session->app->envelope;
+    if (!edge_ws_init_envelope(session, envelope))
+        return;
+    envelope->which_payload = iot_edge_v1_Envelope_ping_tag;
+    if (session->network_probe.nonce == 0U ||
+        memcmp(session->network_probe.request_id, request_id, sizeof(request_id)) != 0) {
+        session->network_probe.nonce = session->sequence;
+        memcpy(session->network_probe.request_id, request_id, sizeof(request_id));
+    }
+    envelope->payload.ping.nonce = session->network_probe.nonce;
+    (void)edge_ws_send_envelope(session, envelope);
+}
+
+void edge_ws_network_probe_init(edge_ws_session *session) {
+    ev_timer_init(&session->network_probe.timer, network_timer, 0., 1.);
+    session->network_probe.timer.data = session;
+}
+
 static void finish_network_job(edge_ws_network_job *job, const edge_network_job_reply *reply) {
     edge_ws_session *session = job->session;
     edge_ws_app *app = session->app;
@@ -64,7 +167,7 @@ void edge_ws_handle_network_config(edge_ws_session *session,
     int sockets[2];
     if (!job || socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, sockets) != 0) {
         free(job);
-        safe_copy(message, sizeof(message), "cannot start network configuration worker");
+        edge_copy_text(message, sizeof(message), "cannot start network configuration worker");
         goto rejected;
     }
     const bool started = edge_network_start(request, app->config->wan_interface,

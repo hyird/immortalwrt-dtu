@@ -80,13 +80,11 @@ static edge_runtime_config make_config(iot_edge_v1_ConfigItem values[3]) {
     values[0].kind = iot_edge_v1_ConfigItemKind_CONFIG_ITEM_ENDPOINT;
     values[0].which_item = iot_edge_v1_ConfigItem_endpoint_tag;
     set_id(&values[0].item.endpoint.endpoint_id, endpoint_id);
-    copy_text(values[0].item.endpoint.name, sizeof(values[0].item.endpoint.name),
-              "offline endpoint");
+    edge_copy_text(values[0].item.endpoint.name, sizeof(values[0].item.endpoint.name), "offline endpoint");
     values[0].item.endpoint.transport = iot_edge_v1_Transport_TRANSPORT_ETHERNET;
     values[0].item.endpoint.mode = iot_edge_v1_LinkMode_LINK_MODE_TCP_CLIENT;
     values[0].item.endpoint.protocol = iot_edge_v1_Protocol_PROTOCOL_MODBUS;
-    copy_text(values[0].item.endpoint.ip, sizeof(values[0].item.endpoint.ip),
-              "127.0.0.1");
+    edge_copy_text(values[0].item.endpoint.ip, sizeof(values[0].item.endpoint.ip), "127.0.0.1");
     values[0].item.endpoint.port = 1U;
     values[0].item.endpoint.enabled = true;
 
@@ -95,29 +93,22 @@ static edge_runtime_config make_config(iot_edge_v1_ConfigItem values[3]) {
     values[1].which_item = iot_edge_v1_ConfigItem_device_tag;
     set_id(&values[1].item.device.device_id, device_id);
     set_id(&values[1].item.device.endpoint_id, endpoint_id);
-    copy_text(values[1].item.device.device_code,
-              sizeof(values[1].item.device.device_code), "OFFLINE01");
+    edge_copy_text(values[1].item.device.device_code, sizeof(values[1].item.device.device_code), "OFFLINE01");
     values[1].item.device.protocol = iot_edge_v1_Protocol_PROTOCOL_MODBUS;
     values[1].item.device.io_interval_ms = 1000U;
     values[1].item.device.report_interval_sec = 5U;
     values[1].item.device.modbus_slave_id = 1U;
-    copy_text(values[1].item.device.modbus_mode,
-              sizeof(values[1].item.device.modbus_mode), "TCP");
+    edge_copy_text(values[1].item.device.modbus_mode, sizeof(values[1].item.device.modbus_mode), "TCP");
     values[1].item.device.enabled = true;
 
     values[2] = (iot_edge_v1_ConfigItem)iot_edge_v1_ConfigItem_init_zero;
     values[2].kind = iot_edge_v1_ConfigItemKind_CONFIG_ITEM_MODBUS_REGISTER;
     values[2].which_item = iot_edge_v1_ConfigItem_modbus_register_tag;
     set_id(&values[2].item.modbus_register.device_id, device_id);
-    copy_text(values[2].item.modbus_register.element_id,
-              sizeof(values[2].item.modbus_register.element_id), "holding-1");
-    copy_text(values[2].item.modbus_register.register_type,
-              sizeof(values[2].item.modbus_register.register_type),
-              "HOLDING_REGISTER");
-    copy_text(values[2].item.modbus_register.data_type,
-              sizeof(values[2].item.modbus_register.data_type), "UINT16");
-    copy_text(values[2].item.modbus_register.byte_order,
-              sizeof(values[2].item.modbus_register.byte_order), "BIG_ENDIAN");
+    edge_copy_text(values[2].item.modbus_register.element_id, sizeof(values[2].item.modbus_register.element_id), "holding-1");
+    edge_copy_text(values[2].item.modbus_register.register_type, sizeof(values[2].item.modbus_register.register_type), "HOLDING_REGISTER");
+    edge_copy_text(values[2].item.modbus_register.data_type, sizeof(values[2].item.modbus_register.data_type), "UINT16");
+    edge_copy_text(values[2].item.modbus_register.byte_order, sizeof(values[2].item.modbus_register.byte_order), "BIG_ENDIAN");
     values[2].item.modbus_register.quantity = 1U;
     values[2].item.modbus_register.scale = 1.0;
 
@@ -151,13 +142,12 @@ static void make_serial_config(iot_edge_v1_ConfigItem values[3], uint32_t baud_r
     endpoint->transport = iot_edge_v1_Transport_TRANSPORT_SERIAL;
     endpoint->mode = iot_edge_v1_LinkMode_LINK_MODE_SERIAL;
     endpoint->has_serial = true;
-    copy_text(endpoint->serial.channel, sizeof(endpoint->serial.channel), "/dev/ttyS1");
+    edge_copy_text(endpoint->serial.channel, sizeof(endpoint->serial.channel), "/dev/ttyS1");
     endpoint->serial.baud_rate = baud_rate;
     endpoint->serial.data_bits = 8U;
     endpoint->serial.stop_bits = 1U;
-    copy_text(endpoint->serial.parity, sizeof(endpoint->serial.parity), "none");
-    copy_text(values[1].item.device.modbus_mode,
-              sizeof(values[1].item.device.modbus_mode), "RTU");
+    edge_copy_text(endpoint->serial.parity, sizeof(endpoint->serial.parity), "none");
+    edge_copy_text(values[1].item.device.modbus_mode, sizeof(values[1].item.device.modbus_mode), "RTU");
 }
 
 static void verify_shared_resources(void) {
@@ -169,10 +159,8 @@ static void verify_shared_resources(void) {
     items[1][0].item.endpoint.mode = iot_edge_v1_LinkMode_LINK_MODE_TCP_SERVER;
     items[0][0].item.endpoint.port = 35000U;
     items[1][0].item.endpoint.port = 35000U;
-    copy_text(items[0][0].item.endpoint.ip, sizeof(items[0][0].item.endpoint.ip),
-              "0.0.0.0");
-    copy_text(items[1][0].item.endpoint.ip, sizeof(items[1][0].item.endpoint.ip),
-              "127.0.0.1");
+    edge_copy_text(items[0][0].item.endpoint.ip, sizeof(items[0][0].item.endpoint.ip), "0.0.0.0");
+    edge_copy_text(items[1][0].item.endpoint.ip, sizeof(items[1][0].item.endpoint.ip), "127.0.0.1");
     make_serial_config(items[2], 9600U);
     make_serial_config(items[3], 115200U);
     configs[2] = (edge_runtime_config){
@@ -541,13 +529,11 @@ static void verify_complete_acquisition_record(bool s7, bool link_debug, bool de
     values[1].item.device.debug_enabled = device_debug;
     values[3] = values[2];
     values[3].item.modbus_register.address = 100;
-    copy_text(values[3].item.modbus_register.element_id,
-              sizeof(values[3].item.modbus_register.element_id), "holding-2");
+    edge_copy_text(values[3].item.modbus_register.element_id, sizeof(values[3].item.modbus_register.element_id), "holding-2");
     config.item_count = 4;
     if (!s7) {
         values[4] = values[2];
-        copy_text(values[4].item.modbus_register.element_id,
-                  sizeof(values[4].item.modbus_register.element_id), "holding-copy");
+        edge_copy_text(values[4].item.modbus_register.element_id, sizeof(values[4].item.modbus_register.element_id), "holding-copy");
         config.item_count = 5;
     }
     if (s7) {
@@ -560,10 +546,9 @@ static void verify_complete_acquisition_record(bool s7, bool link_debug, bool de
             values[index].which_item = iot_edge_v1_ConfigItem_s7_area_tag;
             iot_edge_v1_S7AreaConfig *point = &values[index].item.s7_area;
             set_id(&point->device_id, values[1].item.device.device_id.bytes);
-            copy_text(point->element_id, sizeof(point->element_id),
-                      index == 2 ? "holding-1" : "holding-2");
-            copy_text(point->area, sizeof(point->area), "DB");
-            copy_text(point->data_type, sizeof(point->data_type), "UINT16");
+            edge_copy_text(point->element_id, sizeof(point->element_id), index == 2 ? "holding-1" : "holding-2");
+            edge_copy_text(point->area, sizeof(point->area), "DB");
+            edge_copy_text(point->data_type, sizeof(point->data_type), "UINT16");
             point->db_number = 1;
             point->start = (index - 2) * 10;
             point->size = 2;
@@ -690,10 +675,9 @@ static edge_runtime_config make_s7_config(iot_edge_v1_ConfigItem *items,
         iot_edge_v1_S7AreaConfig *point = &item->item.s7_area;
         set_id(&point->device_id, items[1].item.device.device_id.bytes);
         snprintf(point->element_id, sizeof(point->element_id), "s7-%02zu", index);
-        copy_text(point->area, sizeof(point->area), "DB");
-        copy_text(point->data_type, sizeof(point->data_type),
-                  undecodable_last_point && index + 1U == point_count
-                      ? "FLOAT32" : "UINT16");
+        edge_copy_text(point->area, sizeof(point->area), "DB");
+        edge_copy_text(point->data_type, sizeof(point->data_type), undecodable_last_point && index + 1U == point_count
+            ? "FLOAT32" : "UINT16");
         point->db_number = 1U;
         point->start = (uint32_t)(index * 4U);
         point->size = 2U;
@@ -1171,7 +1155,7 @@ static void verify_industrial_acquisition(iot_edge_v1_Protocol protocol, bool va
     point->scale = 1; point->decimals = -1; point->writable = true;
     items[3] = items[2];
     iot_edge_v1_IndustrialPointConfig *second_point = &items[3].item.industrial_point;
-    copy_text(second_point->element_id, sizeof(second_point->element_id), "value-2");
+    edge_copy_text(second_point->element_id, sizeof(second_point->element_id), "value-2");
     snprintf(second_point->identifier, sizeof(second_point->identifier), "%0*u",
              (int)strlen(point->identifier), (unsigned)(strtoul(point->identifier, NULL, 10) + 1U));
     config.item_count = 4U;
@@ -1347,14 +1331,12 @@ static void verify_stale_deadline_over_ipc(void) {
     set_id(&request.command_id, command_id);
     set_id(&request.device_id, device_id);
     request.values_count = 1U;
-    copy_text(request.values[0].element_id, sizeof(request.values[0].element_id),
-              "holding-1");
+    edge_copy_text(request.values[0].element_id, sizeof(request.values[0].element_id), "holding-1");
     request.values[0].has_expected = true;
     request.values[0].expected.kind = iot_edge_v1_ValueKind_VALUE_STRING;
     request.values[0].expected.which_value =
         iot_edge_v1_ScalarValue_string_value_tag;
-    copy_text(request.values[0].expected.value.string_value,
-              sizeof(request.values[0].expected.value.string_value), "43");
+    edge_copy_text(request.values[0].expected.value.string_value, sizeof(request.values[0].expected.value.string_value), "43");
     request.timeout_ms = 5000U;
     char missing_error[128] = {0};
     assert(!edge_acquisition_command_for_platform_until(
@@ -1391,12 +1373,11 @@ static void verify_pty_partial_write_is_not_replayed(void) {
     const int master = posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK);
     assert(master >= 0 && grantpt(master) == 0 && unlockpt(master) == 0);
     char path[97];
-    copy_text(path, sizeof(path), ptsname(master));
+    edge_copy_text(path, sizeof(path), ptsname(master));
     iot_edge_v1_ConfigItem items[3];
     edge_runtime_config config = make_config(items);
     make_serial_config(items, 9600U);
-    copy_text(items[0].item.endpoint.serial.channel,
-              sizeof(items[0].item.endpoint.serial.channel), path);
+    edge_copy_text(items[0].item.endpoint.serial.channel, sizeof(items[0].item.endpoint.serial.channel), path);
     items[2].item.modbus_register.writable = true;
     deadline_ipc_results = 0U;
     char error[256] = {0};
@@ -1444,14 +1425,12 @@ static void verify_pty_partial_write_is_not_replayed(void) {
     set_id(&request.command_id, command_id);
     set_id(&request.device_id, device_id);
     request.values_count = 1U;
-    copy_text(request.values[0].element_id, sizeof(request.values[0].element_id),
-              "holding-1");
+    edge_copy_text(request.values[0].element_id, sizeof(request.values[0].element_id), "holding-1");
     request.values[0].has_expected = true;
     request.values[0].expected.kind = iot_edge_v1_ValueKind_VALUE_STRING;
     request.values[0].expected.which_value =
         iot_edge_v1_ScalarValue_string_value_tag;
-    copy_text(request.values[0].expected.value.string_value,
-              sizeof(request.values[0].expected.value.string_value), "44");
+    edge_copy_text(request.values[0].expected.value.string_value, sizeof(request.values[0].expected.value.string_value), "44");
     request.timeout_ms = 5000U;
     request.has_start_before_ms = true;
     request.start_before_ms = 1700000006000LL;
@@ -1726,12 +1705,10 @@ static void verify_modbus_incomplete_scan_not_reported(void) {
     items[1].item.device.io_interval_ms = 1000U;
     items[1].item.device.report_interval_sec = 1U;
     items[3] = items[2];
-    copy_text(items[3].item.modbus_register.element_id,
-              sizeof(items[3].item.modbus_register.element_id), "holding-2");
+    edge_copy_text(items[3].item.modbus_register.element_id, sizeof(items[3].item.modbus_register.element_id), "holding-2");
     items[3].item.modbus_register.address = 100U;
     items[3].item.modbus_register.quantity = 2U;
-    copy_text(items[3].item.modbus_register.data_type,
-              sizeof(items[3].item.modbus_register.data_type), "FLOAT32");
+    edge_copy_text(items[3].item.modbus_register.data_type, sizeof(items[3].item.modbus_register.data_type), "FLOAT32");
     config.item_count = 4U;
     complete_modbus_records = 0U;
     gateway_samples = 0;
@@ -1802,8 +1779,7 @@ static bool acknowledged_readback_command(void *context, const uint8_t platform[
     ++acknowledged_readback_results;
     acknowledged_readback_ack_missing = result->write_ack_missing;
     acknowledged_readback_state = result->state;
-    copy_text(acknowledged_readback_message, sizeof(acknowledged_readback_message),
-              result->message);
+    edge_copy_text(acknowledged_readback_message, sizeof(acknowledged_readback_message), result->message);
     return true;
 }
 
@@ -1813,13 +1789,11 @@ static iot_edge_v1_CommandRequest holding_write_request(uint8_t id) {
     set_id(&request.command_id, command_id);
     set_id(&request.device_id, device_id);
     request.values_count = 1U;
-    copy_text(request.values[0].element_id, sizeof(request.values[0].element_id),
-              "holding-1");
+    edge_copy_text(request.values[0].element_id, sizeof(request.values[0].element_id), "holding-1");
     request.values[0].has_expected = true;
     request.values[0].expected.kind = iot_edge_v1_ValueKind_VALUE_STRING;
     request.values[0].expected.which_value = iot_edge_v1_ScalarValue_string_value_tag;
-    copy_text(request.values[0].expected.value.string_value,
-              sizeof(request.values[0].expected.value.string_value), "43");
+    edge_copy_text(request.values[0].expected.value.string_value, sizeof(request.values[0].expected.value.string_value), "43");
     request.timeout_ms = 5000U;
     request.has_start_before_ms = true;
     request.start_before_ms = 1700000005000LL;
@@ -1921,12 +1895,11 @@ static void verify_write_priority_across_devices(void) {
     items[4] = items[1];
     set_id(&items[4].item.device.device_id, device_b_id);
     set_id(&items[4].item.device.endpoint_id, endpoint_b_id);
-    copy_text(items[4].item.device.device_code, sizeof(items[4].item.device.device_code), "OFFLINE02");
+    edge_copy_text(items[4].item.device.device_code, sizeof(items[4].item.device.device_code), "OFFLINE02");
     items[4].item.device.modbus_slave_id = 2U;
     items[5] = items[2];
     set_id(&items[5].item.modbus_register.device_id, device_b_id);
-    copy_text(items[5].item.modbus_register.element_id,
-              sizeof(items[5].item.modbus_register.element_id), "holding-b");
+    edge_copy_text(items[5].item.modbus_register.element_id, sizeof(items[5].item.modbus_register.element_id), "holding-b");
     items[5].item.modbus_register.address = 20U;
     config.item_count = 6U;
     config.endpoint_count = 2U;
@@ -1943,12 +1916,11 @@ static void verify_write_priority_across_devices(void) {
     set_id(&command_request.command_id, command_id);
     set_id(&command_request.device_id, device_a_id);
     command_request.values_count = 1U;
-    copy_text(command_request.values[0].element_id, sizeof(command_request.values[0].element_id), "holding-1");
+    edge_copy_text(command_request.values[0].element_id, sizeof(command_request.values[0].element_id), "holding-1");
     command_request.values[0].has_expected = true;
     command_request.values[0].expected.kind = iot_edge_v1_ValueKind_VALUE_STRING;
     command_request.values[0].expected.which_value = iot_edge_v1_ScalarValue_string_value_tag;
-    copy_text(command_request.values[0].expected.value.string_value,
-              sizeof(command_request.values[0].expected.value.string_value), "42");
+    edge_copy_text(command_request.values[0].expected.value.string_value, sizeof(command_request.values[0].expected.value.string_value), "42");
     command_request.timeout_ms = 10000U;
     command_request.has_start_before_ms = true;
     command_request.start_before_ms = 1;
@@ -2038,9 +2010,9 @@ static iot_edge_v1_SerialDebugRequest serial_request(uint8_t id, uint64_t sequen
     const uint8_t session[16] = {id};
     set_id(&request.session_id, session);
     request.request_sequence = sequence;
-    copy_text(request.action, sizeof(request.action), action);
+    edge_copy_text(request.action, sizeof(request.action), action);
     request.has_settings = true;
-    copy_text(request.settings.channel, sizeof(request.settings.channel), path);
+    edge_copy_text(request.settings.channel, sizeof(request.settings.channel), path);
     request.settings.baud_rate = 9600; request.settings.data_bits = 8; request.settings.stop_bits = 1;
     strcpy(request.settings.parity, "none");
     return request;
@@ -2103,12 +2075,11 @@ static void verify_worker_kill_and_old_command_not_replayed(void) {
     const int master = posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK);
     assert(master >= 0 && grantpt(master) == 0 && unlockpt(master) == 0);
     char path[97];
-    copy_text(path, sizeof(path), ptsname(master));
+    edge_copy_text(path, sizeof(path), ptsname(master));
     iot_edge_v1_ConfigItem items[3];
     edge_runtime_config config = make_config(items);
     make_serial_config(items, 9600U);
-    copy_text(items[0].item.endpoint.serial.channel,
-              sizeof(items[0].item.endpoint.serial.channel), path);
+    edge_copy_text(items[0].item.endpoint.serial.channel, sizeof(items[0].item.endpoint.serial.channel), path);
     items[2].item.modbus_register.writable = true;
     const uint8_t platform[16] = {0U};
     char error[256] = {0};
@@ -2124,14 +2095,12 @@ static void verify_worker_kill_and_old_command_not_replayed(void) {
     set_id(&request.command_id, command_id);
     set_id(&request.device_id, device_id);
     request.values_count = 1U;
-    copy_text(request.values[0].element_id, sizeof(request.values[0].element_id),
-              "holding-1");
+    edge_copy_text(request.values[0].element_id, sizeof(request.values[0].element_id), "holding-1");
     request.values[0].has_expected = true;
     request.values[0].expected.kind = iot_edge_v1_ValueKind_VALUE_STRING;
     request.values[0].expected.which_value =
         iot_edge_v1_ScalarValue_string_value_tag;
-    copy_text(request.values[0].expected.value.string_value,
-              sizeof(request.values[0].expected.value.string_value), "46");
+    edge_copy_text(request.values[0].expected.value.string_value, sizeof(request.values[0].expected.value.string_value), "46");
     request.timeout_ms = 10000U;
     request.has_start_before_ms = true;
     request.start_before_ms = 1700000008000LL;
@@ -2174,12 +2143,12 @@ static void verify_serial_debug(void) {
     const int master = posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK);
     assert(master >= 0 && grantpt(master) == 0 && unlockpt(master) == 0);
     char path[97];
-    copy_text(path, sizeof(path), ptsname(master));
+    edge_copy_text(path, sizeof(path), ptsname(master));
     const uint8_t platform[16] = {0}, other_platform[16] = {9};
     iot_edge_v1_ConfigItem values[3];
     edge_runtime_config config = make_config(values);
     make_serial_config(values, 9600);
-    copy_text(values[0].item.endpoint.serial.channel, sizeof(values[0].item.endpoint.serial.channel), path);
+    edge_copy_text(values[0].item.endpoint.serial.channel, sizeof(values[0].item.endpoint.serial.channel), path);
     edge_acquisition *acquisition = edge_acquisition_create(telemetry, command, NULL);
     edge_acquisition_enable_serial_debug(acquisition, path, false, serial_event);
     char error[256] = {0};
@@ -2282,12 +2251,11 @@ static void verify_command_expiry_while_serial_is_paused(void) {
     const int master = posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK);
     assert(master >= 0 && grantpt(master) == 0 && unlockpt(master) == 0);
     char path[97];
-    copy_text(path, sizeof(path), ptsname(master));
+    edge_copy_text(path, sizeof(path), ptsname(master));
     iot_edge_v1_ConfigItem items[3];
     edge_runtime_config config = make_config(items);
     make_serial_config(items, 9600U);
-    copy_text(items[0].item.endpoint.serial.channel,
-              sizeof(items[0].item.endpoint.serial.channel), path);
+    edge_copy_text(items[0].item.endpoint.serial.channel, sizeof(items[0].item.endpoint.serial.channel), path);
     items[2].item.modbus_register.writable = true;
     deadline_ipc_results = 0U;
     const uint8_t platform[16] = {0U};
@@ -2315,14 +2283,12 @@ static void verify_command_expiry_while_serial_is_paused(void) {
     set_id(&request.command_id, command_id);
     set_id(&request.device_id, device_id);
     request.values_count = 1U;
-    copy_text(request.values[0].element_id, sizeof(request.values[0].element_id),
-              "holding-1");
+    edge_copy_text(request.values[0].element_id, sizeof(request.values[0].element_id), "holding-1");
     request.values[0].has_expected = true;
     request.values[0].expected.kind = iot_edge_v1_ValueKind_VALUE_STRING;
     request.values[0].expected.which_value =
         iot_edge_v1_ScalarValue_string_value_tag;
-    copy_text(request.values[0].expected.value.string_value,
-              sizeof(request.values[0].expected.value.string_value), "45");
+    edge_copy_text(request.values[0].expected.value.string_value, sizeof(request.values[0].expected.value.string_value), "45");
     request.timeout_ms = 5000U;
     request.has_start_before_ms = true;
     request.start_before_ms = 1700000007000LL;
@@ -2645,7 +2611,7 @@ static bool swap_write_result(void *context, const uint8_t platform[16],
     assert(!memcmp(platform, fixture->writer, 16U));
     assert(fixture->results < 2U);
     const uint8_t expected[16] = {(uint8_t)(0x74U + fixture->results)};
-    assert(same_id(&result->command_id, expected));
+    assert(edge_protocol_same_id(&result->command_id, expected));
     assert(result->state == iot_edge_v1_CommandState_COMMAND_STATE_SUCCEEDED);
     assert(!result->write_ack_missing);
     ++fixture->results;
@@ -2806,7 +2772,7 @@ static void verify_record_ids_without_entropy(void) {
     assert(edge_acquisition_apply(acquisition, &config, monotonic_ms(), error, sizeof(error)));
     edge_acquisition_set_debug_callback(acquisition, fallback_debug_packet);
     const uint8_t payload = 0x42U;
-    edge_acq_debug_packet(&acquisition->devices[0], "RX", &payload, 1U, true, false);
+    edge_acq_debug_packet(&acquisition->devices[0], NULL, "RX", &payload, 1U, true, false);
     assert(fallback_id_sequence(fallback_debug_packet_id) ==
            fallback_id_sequence(ids[63]) + 1U);
     edge_acquisition_destroy(acquisition);
@@ -3227,7 +3193,7 @@ static void verify_scheduled_modbus_heartbeat_deferrals(void) {
     memset(heartbeats, 0x55, sizeof(heartbeats));
     s7_send_bytes(sockets[1], heartbeats, sizeof(heartbeats));
     priority_telemetry_records = acknowledged_readback_results = 0U;
-    assert(edge_device_runtime_tick(runtime, schedule, current_ms()) == EDGE_IO_DEFERRED);
+    assert(edge_device_runtime_tick(runtime, schedule, edge_realtime_ms()) == EDGE_IO_DEFERRED);
     uint8_t byte;
     assert(recv(sockets[1], &byte, 1U, MSG_DONTWAIT) < 0 &&
            (errno == EAGAIN || errno == EWOULDBLOCK));
@@ -3253,7 +3219,7 @@ static void verify_scheduled_modbus_heartbeat_deferrals(void) {
         _exit(0);
     }
     schedule += EDGE_ACQUISITION_TICK_MS;
-    assert(edge_device_runtime_tick(runtime, schedule, current_ms()) == EDGE_IO_OK);
+    assert(edge_device_runtime_tick(runtime, schedule, edge_realtime_ms()) == EDGE_IO_OK);
     assert(priority_telemetry_records == 1U);
     assert(acquisition->devices[0].link->fd == sockets[0]);
 
@@ -3266,16 +3232,16 @@ static void verify_scheduled_modbus_heartbeat_deferrals(void) {
     assert(edge_device_runtime_enqueue_write(runtime, &write));
     s7_send_bytes(sockets[1], heartbeats, sizeof(heartbeats));
     schedule += EDGE_ACQUISITION_TICK_MS;
-    assert(edge_device_runtime_tick(runtime, schedule, current_ms()) == EDGE_IO_DEFERRED);
+    assert(edge_device_runtime_tick(runtime, schedule, edge_realtime_ms()) == EDGE_IO_DEFERRED);
     assert(runtime->write_count == 1U && !runtime->southbound_write_started &&
            acknowledged_readback_results == 0U);
     schedule += EDGE_ACQUISITION_TICK_MS;
-    assert(edge_device_runtime_tick(runtime, schedule, current_ms()) == EDGE_IO_DEFERRED);
+    assert(edge_device_runtime_tick(runtime, schedule, edge_realtime_ms()) == EDGE_IO_DEFERRED);
     assert(runtime->write_count == 1U && runtime->write_ack_received &&
            acknowledged_readback_results == 0U);
     edge_acquisition_invalidate_command_clock(acquisition, runtime->platform_id);
     schedule += EDGE_ACQUISITION_TICK_MS;
-    assert(edge_device_runtime_tick(runtime, schedule, current_ms()) == EDGE_IO_OK);
+    assert(edge_device_runtime_tick(runtime, schedule, edge_realtime_ms()) == EDGE_IO_OK);
     assert(acknowledged_readback_results == 1U && !acknowledged_readback_ack_missing);
     assert(acknowledged_readback_state == iot_edge_v1_CommandState_COMMAND_STATE_SUCCEEDED);
     assert(runtime->write_count == 0U && acquisition->devices[0].link->fd == sockets[0]);
@@ -3322,7 +3288,7 @@ static void verify_scheduled_fins_heartbeat_handshake(void) {
     s7_send_bytes(sockets[1], heartbeats, sizeof(heartbeats));
     industrial_records = 0U;
     industrial_expected_points = 1U;
-    assert(edge_device_runtime_tick(&device->runtime, schedule, current_ms()) == EDGE_IO_DEFERRED);
+    assert(edge_device_runtime_tick(&device->runtime, schedule, edge_realtime_ms()) == EDGE_IO_DEFERRED);
     assert(device->link->fd == sockets[0] && !device->runtime.handshaken && industrial_records == 0U);
     uint8_t byte;
     assert(recv(sockets[1], &byte, 1U, MSG_DONTWAIT) < 0 &&
@@ -3350,7 +3316,7 @@ static void verify_scheduled_fins_heartbeat_handshake(void) {
         _exit(0);
     }
     assert(edge_device_runtime_tick(&device->runtime, schedule + EDGE_ACQUISITION_TICK_MS,
-                                    current_ms()) == EDGE_IO_OK);
+                                    edge_realtime_ms()) == EDGE_IO_OK);
     assert(device->link->fd == sockets[0] && industrial_records == 1U);
     int status;
     assert(waitpid(peer, &status, 0) == peer && WIFEXITED(status) && WEXITSTATUS(status) == 0);

@@ -32,6 +32,11 @@ EDGENODE_SYSTEM_SRCS := \
 
 EDGENODE_WS_SRCS := \
 	edge_ws.c \
+	edge_ws_dispatch.c \
+	edge_ws_heartbeat.c \
+	edge_ws_report.c \
+	edge_ws_acquisition.c \
+	edge_ws_firmware.c \
 	edge_ws_config.c \
 	edge_ws_gateway.c \
 	edge_ws_modem.c \
@@ -45,6 +50,9 @@ EDGENODE_ACQ_SRCS := \
 	edge_dtu.c \
 	edge_external_io.c \
 	edge_acquisition.c \
+	edge_acquisition_config.c \
+	edge_acquisition_report.c \
+	edge_acquisition_debug.c \
 	edge_acquisition_transport.c \
 	edge_acquisition_codec.c \
 	edge_acquisition_sl651.c \

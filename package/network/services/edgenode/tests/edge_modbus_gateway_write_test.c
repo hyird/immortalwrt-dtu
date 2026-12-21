@@ -10,7 +10,7 @@
 
 /* Exercise the production local-command adapter and result consumer without
  * starting remote platform sessions. Unused application sections are discarded. */
-#include "../src/edge_ws.c"
+#include "edge_ws_internal.h"
 
 typedef struct {
     edge_ws_app *app;
@@ -198,14 +198,14 @@ static void service_plc(fixture *test) {
 static void step(fixture *test) {
     ev_run(test->loop, EVRUN_NOWAIT);
     service_plc(test);
-    edge_acquisition_tick(test->app->acquisition, monotonic_ms());
+    edge_acquisition_tick(test->app->acquisition, edge_monotonic_ms());
     ev_run(test->loop, EVRUN_NOWAIT);
     usleep(1000U);
 }
 
 static void spin(fixture *test, unsigned duration_ms) {
-    const uint64_t until = monotonic_ms() + duration_ms;
-    while (monotonic_ms() < until)
+    const uint64_t until = edge_monotonic_ms() + duration_ms;
+    while (edge_monotonic_ms() < until)
         step(test);
 }
 
@@ -368,17 +368,17 @@ static void setup(fixture *test, bool short_period, bool external_io, bool deriv
     edge_acquisition_set_sample_callback(test->app->acquisition, store_sample);
     char error[256] = {0};
     assert(edge_acquisition_apply_multi(test->app->acquisition, &source, 1U,
-        monotonic_ms(), error, sizeof(error)));
+        edge_monotonic_ms(), error, sizeof(error)));
     test->registers[10] = 7U;
     test->registers[20] = 0x1122U;
     test->registers[21] = 0x3344U;
     test->registers[30] = 9U;
     assert(edge_acquisition_start(test->app->acquisition, error, sizeof(error)));
-    const uint64_t until = monotonic_ms() + 3000U;
+    const uint64_t until = edge_monotonic_ms() + 3000U;
     const unsigned initial_samples = external_io ? 5U : 4U;
     const unsigned initial_reports = external_io ? 2U : 1U;
     while ((test->samples < initial_samples || test->reports < initial_reports) &&
-           monotonic_ms() < until)
+           edge_monotonic_ms() < until)
         step(test);
     assert(test->samples == initial_samples && test->reads == 4U &&
            test->reports == initial_reports);
@@ -428,9 +428,9 @@ static void request(int fd, uint16_t transaction, uint8_t function,
 }
 
 static size_t response(fixture *test, int fd, uint16_t transaction, uint8_t bytes[260]) {
-    const uint64_t until = monotonic_ms() + 5000U;
+    const uint64_t until = edge_monotonic_ms() + 5000U;
     size_t used = 0U;
-    while (monotonic_ms() < until) {
+    while (edge_monotonic_ms() < until) {
         step(test);
         const ssize_t received = recv(fd, bytes + used, 260U - used, MSG_DONTWAIT);
         if (received < 0) {
@@ -466,8 +466,8 @@ static void expect_read(fixture *test, int fd, uint16_t transaction,
 }
 
 static void wait_held(fixture *test) {
-    const uint64_t until = monotonic_ms() + 3000U;
-    while (!test->held_size && monotonic_ms() < until)
+    const uint64_t until = edge_monotonic_ms() + 3000U;
+    while (!test->held_size && edge_monotonic_ms() < until)
         step(test);
     assert(test->held_size && pending_count(test) == 1U);
 }
@@ -484,9 +484,9 @@ static void verify_reads_follow_acquisition(void) {
     setup(&test, true, false, false, false, 1.0);
     const int north = connect_north(&test);
     const uint16_t original[] = {7U, 0x1122U, 0x3344U, 9U};
-    const uint64_t until = monotonic_ms() + 1300U;
+    const uint64_t until = edge_monotonic_ms() + 1300U;
     uint16_t transaction = 1U;
-    while (monotonic_ms() < until) {
+    while (edge_monotonic_ms() < until) {
         expect_read(&test, north, transaction++, 0U, 4U, original);
         assert(test.reads == 4U && test.samples == 4U && test.reports == 1U);
         spin(&test, 20U);
@@ -494,8 +494,8 @@ static void verify_reads_follow_acquisition(void) {
     /* Change the real device, not the gateway cache. Only the second configured
      * ordinary scan makes these values visible despite frequent slave reads. */
     test.registers[10] = 8U;
-    const uint64_t next_scan = monotonic_ms() + 4000U;
-    while ((test.samples < 8U || test.reports < 2U) && monotonic_ms() < next_scan)
+    const uint64_t next_scan = edge_monotonic_ms() + 4000U;
+    while ((test.samples < 8U || test.reports < 2U) && edge_monotonic_ms() < next_scan)
         step(&test);
     assert(test.reads == 8U && test.samples == 8U && test.reports == 2U);
     const uint16_t next[] = {8U, 0x1122U, 0x3344U, 9U};
@@ -597,8 +597,8 @@ static void verify_write_chain(void) {
     first = connect_north(&test);
     expect_read(&test, first, 15U, 3U, 1U, unchanged);
     release_write(&test);
-    const uint64_t completed = monotonic_ms() + 3000U;
-    while (pending_count(&test) && monotonic_ms() < completed)
+    const uint64_t completed = edge_monotonic_ms() + 3000U;
+    while (pending_count(&test) && edge_monotonic_ms() < completed)
         step(&test);
     spin(&test, 100U);
     assert(pending_count(&test) == 0U && test.writes == writes_before + 1U);
@@ -632,8 +632,8 @@ static void verify_write_chain(void) {
     close(first);
     first = connect_north(&test);
     release_write(&test);
-    const uint64_t map_replaced = monotonic_ms() + 3000U;
-    while (pending_count(&test) && monotonic_ms() < map_replaced)
+    const uint64_t map_replaced = edge_monotonic_ms() + 3000U;
+    while (pending_count(&test) && edge_monotonic_ms() < map_replaced)
         step(&test);
     spin(&test, 100U);
     assert(pending_count(&test) == 0U && test.writes == map_replace_writes + 1U);
@@ -657,8 +657,8 @@ static void verify_write_chain(void) {
     assert(response(&test, first, 24U, bytes) == 9U && bytes[7] == 0x86U && bytes[8] == 6U);
     assert(pending_count(&test) == 1U);
     release_write(&test);
-    const uint64_t replaced = monotonic_ms() + 3000U;
-    while (pending_count(&test) && monotonic_ms() < replaced)
+    const uint64_t replaced = edge_monotonic_ms() + 3000U;
+    while (pending_count(&test) && edge_monotonic_ms() < replaced)
         step(&test);
     spin(&test, 100U);
     assert(pending_count(&test) == 0U && test.writes == replacing_writes + 1U);
@@ -714,7 +714,7 @@ static void verify_derived_gateway(bool raw) {
     expect_read(&test, north, 109U, 4U, 4U, invalid);
     iot_edge_v1_ModbusGatewayPoint point = iot_edge_v1_ModbusGatewayPoint_init_zero;
     assert(edge_modbus_gateway_describe(test.app->gateway, test.platform,
-        test.items[1].item.device.device_id.bytes, "derived-number", &point, monotonic_ms()));
+        test.items[1].item.device.device_id.bytes, "derived-number", &point, edge_monotonic_ms()));
     assert(point.quality == 2U && !point.value[0] && test.derived_samples &&
         test.derived_failures && test.writes > writes);
     request(north, 110U, 6U, 3U, 11U, NULL, 0U);
@@ -781,9 +781,9 @@ static void verify_scaled_write_readback(void) {
     strcpy(raw.element_id, "word");
     strcpy(raw.value, "250");
     uint8_t command_id[16];
-    assert(edge_ws_gateway_write(test.app, &raw, command_id, monotonic_ms() + 3000U) == 0U);
-    const uint64_t until = monotonic_ms() + 3000U;
-    while (pending_count(&test) && monotonic_ms() < until)
+    assert(edge_ws_gateway_write(test.app, &raw, command_id, edge_monotonic_ms() + 3000U) == 0U);
+    const uint64_t until = edge_monotonic_ms() + 3000U;
+    while (pending_count(&test) && edge_monotonic_ms() < until)
         step(&test);
     assert(pending_count(&test) == 0U && test.writes == 3U && test.registers[30] == 250U);
     const uint16_t raw_readback[] = {0x4039,0,0,0}; /* Engineering 25. */
@@ -807,8 +807,8 @@ static void verify_same_interface_event_preserves_recovery(void) {
     fault_port = test.gateway_port;
     damage_gateway_listener = true;
     const int trigger = connect_north(&test);
-    const uint64_t until = monotonic_ms() + 2000U;
-    while (damage_gateway_listener && monotonic_ms() < until)
+    const uint64_t until = edge_monotonic_ms() + 2000U;
+    while (damage_gateway_listener && edge_monotonic_ms() < until)
         step(&test);
     assert(!damage_gateway_listener && !edge_modbus_gateway_listening(test.app->gateway_server));
     close(trigger);
@@ -817,8 +817,8 @@ static void verify_same_interface_event_preserves_recovery(void) {
     edge_ws_gateway_network_changed(test.app, true);
     expect_read(&test, existing, 2U, 0U, 1U, expected);
     block_gateway_bind = false;
-    const uint64_t retry_until = monotonic_ms() + 2000U;
-    while (!edge_modbus_gateway_listening(test.app->gateway_server) && monotonic_ms() < retry_until)
+    const uint64_t retry_until = edge_monotonic_ms() + 2000U;
+    while (!edge_modbus_gateway_listening(test.app->gateway_server) && edge_monotonic_ms() < retry_until)
         step(&test);
     assert(edge_modbus_gateway_listening(test.app->gateway_server));
     const int reopened = connect_north(&test);

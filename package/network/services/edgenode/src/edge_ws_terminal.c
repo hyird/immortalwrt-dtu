@@ -41,7 +41,7 @@ static void send_terminal_close(edge_ws_session *session, const uint8_t terminal
                             sizeof(output->payload.terminal_close.terminal_id.bytes),
                             terminal_id, 16U);
     output->payload.terminal_close.exit_code = exit_code;
-    safe_copy(output->payload.terminal_close.reason,
+    edge_copy_text(output->payload.terminal_close.reason,
               sizeof(output->payload.terminal_close.reason), reason);
     edge_ws_send_envelope(session, output);
 }
@@ -108,7 +108,7 @@ static void terminal_sync_watchers(edge_ws_session *session) {
     ev_timer_stop(session->app->loop, &term->timer);
     ev_tstamp delay = 0.05;
     if (term->output_size) {
-        const uint64_t now = monotonic_ms();
+        const uint64_t now = edge_monotonic_ms();
         const uint64_t remaining_ms =
             term->output_deadline_ms > now ? term->output_deadline_ms - now : 0U;
         delay = remaining_ms ? (ev_tstamp)remaining_ms / 1000.0 : 0.001;
@@ -240,10 +240,10 @@ void edge_ws_handle_terminal_close(edge_ws_session *session,
     }
 }
 
-void edge_ws_terminal_io(struct ev_loop *loop, struct ev_io *watcher,
+static void edge_ws_terminal_io(struct ev_loop *loop, struct ev_io *watcher,
                          int events) {
     (void)loop;
-    edge_ws_session *session = session_from_terminal_io(watcher);
+    edge_ws_session *session = watcher->data;
     edge_ws_terminal_state *term = &session->terminal;
     if (!term->open)
         return;
@@ -273,7 +273,7 @@ void edge_ws_terminal_io(struct ev_loop *loop, struct ev_io *watcher,
             ++term->output_sequence;
             term->output_sent = send_terminal_output(session);
             term->output_deadline_ms =
-                monotonic_ms() + EDGE_TERMINAL_ACK_TIMEOUT_MS;
+                edge_monotonic_ms() + EDGE_TERMINAL_ACK_TIMEOUT_MS;
         }
         if (closed) {
             term->open = false; /* edge_terminal_read already closed the PTY. */
@@ -285,18 +285,25 @@ void edge_ws_terminal_io(struct ev_loop *loop, struct ev_io *watcher,
     terminal_sync_watchers(session);
 }
 
-void edge_ws_terminal_timer(struct ev_loop *loop, struct ev_timer *timer,
+static void edge_ws_terminal_timer(struct ev_loop *loop, struct ev_timer *timer,
                             int events) {
     (void)loop;
     (void)events;
-    edge_ws_session *session = session_from_terminal(timer);
+    edge_ws_session *session = timer->data;
     edge_ws_terminal_state *term = &session->terminal;
     if (!term->open)
         return;
-    if (term->output_size && monotonic_ms() >= term->output_deadline_ms) {
+    if (term->output_size && edge_monotonic_ms() >= term->output_deadline_ms) {
         stage_terminal_input_ack(session, term->input_ack_sequence);
         edge_ws_fail_terminal(session, "terminal output acknowledgement timed out");
         return;
     }
     terminal_transport_writable(session);
+}
+
+void edge_ws_terminal_init(edge_ws_session *session) {
+    ev_io_init(&session->terminal.io, edge_ws_terminal_io, 0, EV_READ);
+    session->terminal.io.data = session;
+    ev_timer_init(&session->terminal.timer, edge_ws_terminal_timer, 0.0, 0.0);
+    session->terminal.timer.data = session;
 }

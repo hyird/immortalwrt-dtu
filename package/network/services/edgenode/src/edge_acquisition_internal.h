@@ -306,45 +306,12 @@ struct edge_acquisition_message {
     } payload;
 };
 
-static inline void set_error(char *error, size_t size, const char *message) {
-    edge_set_error(error, size, message);
-}
-
-static inline void copy_text(char *output, size_t capacity, const char *input) {
-    edge_copy_text(output, capacity, input);
-}
-
-static inline int64_t current_ms(void) {
-    return edge_realtime_ms();
-}
-
-static inline uint64_t monotonic_milliseconds(void) {
-    return edge_monotonic_ms();
-}
-
-static inline bool random_bytes(uint8_t *output, size_t size) {
-    return edge_random_bytes(output, size);
-}
-
-static inline speed_t baud_rate(uint32_t value) {
-    return edge_serial_baud_speed(value);
-}
-
 static inline void close_fd(int *fd) {
     if (*fd >= 0) {
         close(*fd);
         *fd = -1;
     }
 }
-
-static inline bool same_id(const void *field, const uint8_t id[16]) {
-    pb_size_t size = 0U;
-    memcpy(&size, field, sizeof(size));
-    return size == 16U && memcmp((const uint8_t *)field + sizeof(size), id, 16U) == 0;
-}
-
-/* Shared across acquisition translation units; IDs are not cryptographic keys. */
-void record_id(uint64_t now_ms, uint8_t output[16]);
 
 static inline size_t acquisition_message_size(uint32_t payload_size) {
     return offsetof(edge_acquisition_message, payload) + payload_size;
@@ -386,7 +353,7 @@ static inline bool command_clock_generation_is_current(const edge_acquisition *a
 }
 
 static inline bool command_first_write_is_valid(edge_acquisition_device *device) {
-    const uint64_t now = monotonic_milliseconds();
+    const uint64_t now = edge_monotonic_ms();
     const uint32_t generation =
         command_clock_current_generation(device->owner, device->platform_id);
     if (device->command_clock_generation == 0U ||
@@ -510,6 +477,18 @@ void edge_acq_worker_progress(edge_acquisition *acquisition);
 edge_acquisition_device *edge_acq_find_device(edge_acquisition *acquisition,
                                               const uint8_t platform_id[16],
                                               const uint8_t id[16]);
+void edge_acq_drain_worker(edge_acquisition *acquisition, uint64_t now_ms);
+
+/* Configuration (edge_acquisition_config.c) */
+void edge_acq_release_resources(edge_acquisition *acquisition);
+
+/* Reporting and device runtime callbacks (edge_acquisition_report.c) */
+extern const edge_device_driver edge_acq_driver;
+/* Shared across acquisition translation units; IDs are not cryptographic keys. */
+void record_id(uint64_t now_ms, uint8_t output[16]);
+void edge_acq_apply_telemetry_format(edge_acquisition *acquisition,
+                                     const uint8_t platform_id[16], bool raw);
+void edge_acq_clear_derived_pending(edge_acquisition_device *device);
 void edge_acq_publish_gateway_value(edge_acquisition_device *device,
                                     const iot_edge_v1_TelemetryValue *value,
                                     int64_t observed_at_ms);
@@ -521,11 +500,7 @@ void edge_acq_acquisition_status_local(edge_acquisition *acquisition,
                                        iot_edge_v1_DeviceStatusReport *report);
 void edge_acq_log_report_result(edge_acquisition_device *device,
                                 edge_local_report_result result, size_t frames);
-bool edge_acq_publish_acquisition_cycle(edge_acquisition_device *device,
-                                        const uint8_t platform_id[16],
-                                        iot_edge_v1_TelemetryRecord *record);
 bool edge_acq_publish_derived_expiry(edge_acquisition_device *device);
-void edge_acq_drain_worker(edge_acquisition *acquisition, uint64_t now_ms);
 
 /* Transport & Netlink functions (edge_acquisition_transport.c) */
 void edge_acq_device_detail(const edge_acquisition_device *device, const char *operation,
@@ -535,17 +510,6 @@ void edge_acq_log_io_result(edge_acquisition_device *device, edge_io_result resu
 void edge_acq_log_incomplete_sample(edge_acquisition_device *device);
 int edge_acq_open_link_monitor(void);
 void edge_acq_drain_link_events(edge_acquisition *acquisition, int link_fd);
-void edge_acq_debug_acquisition_state(edge_acquisition_device *device, const char *state);
-void edge_acq_finish_debug_acquisition(edge_acquisition_device *device, edge_io_result result);
-void edge_acq_debug_packet_with_id(edge_acquisition_device *device, const uint8_t id[16],
-                                   const char *direction, const uint8_t *data,
-                                   size_t size, bool identified, bool device_only);
-void edge_acq_debug_packet(edge_acquisition_device *device, const char *direction,
-                           const uint8_t *data, size_t size, bool identified, bool device_only);
-void edge_acq_debug_request_status(edge_acquisition_device *device, const char *status,
-                                   const char *reason, bool finished);
-void edge_acq_debug_request_begin(edge_acquisition_device *device,
-                                  const uint8_t *request, size_t size);
 int edge_acq_open_serial(const iot_edge_v1_SerialSettings *settings);
 bool edge_acq_prepare_serial_task(edge_acquisition_device *device);
 edge_io_result edge_acq_device_connect(void *context);
@@ -560,12 +524,24 @@ edge_io_result edge_acq_write_command_exchange(edge_acquisition_device *device,
                                                size_t *response_size);
 edge_io_result edge_acq_device_handshake(void *context);
 
-/* Codec & Protocol Read/Write functions (edge_acquisition_codec.c) */
-uint8_t edge_acq_modbus_function(const char *type);
-void edge_acq_release_response(edge_acquisition_response *response);
+/* Packet debugging (edge_acquisition_debug.c) */
+void edge_acq_debug_acquisition_state(edge_acquisition_device *device, const char *state);
+void edge_acq_finish_debug_acquisition(edge_acquisition_device *device, edge_io_result result);
+/* A NULL id generates one identity shared by all fragments. */
+void edge_acq_debug_packet(edge_acquisition_device *device, const uint8_t id[16],
+                           const char *direction, const uint8_t *data,
+                           size_t size, bool identified, bool device_only);
+void edge_acq_debug_request_status(edge_acquisition_device *device, const char *status,
+                                   const char *reason, bool finished);
+void edge_acq_debug_request_begin(edge_acquisition_device *device,
+                                  const uint8_t *request, size_t size);
 void edge_acq_publish_debug_value(edge_acquisition_device *device,
                                   const uint8_t packet_id[16],
                                   const iot_edge_v1_TelemetryValue *value);
+
+/* Codec & Protocol Read/Write functions (edge_acquisition_codec.c) */
+uint8_t edge_acq_modbus_function(const char *type);
+void edge_acq_release_response(edge_acquisition_response *response);
 void edge_acq_fill_point_value(edge_acquisition_device *device,
                                edge_acquisition_point *point,
                                const uint8_t *raw, size_t size,

@@ -9,15 +9,9 @@
 
 #include <pb_decode.h>
 
+#include "edge_protocol.h"
+#include "edge_serial.h"
 #include "edge_util.h"
-
-#define set_error edge_set_error
-
-static bool same_id(const void *field, const uint8_t id[16]) {
-    pb_size_t size = 0U;
-    memcpy(&size, field, sizeof(size));
-    return size == 16U && memcmp((const uint8_t *)field + sizeof(size), id, 16U) == 0;
-}
 
 static const uint8_t *id_bytes(const void *field) {
     return (const uint8_t *)field + sizeof(pb_size_t);
@@ -38,7 +32,7 @@ edge_runtime_config_endpoint(const edge_runtime_config *config, const uint8_t id
     for (uint32_t index = 0; index < config->item_count; ++index) {
         const iot_edge_v1_ConfigItem *item = &config->items[index];
         if (item->which_item == iot_edge_v1_ConfigItem_endpoint_tag &&
-            same_id(&item->item.endpoint.endpoint_id, id))
+            edge_protocol_same_id(&item->item.endpoint.endpoint_id, id))
             return &item->item.endpoint;
     }
     return NULL;
@@ -51,7 +45,7 @@ edge_runtime_config_device(const edge_runtime_config *config, const uint8_t id[1
     for (uint32_t index = 0; index < config->item_count; ++index) {
         const iot_edge_v1_ConfigItem *item = &config->items[index];
         if (item->which_item == iot_edge_v1_ConfigItem_device_tag &&
-            same_id(&item->item.device.device_id, id))
+            edge_protocol_same_id(&item->item.device.device_id, id))
             return &item->item.device;
     }
     return NULL;
@@ -88,10 +82,8 @@ static bool valid_dtu(const iot_edge_v1_DtuConfig *value) {
         (value->heartbeat_interval_sec && !value->heartbeat.size)) return false;
     if (value->south_mode == iot_edge_v1_LinkMode_LINK_MODE_SERIAL) {
         const iot_edge_v1_SerialSettings *s = &value->serial;
-        const bool baud = edge_serial_baud_speed(s->baud_rate) != 0;
-        return value->has_serial && !strncmp(s->channel, "/dev/", 5) && baud &&
-            s->data_bits >= 5U && s->data_bits <= 8U && s->stop_bits >= 1U && s->stop_bits <= 2U &&
-            (!strcmp(s->parity, "none") || !strcmp(s->parity, "even") || !strcmp(s->parity, "odd")) &&
+        return value->has_serial && !strncmp(s->channel, "/dev/", 5) &&
+            edge_serial_settings_valid(s) &&
             s->rs485_rts_delay_before_us <= 1000000U && s->rs485_rts_delay_after_us <= 1000000U;
     }
     return (value->south_mode == iot_edge_v1_LinkMode_LINK_MODE_TCP_CLIENT ||
@@ -255,7 +247,7 @@ static bool valid_external_io(const edge_runtime_config *config, uint32_t index)
         const iot_edge_v1_ConfigItem *other = &config->items[other_index];
         if (other->which_item != iot_edge_v1_ConfigItem_external_io_tag) continue;
         const iot_edge_v1_ExternalIoPointConfig *previous = &other->item.external_io;
-        if (same_id(&previous->device_id, point->device_id.bytes) &&
+        if (edge_protocol_same_id(&previous->device_id, point->device_id.bytes) &&
             (!strcmp(previous->point_id, point->point_id) || !strcmp(previous->channel, point->channel))) return false;
         if (point->kind == iot_edge_v1_ExternalIoKind_EXTERNAL_IO_DO && !strcmp(previous->channel, point->channel)) return false;
     }
@@ -267,7 +259,7 @@ bool edge_runtime_config_load(edge_runtime_config *output,
                               char *error, size_t error_size) {
     if (output == NULL || snapshot == NULL || snapshot->revision == 0U ||
         snapshot->received_count != snapshot->item_count) {
-        set_error(error, error_size, "configuration snapshot is incomplete");
+        edge_set_error(error, error_size, "configuration snapshot is incomplete");
         return false;
     }
     edge_runtime_config candidate = {0};
@@ -277,7 +269,7 @@ bool edge_runtime_config_load(edge_runtime_config *output,
     if (candidate.item_count != 0U) {
         candidate.items = calloc(candidate.item_count, sizeof(*candidate.items));
         if (candidate.items == NULL) {
-            set_error(error, error_size, "configuration memory allocation failed");
+            edge_set_error(error, error_size, "configuration memory allocation failed");
             return false;
         }
     }
@@ -288,7 +280,7 @@ bool edge_runtime_config_load(edge_runtime_config *output,
         if (!source->present ||
             !pb_decode(&stream, iot_edge_v1_ConfigItem_fields, &candidate.items[index])) {
             edge_runtime_config_free(&candidate);
-            set_error(error, error_size, "configuration item decode failed");
+            edge_set_error(error, error_size, "configuration item decode failed");
             return false;
         }
         const iot_edge_v1_ConfigItem *item = &candidate.items[index];
@@ -316,13 +308,13 @@ bool edge_runtime_config_load(edge_runtime_config *output,
             valid = valid_point(&candidate, item);
         if (!valid) {
             edge_runtime_config_free(&candidate);
-            set_error(error, error_size, "configuration reference or value is invalid");
+            edge_set_error(error, error_size, "configuration reference or value is invalid");
             return false;
         }
     }
     if (!edge_derived_validate_config(&candidate)) {
         edge_runtime_config_free(&candidate);
-        set_error(error, error_size, "derived point dependency is invalid or unordered");
+        edge_set_error(error, error_size, "derived point dependency is invalid or unordered");
         return false;
     }
     edge_runtime_config_free(output);

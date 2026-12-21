@@ -1,21 +1,9 @@
 #include "edge_ws_internal.h"
 
-static void send_outbox_window(edge_ws_session *session);
-static bool send_io_status(edge_ws_session *session);
-static bool send_heartbeat(edge_ws_session *session);
-
-static void invalidate_command_clock(edge_ws_session *session) {
-    const bool was_valid = session->command_clock.valid;
-    edge_command_clock_invalidate(&session->command_clock);
-    if (was_valid)
-        edge_acquisition_invalidate_command_clock(session->app->acquisition,
-                                                 session->config->id);
-}
-
 static void traffic_ready(struct ev_loop *loop, struct ev_io *watcher, int events) {
     (void)loop;
     (void)events;
-    edge_ws_app *app = (edge_ws_app *)((uint8_t *)watcher - offsetof(edge_ws_app, traffic_io));
+    edge_ws_app *app = watcher->data;
     edge_traffic_drain(&app->traffic);
 }
 
@@ -27,46 +15,6 @@ edge_ws_session *edge_ws_session_for_platform(edge_ws_app *app,
         if (memcmp(app->sessions[index].config->id, platform_id, 16U) == 0)
             return &app->sessions[index];
     return NULL;
-}
-
-static const char *command_state_name(iot_edge_v1_CommandState state) {
-    switch (state) {
-    case iot_edge_v1_CommandState_COMMAND_STATE_ACCEPTED:
-        return "accepted";
-    case iot_edge_v1_CommandState_COMMAND_STATE_RUNNING:
-        return "running";
-    case iot_edge_v1_CommandState_COMMAND_STATE_SUCCEEDED:
-        return "succeeded";
-    case iot_edge_v1_CommandState_COMMAND_STATE_READBACK_MISMATCH:
-        return "readback-mismatch";
-    case iot_edge_v1_CommandState_COMMAND_STATE_DEVICE_OFFLINE:
-        return "device-offline";
-    case iot_edge_v1_CommandState_COMMAND_STATE_TIMED_OUT:
-        return "timed-out";
-    case iot_edge_v1_CommandState_COMMAND_STATE_REJECTED:
-        return "rejected";
-    case iot_edge_v1_CommandState_COMMAND_STATE_FAILED:
-        return "failed";
-    default:
-        return "unknown";
-    }
-}
-
-static const char *firmware_state_name(iot_edge_v1_FirmwareUpdateState state) {
-    switch (state) {
-    case iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_ACCEPTED:
-        return "accepted";
-    case iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_DOWNLOADING:
-        return "receiving";
-    case iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_VERIFYING:
-        return "verifying";
-    case iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FLASHING:
-        return "flashing";
-    case iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED:
-        return "failed";
-    default:
-        return "unknown";
-    }
 }
 
 void edge_ws_log_uuid_task(const edge_ws_session *session, const char *type,
@@ -89,21 +37,10 @@ void edge_ws_log_uuid_task(const edge_ws_session *session, const char *type,
         "task", type, detail);
 }
 
-void edge_ws_sync_acquisition_io(edge_ws_app *app) {
-    const int fd = edge_acquisition_event_fd(app->acquisition);
-    if (ev_is_active(&app->acquisition_io) && app->acquisition_io.fd == fd)
-        return;
-    ev_io_stop(app->loop, &app->acquisition_io);
-    if (fd >= 0) {
-        ev_io_set(&app->acquisition_io, fd, EV_READ);
-        ev_io_start(app->loop, &app->acquisition_io);
-    }
-}
-
 bool edge_ws_init_envelope(edge_ws_session *session,
                            iot_edge_v1_Envelope *envelope) {
     uint8_t random[10];
-    if (!random_bytes(random, sizeof(random))) {
+    if (!edge_random_bytes(random, sizeof(random))) {
         edge_log_local_fault(session->config->id, NULL, 0U,
                              EDGE_LOCAL_FAULT_CONFIG, 8U);
         return false;
@@ -111,7 +48,7 @@ bool edge_ws_init_envelope(edge_ws_session *session,
     const bool initialized = edge_protocol_init_envelope(
         envelope, session->config->id,
         session->enrolled ? session->node_id : NULL,
-        session->session_epoch, ++session->sequence, now_ms(), random);
+        session->session_epoch, ++session->sequence, edge_realtime_ms(), random);
     if (!initialized)
         edge_log_local_fault(session->config->id, NULL, 0U,
                              EDGE_LOCAL_FAULT_CONFIG, 10U);
@@ -141,592 +78,8 @@ bool edge_ws_send_envelope(edge_ws_session *session,
     return sent;
 }
 
-static bool send_report(edge_ws_session *session, iot_edge_v1_Envelope *envelope,
-                        edge_report_snapshot *snapshot, bool force) {
-    edge_report_snapshot candidate = {0};
-    const edge_report_decision decision = edge_report_prepare(snapshot, envelope, force, &candidate);
-    if (decision == EDGE_REPORT_UNCHANGED) return true;
-    if (decision == EDGE_REPORT_ERROR) {
-        /* Allocation/encoding failure and event-bearing reports must not hide changes. */
-        edge_report_free(snapshot);
-        return edge_ws_send_envelope(session, envelope);
-    }
-    const bool sent = edge_ws_send_envelope(session, envelope);
-    if (sent) {
-        edge_report_free(snapshot);
-        *snapshot = candidate;
-    } else {
-        edge_report_free(&candidate);
-    }
-    return sent;
-}
-
-static bool capability_pending(const edge_ws_app *app) {
-    for (size_t i = 0; i < app->config->platform_count; ++i)
-        if (app->sessions[i].capability_pending)
-            return true;
-    return false;
-}
-
-static void clear_report_snapshots(edge_ws_session *session) {
-    edge_report_free(&session->capability_snapshot);
-    edge_report_free(&session->device_snapshot);
-    for (size_t i = 0; i < 8; ++i) edge_report_free(&session->dtu.snapshots[i]);
-    session->capability_config_retry_done = false;
-    session->capability_pending = session->capability_force = session->capability_blocked = false;
-    if (!capability_pending(session->app)) {
-        ev_timer_stop(session->app->loop, &session->app->capability_timer);
-        session->app->capability_retry_sec = 0U;
-    }
-}
-
-static void send_dtu_status(edge_ws_session *session) {
-    if (!session->websocket_open || !session->enrolled) return;
-    for (size_t i = 0; i < session->dtu.status_count; ++i) {
-        if (!session->dtu.status_dirty[i]) continue;
-        if (edge_ws_transport_queued_bytes(&session->transport) >= 65536) break;
-        iot_edge_v1_Envelope *envelope = &session->app->envelope;
-        if (!edge_ws_init_envelope(session, envelope)) return;
-        envelope->which_payload = iot_edge_v1_Envelope_dtu_status_tag;
-        envelope->payload.dtu_status = session->dtu.status[i];
-        if (send_report(session, envelope, &session->dtu.snapshots[i], false))
-            session->dtu.status_dirty[i] = false;
-    }
-}
-
-void edge_ws_acquisition_dtu(void *context, const uint8_t platform_id[16],
-                             const iot_edge_v1_DtuStatus *status) {
-    if (status->error[0] != '\0')
-        edge_log_local_fault(platform_id, NULL, 0U,
-                             EDGE_LOCAL_FAULT_DTU, 1U);
-    edge_ws_app *app = context;
-    edge_ws_session *session = edge_ws_session_for_platform(app, platform_id);
-    if (!session) return;
-    size_t index = 0;
-    while (index < session->dtu.status_count &&
-           memcmp(session->dtu.status[index].channel_id.bytes, status->channel_id.bytes, 16)) ++index;
-    if (index >= 8) return;
-    if (index == session->dtu.status_count) ++session->dtu.status_count;
-    session->dtu.status[index] = *status;
-    session->dtu.status_dirty[index] = true;
-    send_dtu_status(session);
-}
-
-void edge_ws_acquisition_io_capability(void *context, const edge_external_io_snapshot *snapshot) {
-    (void)snapshot;
-    edge_ws_app *app = context;
-    for (size_t i = 0; i < app->config->platform_count; ++i) {
-        edge_ws_session *session = &app->sessions[i];
-        edge_ws_queue_capability_report(session, false);
-        (void)send_io_status(session);
-    }
-}
-
-void edge_ws_acquisition_serial(void *context, const uint8_t platform_id[16],
-                                const iot_edge_v1_SerialDebugEvent *event) {
-    edge_ws_app *app = context;
-    edge_ws_session *session = edge_ws_session_for_platform(app, platform_id);
-    if (!session || !session->websocket_open || !session->enrolled ||
-        !session->serial_debug.active || event->session_id.size != 16 ||
-        memcmp(session->serial_debug.id, event->session_id.bytes, 16)) return;
-    session->serial_debug.sequence = event->sequence;
-    if (!strcmp(event->kind, "closed")) session->serial_debug.active = false;
-    // Sequence gaps identify discarded monitoring samples without blocking acquisition.
-    if (edge_ws_transport_queued_bytes(&session->transport) >= 65536) return;
-    iot_edge_v1_Envelope *envelope = &app->envelope;
-    if (!edge_ws_init_envelope(session, envelope)) return;
-    envelope->which_payload = iot_edge_v1_Envelope_serial_debug_event_tag;
-    envelope->payload.serial_debug_event = *event;
-    (void)edge_ws_send_envelope(session, envelope);
-}
-
-void edge_ws_close_serial_debug(edge_ws_session *session, const char *reason) {
-    if (!session->serial_debug.active) return;
-    iot_edge_v1_SerialDebugRequest request = iot_edge_v1_SerialDebugRequest_init_zero;
-    edge_protocol_set_bytes(&request.session_id, 16, session->serial_debug.id, 16);
-    request.request_sequence = UINT64_MAX;
-    safe_copy(request.action, sizeof(request.action), "close");
-    (void)edge_acquisition_serial_request(session->app->acquisition, session->config->id, &request);
-    iot_edge_v1_SerialDebugEvent event = iot_edge_v1_SerialDebugEvent_init_zero;
-    edge_protocol_set_bytes(&event.session_id, 16, session->serial_debug.id, 16);
-    event.sequence = ++session->serial_debug.sequence;
-    event.occurred_at_ms = now_ms();
-    safe_copy(event.kind, sizeof(event.kind), "closed");
-    safe_copy(event.message, sizeof(event.message), reason);
-    edge_ws_acquisition_serial(session->app, session->config->id, &event);
-    session->serial_debug.active = false;
-}
-
-void edge_ws_acquisition_debug(void *context, const uint8_t platform_id[16], const iot_edge_v1_RawPacket *packet) {
-    edge_ws_app *app = context;
-    edge_ws_session *session = edge_ws_session_for_platform(app, platform_id);
-    if (!session || !session->websocket_open || !session->enrolled) return;
-    iot_edge_v1_Envelope *envelope = &app->envelope;
-    if (!edge_ws_init_envelope(session, envelope)) return;
-    envelope->which_payload = iot_edge_v1_Envelope_raw_packet_tag;
-    envelope->payload.raw_packet = *packet;
-    (void)edge_ws_send_envelope(session, envelope);
-}
-
-static bool enqueue_for_session(edge_ws_session *session, const uint8_t ack_id[16],
-                                const iot_edge_v1_Envelope *envelope) {
-    if (envelope->platform_id.size != 16U ||
-        memcmp(envelope->platform_id.bytes, session->config->id, 16U) != 0)
-        return false;
-    edge_ws_app *app = session->app;
-    size_t size = 0U;
-    const char *error = NULL;
-    const bool encoded = edge_protocol_encode(envelope, app->wire, sizeof(app->wire), &size, &error);
-    if (!encoded || !edge_spool_outbox_put_priority(&session->spool, ack_id, app->wire, size,
-                                                    edge_protocol_outbox_priority(envelope))) {
-        syslog(LOG_ERR, "cannot queue nanopb message for origin platform %s: %s",
-               session->config->name, error != NULL ? error : "tmpfs spool rejected");
-        edge_log_local_fault(session->config->id, NULL, 0U,
-                             EDGE_LOCAL_FAULT_PARENT_OUTBOX, encoded ? 7U : 8U);
-        return false;
-    }
-    send_outbox_window(session);
-    return true;
-}
-
-bool edge_ws_acquisition_telemetry(void *context,
-                                   const uint8_t platform_id[16],
-                                   const iot_edge_v1_TelemetryRecord *record) {
-    edge_ws_app *app = context;
-    edge_ws_session *session = edge_ws_session_for_platform(app, platform_id);
-    const uint8_t *device_id = record != NULL && record->device_id.size == 16U
-        ? record->device_id.bytes : NULL;
-    const unsigned protocol = record != NULL ? (unsigned)record->protocol : 0U;
-    if (session == NULL || record == NULL || record->record_id.size != 16U) {
-        edge_log_local_fault(platform_id, device_id, protocol,
-                             EDGE_LOCAL_FAULT_PARENT_OUTBOX, 1U);
-        return false;
-    }
-    iot_edge_v1_Envelope *envelope = &session->app->envelope;
-    if (!edge_ws_init_envelope(session, envelope)) {
-        edge_log_local_fault(platform_id, device_id, protocol,
-                             EDGE_LOCAL_FAULT_PARENT_OUTBOX, 2U);
-        return false;
-    }
-    envelope->which_payload = iot_edge_v1_Envelope_telemetry_batch_tag;
-    envelope->payload.telemetry_batch.records_count = 1U;
-    envelope->payload.telemetry_batch.records[0] = *record;
-    const bool queued = enqueue_for_session(session, record->record_id.bytes, envelope);
-    /* Do not release the borrowed arrays owned by the acquisition IPC decoder. */
-    envelope->payload.telemetry_batch.records_count = 0U;
-    edge_log_local_fault(platform_id, device_id, protocol,
-                         EDGE_LOCAL_FAULT_PARENT_OUTBOX, queued ? 0U : 3U);
-    return queued;
-}
-
-bool edge_ws_acquisition_command_result(void *context,
-                                        const uint8_t platform_id[16],
-                                        const iot_edge_v1_CommandResult *result) {
-    edge_ws_app *app = context;
-    if (edge_ws_consume_gateway_result(app, platform_id, result))
-        return true;
-    edge_ws_session *session = edge_ws_session_for_platform(app, platform_id);
-    const uint8_t *device_id = result != NULL && result->device_id.size == 16U
-        ? result->device_id.bytes : NULL;
-    if (session == NULL || result == NULL || result->command_id.size != 16U) {
-        edge_log_local_fault(platform_id, device_id, 0U,
-                             EDGE_LOCAL_FAULT_PARENT_OUTBOX, 4U);
-        return false;
-    }
-    const uint8_t *command_id = result->command_id.bytes;
-    char summary[160];
-    snprintf(summary, sizeof(summary), "actualValues=%u message=%.120s",
-             (unsigned)result->actual_values_count, result->message);
-    edge_ws_log_uuid_task(session, "device-command", command_id,
-                          command_state_name(result->state), summary);
-    iot_edge_v1_Envelope *envelope = &session->app->envelope;
-    if (!edge_ws_init_envelope(session, envelope)) {
-        edge_log_local_fault(platform_id, device_id, 0U,
-                             EDGE_LOCAL_FAULT_PARENT_OUTBOX, 5U);
-        return false;
-    }
-    envelope->which_payload = iot_edge_v1_Envelope_command_result_tag;
-    envelope->payload.command_result = *result;
-    const bool queued = enqueue_for_session(session, command_id, envelope);
-    if (!queued)
-        edge_log_local_fault(platform_id, device_id, 0U,
-                             EDGE_LOCAL_FAULT_PARENT_OUTBOX, 6U);
-    return queued;
-}
-
-static void send_outbox_window(edge_ws_session *session) {
-    if (!session->enrolled || !session->websocket_open)
-        return;
-    while (session->spool.outbox.in_flight < EDGE_OUTBOX_WINDOW) {
-        /* Do not start ACK deadlines for an unbounded local socket backlog. */
-        if (edge_ws_transport_queued_bytes(&session->transport) >= 65536) return;
-        const edge_memory_message *message =
-            edge_spool_outbox_next(&session->spool, monotonic_ms());
-        if (message == NULL)
-            return;
-        uint8_t message_id[16];
-        memcpy(message_id, message->message_id, sizeof(message_id));
-        iot_edge_v1_Envelope *envelope = &session->app->outbox_envelope;
-        const char *error = NULL;
-        if (!edge_protocol_decode(message->payload, message->payload_size, envelope,
-                                  &error)) {
-            syslog(LOG_ERR, "cannot decode tmpfs outbox envelope: %s",
-                   error != NULL ? error : "unknown error");
-            edge_log_local_fault(session->config->id, NULL, 0U,
-                                 EDGE_LOCAL_FAULT_OUTBOX_CORRUPT, 1U);
-            (void)edge_spool_outbox_ack(&session->spool, message_id);
-            continue;
-        }
-        edge_protocol_set_bytes(&envelope->node_id, sizeof(envelope->node_id.bytes),
-                                session->node_id, sizeof(session->node_id));
-        envelope->session_epoch = session->session_epoch;
-        envelope->sequence = ++session->sequence;
-        const iot_edge_v1_TelemetryRecord *record =
-            envelope->which_payload == iot_edge_v1_Envelope_telemetry_batch_tag &&
-            envelope->payload.telemetry_batch.records_count != 0U
-                ? &envelope->payload.telemetry_batch.records[0] : NULL;
-        const uint8_t *device_id = record != NULL && record->device_id.size == 16U
-            ? record->device_id.bytes : NULL;
-        const unsigned protocol = record != NULL ? (unsigned)record->protocol : 0U;
-        const bool sent = edge_ws_send_envelope(session, envelope);
-        if (!sent)
-            edge_log_local_fault(session->config->id, device_id, protocol,
-                                 EDGE_LOCAL_FAULT_OUTBOX_SEND, 1U);
-        edge_protocol_release(envelope);
-        if (!sent) {
-            (void)edge_spool_outbox_retry(&session->spool, message_id);
-            return;
-        }
-    }
-}
-
-static void populate_modem_fields(const edge_ws_session *session,
-                                  bool *modem_available_out,
-                                  char *iccid, size_t iccid_size,
-                                  uint32_t *signal_csq, int32_t *signal_rssi_dbm,
-                                  uint32_t *signal_percent, bool *mobile_registered,
-                                  int32_t *mobile_registration_status,
-                                  iot_edge_v1_ModemSimState *sim_state,
-                                  char *apn, size_t apn_size,
-                                  char *mobile_operator, size_t operator_size,
-                                  bool *mobile_connected,
-                                  char *mobile_ipv4, size_t ipv4_size) {
-    *signal_csq = 99U;
-    *signal_rssi_dbm = -1;
-    *mobile_registration_status = -1;
-    edge_modem_info modem;
-    bool modem_available = false;
-    if (edge_modem_read_status(session->app->config->modem_status_path,
-                               &modem, &modem_available)) {
-        *modem_available_out = modem_available;
-        safe_copy(iccid, iccid_size, modem.iccid);
-        *signal_csq = (uint32_t)modem.csq;
-        *signal_rssi_dbm = modem.rssi_dbm;
-        *signal_percent = modem.signal_percent;
-        *mobile_registered = modem.registered;
-        *mobile_registration_status = modem.registration_status;
-        *sim_state = modem.sim_state;
-        safe_copy(apn, apn_size, modem.apn);
-        safe_copy(mobile_operator, operator_size, modem.mobile_operator);
-        *mobile_connected = modem.connected;
-        safe_copy(mobile_ipv4, ipv4_size, modem.mobile_ipv4);
-    }
-}
-
-static bool send_hello(edge_ws_session *session) {
-    iot_edge_v1_Envelope *envelope = &session->app->envelope;
-    if (!edge_ws_init_envelope(session, envelope))
-        return false;
-    envelope->which_payload = iot_edge_v1_Envelope_hello_tag;
-    iot_edge_v1_Hello *hello = &envelope->payload.hello;
-    safe_copy(hello->imei, sizeof(hello->imei), session->app->config->imei);
-    safe_copy(hello->model, sizeof(hello->model), session->app->config->model);
-    safe_copy(hello->software_version, sizeof(hello->software_version), EDGE_SOFTWARE_VERSION);
-    gethostname(hello->hostname, sizeof(hello->hostname) - 1U);
-    struct utsname system;
-    if (uname(&system) == 0) {
-        safe_copy(hello->architecture, sizeof(hello->architecture), system.machine);
-        safe_copy(hello->openwrt_release, sizeof(hello->openwrt_release), system.release);
-    }
-    hello->last_applied_config_version = session->spool.active_config.revision;
-    hello->supported_protocol_versions_count = 1U;
-    hello->supported_protocol_versions[0] = EDGENODE_PROTOCOL_VERSION;
-    hello->supports_tcp = true;
-    hello->supports_serial = true;
-    hello->supports_network_config = true;
-    hello->supports_terminal = edge_capability_has_terminal();
-    hello->supports_firmware_update = true;
-    hello->supports_firmware_stream = true;
-    hello->supports_sparse_heartbeat = true;
-    hello->supports_status_reporting = true;
-    hello->supports_command_start_before = true;
-    hello->supports_device_config = true;
-    hello->supports_raw_telemetry = true;
-    hello->supports_external_io = access("/etc/init.d/dtu-io", X_OK) == 0;
-    hello->supports_external_io_milliamps = hello->supports_external_io;
-    hello->supports_modbus_gateway = true;
-    hello->supports_modbus_gateway_order = true;
-    hello->supports_modbus_gateway_config = true;
-    hello->supports_derived_output_types = true;
-    hello->supports_node_io = hello->supports_external_io;
-    hello->network_config_version = 5U;
-    hello->supports_logs = true;
-    safe_copy(hello->log_level, sizeof(hello->log_level), edge_log_level());
-    hello->supports_modem_control =
-        session->config->bootstrap && session->app->config->modem_at_port[0] != '\0';
-    populate_modem_fields(
-        session, &hello->modem_available, hello->iccid, sizeof(hello->iccid),
-        &hello->signal_csq, &hello->signal_rssi_dbm, &hello->signal_percent,
-        &hello->mobile_registered, &hello->mobile_registration_status,
-        &hello->sim_state, hello->apn, sizeof(hello->apn),
-        hello->mobile_operator, sizeof(hello->mobile_operator),
-        &hello->mobile_connected, hello->mobile_ipv4, sizeof(hello->mobile_ipv4));
-    session->hello_sent_monotonic_ms = monotonic_ms();
-    const bool sent = edge_ws_send_envelope(session, envelope);
-    if (!sent || session->hello_sent_monotonic_ms == 0U) {
-        session->hello_sent_monotonic_ms = 0U;
-        invalidate_command_clock(session);
-    }
-    return sent;
-}
-
-static bool send_io_status(edge_ws_session *session) {
-    if (!session->node_io || !session->websocket_open || !session->enrolled) return false;
-    const edge_external_io_snapshot *io = edge_acquisition_io_capability(session->app->acquisition);
-    if (!io || !io->supported) return false;
-    iot_edge_v1_Envelope *output = &session->app->envelope;
-    if (!edge_ws_init_envelope(session, output)) return false;
-    output->which_payload = iot_edge_v1_Envelope_external_io_status_tag;
-    iot_edge_v1_ExternalIoStatus *status = &output->payload.external_io_status;
-    status->observed_at_ms = now_ms();
-    status->channels_count = (pb_size_t)io->count;
-    for (size_t i=0; i<io->count; ++i) {
-        iot_edge_v1_ExternalIoChannel *channel = &status->channels[i];
-        safe_copy(channel->channel,sizeof(channel->channel),io->channels[i].channel);
-        channel->kind=io->channels[i].kind;
-        channel->available=io->channels[i].available;
-        channel->controllable=io->channels[i].controllable;
-        if (channel->available && channel->kind == iot_edge_v1_ExternalIoKind_EXTERNAL_IO_AI) {
-            channel->which_value = iot_edge_v1_ExternalIoChannel_milliamps_tag;
-            channel->value.milliamps = (double)io->channels[i].value / 1000.0;
-        } else if (channel->available) {
-            channel->which_value = iot_edge_v1_ExternalIoChannel_digital_value_tag;
-            channel->value.digital_value = io->channels[i].value != 0;
-        }
-    }
-    const bool sent = edge_ws_send_envelope(session, output);
-    if (!sent) edge_ws_transport_close(&session->transport,1011,"IO status enqueue failed");
-    return sent;
-}
-
-static bool send_capability_report(edge_ws_session *session,
-    const iot_edge_v1_CapabilityReport *network, bool force) {
-    iot_edge_v1_Envelope *envelope = &session->app->envelope;
-    if (!edge_ws_init_envelope(session, envelope))
-        return false;
-    envelope->which_payload = iot_edge_v1_Envelope_capability_report_tag;
-    iot_edge_v1_CapabilityReport *report = &envelope->payload.capability_report;
-    safe_copy(report->network_stack, sizeof(report->network_stack), "netifd");
-    report->ttyd_available = edge_capability_has_terminal();
-    report->supports_dtu = true;
-    report->supports_derived_points = true;
-    const edge_external_io_snapshot *io = edge_acquisition_io_capability(session->app->acquisition);
-    if (session->external_io && io && io->supported) {
-        report->supports_external_io = true;
-        report->external_io_channels_count = (pb_size_t)io->count;
-        for (size_t i = 0; i < io->count; ++i) {
-            iot_edge_v1_ExternalIoChannel *channel = &report->external_io_channels[i];
-            safe_copy(channel->channel, sizeof(channel->channel), io->channels[i].channel);
-            channel->kind = io->channels[i].kind;
-            channel->available = io->channels[i].available;
-            channel->controllable = io->channels[i].controllable;
-        }
-    }
-    report->supports_serial_debug = session->app->config->serial_port[0] != '\0';
-    static const iot_edge_v1_Protocol protocols[] = {
-        iot_edge_v1_Protocol_PROTOCOL_MODBUS, iot_edge_v1_Protocol_PROTOCOL_S7,
-        iot_edge_v1_Protocol_PROTOCOL_SL651, iot_edge_v1_Protocol_PROTOCOL_MC,
-        iot_edge_v1_Protocol_PROTOCOL_FINS, iot_edge_v1_Protocol_PROTOCOL_DLT645,
-        iot_edge_v1_Protocol_PROTOCOL_EXTERNAL_IO
-    };
-    _Static_assert(sizeof(protocols) <= sizeof(report->supported_protocols),
-                   "capability protocol array is too small");
-    report->supported_protocols_count = sizeof(protocols) / sizeof(protocols[0]);
-    memcpy(report->supported_protocols, protocols, sizeof(protocols));
-    report->interfaces_count = network->interfaces_count;
-    memcpy(report->interfaces, network->interfaces,
-           network->interfaces_count * sizeof(network->interfaces[0]));
-    report->networks_count = network->networks_count;
-    memcpy(report->networks, network->networks,
-           network->networks_count * sizeof(network->networks[0]));
-    report->has_managed_network = network->has_managed_network;
-    if (report->has_managed_network)
-        report->managed_network = network->managed_network;
-    report->has_vpn = session->vpn_capability_ready;
-    if (report->has_vpn)
-        report->vpn = session->vpn_capability;
-    if (session->app->config->serial_port[0] != '\0') {
-        report->serial_ports_count = 1U;
-        iot_edge_v1_SerialCapability *serial = &report->serial_ports[0];
-        safe_copy(serial->path, sizeof(serial->path), session->app->config->serial_port);
-        safe_copy(serial->display_name, sizeof(serial->display_name),
-                  session->app->config->serial_port);
-        serial->available = access(session->app->config->serial_port, R_OK | W_OK) == 0;
-        serial->rs485 = session->app->config->serial_rs485;
-    }
-    return send_report(session, envelope, &session->capability_snapshot, force);
-}
-
-static void arm_capability_report(edge_ws_app *app, bool reset) {
-    struct ev_timer *timer = &app->capability_timer;
-    /* A queued callback or a collection retry already covers the latest state. */
-    if (ev_is_pending(timer) || app->capability_retry_sec)
-        return;
-    const uint64_t now = monotonic_ms();
-    uint64_t delay = 250U;
-    if (ev_is_active(timer)) {
-        if (!reset || now >= app->capability_deadline_ms)
-            return;
-        const uint64_t remaining = app->capability_deadline_ms - now;
-        if (remaining < delay)
-            delay = remaining;
-        ev_timer_stop(app->loop, timer);
-    } else {
-        app->capability_deadline_ms = now + 2000U;
-    }
-    ev_timer_set(timer, (ev_tstamp)delay / 1000.0, 0.);
-    ev_timer_start(app->loop, timer);
-}
-
-void edge_ws_queue_capability_report(edge_ws_session *session, bool force) {
-    if (!session->websocket_open || !session->enrolled)
-        return;
-    session->capability_pending = true;
-    session->capability_force |= force;
-    arm_capability_report(session->app, false);
-}
-
-static void network_inventory_changed(void *context) {
-    edge_ws_app *app = context;
-    bool pending = false;
-    for (size_t index = 0; index < app->config->platform_count; ++index) {
-        edge_ws_session *session = &app->sessions[index];
-        if (session->websocket_open && session->enrolled)
-            pending = session->capability_pending = true;
-    }
-    if (pending)
-        arm_capability_report(app, true);
-}
-
-static void capability_report_timer(struct ev_loop *loop, struct ev_timer *timer, int events) {
-    (void)events;
-    edge_ws_app *app = timer->data;
-    /* Confirmation or rollback schedules a fresh snapshot, not an intermediate one. */
-    if (!capability_pending(app) || edge_mutation_network_active(app)) {
-        app->capability_retry_sec = 0U;
-        return;
-    }
-    iot_edge_v1_CapabilityReport *network = &app->capability_scratch;
-    *network = (iot_edge_v1_CapabilityReport)iot_edge_v1_CapabilityReport_init_zero;
-    if (!edge_capability_collect_network(network, app->config->wan_interface)) {
-        const unsigned previous = app->capability_retry_sec;
-        app->capability_retry_sec = !previous ? 1U : previous >= 15U ? 30U : previous * 2U;
-        ev_timer_set(timer, app->capability_retry_sec, 0.);
-        ev_timer_start(loop, timer);
-        return;
-    }
-    app->capability_retry_sec = 0U;
-    for (size_t index = 0; index < app->config->platform_count; ++index) {
-        edge_ws_session *session = &app->sessions[index];
-        if (!session->capability_pending || !session->websocket_open || !session->enrolled)
-            continue;
-        if (send_capability_report(session, network, session->capability_force))
-            session->capability_pending = session->capability_force = session->capability_blocked = false;
-        else
-            session->capability_blocked = true;
-    }
-}
-
-static void capability_transport_writable(void *context) {
-    edge_ws_session *session = context;
-    if (session->capability_blocked) {
-        session->capability_blocked = false;
-        edge_ws_queue_capability_report(session, false);
-    }
-}
-
-static void report_transport_writable(void *context) {
-    edge_ws_session *session = context;
-    capability_transport_writable(session);
-    if (session->terminal.open && session->terminal.on_writable != NULL)
-        session->terminal.on_writable(session);
-    if (session->initial_report_pending)
-        (void)send_heartbeat(session);
-}
-
-static void handle_log_request(edge_ws_session *session,
-                               const iot_edge_v1_Envelope *input) {
-    const iot_edge_v1_LogRequest *request = &input->payload.log_request;
-    iot_edge_v1_Envelope *output = &session->app->envelope;
-    if (!edge_ws_init_envelope(session, output))
-        return;
-    if (input->message_id.size == 16U)
-        edge_protocol_set_bytes(&output->causation_id,
-                                sizeof(output->causation_id.bytes),
-                                input->message_id.bytes, 16U);
-    output->which_payload = iot_edge_v1_Envelope_log_result_tag;
-    edge_log_query(request, &output->payload.log_result);
-    if (!edge_ws_send_envelope(session, output))
-        edge_log_write("warn", "ws", "log result send failed", "");
-}
-
-static void handle_log_level_request(edge_ws_session *session,
-                                     const iot_edge_v1_Envelope *input) {
-    const iot_edge_v1_LogLevelRequest *request = &input->payload.log_level_request;
-    iot_edge_v1_Envelope *output = &session->app->envelope;
-    if (!edge_ws_init_envelope(session, output))
-        return;
-    edge_log_write("info", "log", "log level request received", request->level);
-    if (input->message_id.size == 16U)
-        edge_protocol_set_bytes(&output->causation_id,
-                                sizeof(output->causation_id.bytes),
-                                input->message_id.bytes, 16U);
-    output->which_payload = iot_edge_v1_Envelope_log_level_result_tag;
-    iot_edge_v1_LogLevelResult *result = &output->payload.log_level_result;
-    if (request->request_id.size == 16U)
-        edge_protocol_set_bytes(&result->request_id,
-                                sizeof(result->request_id.bytes),
-                                request->request_id.bytes, 16U);
-    result->success = edge_log_set_level(request->level);
-    safe_copy(result->level, sizeof(result->level), edge_log_level());
-    safe_copy(result->message, sizeof(result->message),
-              result->success ? "ok" : "invalid log level");
-    if (result->success)
-        edge_log_write("info", "log", "log level changed", result->level);
-    else
-        edge_log_write("warn", "log", "invalid log level", request->level);
-    if (!edge_ws_send_envelope(session, output))
-        edge_log_write("warn", "ws", "log level result send failed", "");
-}
-
-bool edge_ws_send_device_status(edge_ws_session *session, bool force) {
-    if (session == NULL || !session->websocket_open || !session->enrolled ||
-        session->runtime_config.endpoint_count == 0U)
-        return true;
-    iot_edge_v1_Envelope *output = &session->app->envelope;
-    if (!edge_ws_init_envelope(session, output))
-        return false;
-    output->which_payload = iot_edge_v1_Envelope_device_status_report_tag;
-    edge_acquisition_status_for_platform(session->app->acquisition,
-                                         session->config->id,
-                                         &output->payload.device_status_report);
-    if (output->payload.device_status_report.devices_count == 0U)
-        return true;
-    return send_report(session, output, &session->device_snapshot, force);
-}
-
 static void arm_reconnect_timer(edge_ws_session *session) {
-    const uint32_t delay_ms = edge_retry_delay_ms(&session->retry, monotonic_ms());
+    const uint32_t delay_ms = edge_retry_delay_ms(&session->retry, edge_monotonic_ms());
     if (delay_ms == UINT32_MAX)
         return;
     ev_timer_stop(session->app->loop, &session->reconnect_timer);
@@ -737,7 +90,7 @@ static void arm_reconnect_timer(edge_ws_session *session) {
 
 static void uplink_recovered(void *context) {
     edge_ws_app *app = context;
-    const uint64_t now_ms = monotonic_ms();
+    const uint64_t now_ms = edge_monotonic_ms();
     for (size_t index = 0; index < app->config->platform_count; ++index) {
         edge_ws_session *session = &app->sessions[index];
         if (edge_retry_wake(&session->retry, now_ms))
@@ -747,7 +100,7 @@ static void uplink_recovered(void *context) {
 
 static void schedule_reconnect(edge_ws_session *session) {
     edge_ws_vpn_disconnect(session);
-    clear_report_snapshots(session);
+    edge_ws_clear_report_snapshots(session);
     edge_ws_close_serial_debug(session, "platform connection closed");
     edge_spool_outbox_reset(&session->spool);
     session->websocket_open = false;
@@ -757,12 +110,12 @@ static void schedule_reconnect(edge_ws_session *session) {
     session->initial_report_pending = false;
     session->network_probe.nonce = 0U;
     session->hello_sent_monotonic_ms = 0U;
-    invalidate_command_clock(session);
+    edge_ws_invalidate_command_clock(session);
     ev_timer_stop(session->app->loop, &session->liveness_timer);
     ev_timer_stop(session->app->loop, &session->status_report_timer);
     ev_timer_stop(session->app->loop, &session->network_probe.timer);
     edge_ws_reset_terminal_flow(session);
-    edge_retry_failed(&session->retry, monotonic_ms());
+    edge_retry_failed(&session->retry, edge_monotonic_ms());
     arm_reconnect_timer(session);
 }
 
@@ -773,16 +126,16 @@ static void websocket_open(void *user) {
         edge_ws_transport_socket_fd(&session->transport));
     session->websocket_open = true;
     session->hello_sent_monotonic_ms = 0U;
-    invalidate_command_clock(session);
+    edge_ws_invalidate_command_clock(session);
     edge_command_clock_reset(&session->command_clock);
-    edge_retry_transport_connected(&session->retry, monotonic_ms(),
+    edge_retry_transport_connected(&session->retry, edge_monotonic_ms(),
                                    EDGE_APPLICATION_HANDSHAKE_TIMEOUT_MS);
     ev_timer_stop(session->app->loop, &session->reconnect_timer);
     ev_timer_stop(session->app->loop, &session->liveness_timer);
     ev_timer_set(&session->liveness_timer, EDGE_LIVENESS_CHECK_INTERVAL_SEC,
                  EDGE_LIVENESS_CHECK_INTERVAL_SEC);
     ev_timer_start(session->app->loop, &session->liveness_timer);
-    if (!send_hello(session)) {
+    if (!edge_ws_send_hello(session)) {
         edge_ws_transport_close(&session->transport, 1011, "hello failed");
         return;
     }
@@ -808,646 +161,10 @@ static void websocket_close(void *user, int code, const char *reason) {
     schedule_reconnect(session);
 }
 
-static bool valid_origin(const edge_ws_session *session,
-                         const iot_edge_v1_Envelope *envelope) {
-    if (envelope->platform_id.size != 16U ||
-        memcmp(envelope->platform_id.bytes, session->config->id, 16U) != 0)
-        return false;
-    if (session->enrolled &&
-        (envelope->node_id.size != 16U ||
-         memcmp(envelope->node_id.bytes, session->node_id, 16U) != 0 ||
-         envelope->session_epoch != session->session_epoch))
-        return false;
-    return true;
-}
-
-static void handle_device_command(edge_ws_session *session,
-                                  const iot_edge_v1_CommandRequest *request) {
-    uint8_t command_id[16] = {0};
-    uint8_t device_id[16] = {0};
-    if (request->command_id.size == 16U)
-        memcpy(command_id, request->command_id.bytes, sizeof(command_id));
-    if (request->device_id.size == 16U)
-        memcpy(device_id, request->device_id.bytes, sizeof(device_id));
-    char error[257] = {0};
-    uint64_t start_before_monotonic_ms = 0U;
-    uint64_t mapping_valid_until_monotonic_ms = 0U;
-    if (request->node_io_channel[0] && !session->node_io)
-        safe_copy(error,sizeof(error),"node IO control was not negotiated");
-    if (!request->has_start_before_ms ||
-        !edge_command_clock_deadline(&session->command_clock,
-                                     request->start_before_ms, monotonic_ms(),
-                                     &start_before_monotonic_ms,
-                                     &mapping_valid_until_monotonic_ms)) {
-        safe_copy(error, sizeof(error),
-                  "trusted database-time mapping is missing, stale, or deadline expired");
-    }
-    if (error[0] == '\0' &&
-        edge_acquisition_command_for_platform_until(
-            session->app->acquisition, session->config->id, request,
-            start_before_monotonic_ms, mapping_valid_until_monotonic_ms,
-            error, sizeof(error))) {
-        char device_uuid[37];
-        edge_config_format_uuid(device_id, device_uuid);
-        char summary[160];
-        snprintf(summary, sizeof(summary),
-                 "device=%s values=%u timeoutMs=%u readback=%u fastRead=%u/%u",
-                 device_uuid, (unsigned)request->values_count,
-                 request->timeout_ms, request->readback_count,
-                 request->fast_read_duration_sec,
-                 request->fast_read_interval_sec);
-        edge_ws_log_uuid_task(session, "device-command", command_id, "accepted", summary);
-        return;
-    }
-    iot_edge_v1_CommandResult result = iot_edge_v1_CommandResult_init_zero;
-    edge_protocol_set_bytes(&result.command_id, sizeof(result.command_id.bytes),
-                            command_id, sizeof(command_id));
-    if (request->node_io_channel[0]) safe_copy(result.node_io_channel,sizeof(result.node_io_channel),request->node_io_channel);
-    else edge_protocol_set_bytes(&result.device_id,sizeof(result.device_id.bytes),device_id,sizeof(device_id));
-    result.state = iot_edge_v1_CommandState_COMMAND_STATE_REJECTED;
-    result.completed_at_ms = now_ms();
-    safe_copy(result.message, sizeof(result.message),
-              error[0] != '\0' ? error : "edge command rejected");
-    (void)edge_ws_acquisition_command_result(session->app, session->config->id, &result);
-}
-
-static void send_pong(edge_ws_session *session, const iot_edge_v1_Envelope *input) {
-    const uint64_t nonce = input->payload.ping.nonce;
-    uint8_t message_id[16];
-    memcpy(message_id, input->message_id.bytes, sizeof(message_id));
-    iot_edge_v1_Envelope *output = &session->app->envelope;
-    if (!edge_ws_init_envelope(session, output))
-        return;
-    output->which_payload = iot_edge_v1_Envelope_pong_tag;
-    output->payload.pong.nonce = nonce;
-    edge_protocol_set_bytes(&output->causation_id, sizeof(output->causation_id.bytes),
-                            message_id, sizeof(message_id));
-    edge_ws_send_envelope(session, output);
-}
-
-static bool send_firmware_result(edge_ws_session *session, const uint8_t request_id[16],
-                                 iot_edge_v1_FirmwareUpdateState state,
-                                 const char *message, uint64_t downloaded_bytes,
-                                 uint64_t total_bytes, uint32_t progress_percent) {
-    iot_edge_v1_Envelope *output = &session->app->envelope;
-    if (!edge_ws_init_envelope(session, output)) {
-        edge_log_local_fault(session->config->id, NULL, 0U,
-                             EDGE_LOCAL_FAULT_FIRMWARE, 2U);
-        return false;
-    }
-    output->which_payload = iot_edge_v1_Envelope_firmware_update_result_tag;
-    edge_protocol_set_bytes(&output->payload.firmware_update_result.request_id,
-                            sizeof(output->payload.firmware_update_result.request_id.bytes),
-                            request_id, 16U);
-    output->payload.firmware_update_result.state = state;
-    safe_copy(output->payload.firmware_update_result.message,
-              sizeof(output->payload.firmware_update_result.message), message);
-    output->payload.firmware_update_result.downloaded_bytes = downloaded_bytes;
-    output->payload.firmware_update_result.total_bytes = total_bytes;
-    output->payload.firmware_update_result.progress_percent = progress_percent;
-    if (!edge_ws_send_envelope(session, output)) {
-        edge_log_local_fault(session->config->id, NULL, 0U,
-                             EDGE_LOCAL_FAULT_FIRMWARE, 3U);
-        return false;
-    }
-    if (state == iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED)
-        edge_log_local_fault(session->config->id, NULL, 0U,
-                             EDGE_LOCAL_FAULT_FIRMWARE, 1U);
-    return true;
-}
-
-static bool send_firmware_chunk_request(edge_ws_session *session, bool force) {
-    iot_edge_v1_FirmwareChunkRequest request =
-        iot_edge_v1_FirmwareChunkRequest_init_zero;
-    if (!edge_firmware_chunk_request(session->config->id, &request, force))
-        return false;
-    iot_edge_v1_Envelope *output = &session->app->envelope;
-    if (!edge_ws_init_envelope(session, output))
-        return false;
-    output->which_payload = iot_edge_v1_Envelope_firmware_chunk_request_tag;
-    output->payload.firmware_chunk_request = request;
-    return edge_ws_send_envelope(session, output);
-}
-
-void edge_ws_send_network_result(edge_ws_session *session,
-                                 const uint8_t request_id[16], bool success,
-                                 bool rolled_back, const char *message) {
-    if (!success || rolled_back)
-        edge_log_local_fault(session->config->id, NULL, 0U,
-                             EDGE_LOCAL_FAULT_NETWORK_CONFIG,
-                             rolled_back ? 2U : 1U);
-    iot_edge_v1_Envelope *output = &session->app->envelope;
-    if (!edge_ws_init_envelope(session, output))
-        return;
-    output->which_payload = iot_edge_v1_Envelope_network_config_result_tag;
-    edge_protocol_set_bytes(&output->payload.network_config_result.request_id,
-                            sizeof(output->payload.network_config_result.request_id.bytes),
-                            request_id, 16U);
-    output->payload.network_config_result.success = success;
-    output->payload.network_config_result.rolled_back = rolled_back;
-    safe_copy(output->payload.network_config_result.message,
-              sizeof(output->payload.network_config_result.message), message);
-    edge_ws_send_envelope(session, output);
-}
-
-static void send_vpn_result(edge_ws_session *session,
-                            const uint8_t request_id[16], uint64_t config_version,
-                            bool applied, const char *error_message) {
-    if (!applied)
-        edge_log_local_fault(session->config->id, NULL, 0U,
-                             EDGE_LOCAL_FAULT_VPN,
-                             error_message != NULL && strstr(error_message, "stale") != NULL
-                                 ? 1U : 2U);
-    iot_edge_v1_Envelope *output = &session->app->envelope;
-    if (!edge_ws_init_envelope(session, output))
-        return;
-    output->which_payload = iot_edge_v1_Envelope_vpn_config_result_tag;
-    iot_edge_v1_VpnConfigResult *result = &output->payload.vpn_config_result;
-    edge_protocol_set_bytes(&result->request_id, sizeof(result->request_id.bytes),
-                            request_id, 16U);
-    result->config_version = config_version;
-    result->applied = applied;
-    if (!applied) {
-        safe_copy(result->error_code, sizeof(result->error_code),
-                  error_message != NULL && strstr(error_message, "stale") != NULL
-                      ? "stale_config"
-                      : "apply_failed");
-        safe_copy(result->error_message, sizeof(result->error_message),
-                  error_message != NULL ? error_message : "VPN configuration failed");
-    }
-    if (!edge_ws_send_envelope(session, output))
-        edge_log_write("warn", "vpn", "VPN configuration result send failed", "");
-}
-
-void edge_ws_vpn_completed(edge_ws_session *session,
-                           const iot_edge_v1_VpnConfigRequest *request,
-                           bool applied, const char *error) {
-    uint8_t request_id[16] = {0};
-    if (request->request_id.size == sizeof(request_id))
-        memcpy(request_id, request->request_id.bytes, sizeof(request_id));
-    send_vpn_result(session, request_id, request->config_version, applied,
-                    applied ? "" : error);
-    char detail[320];
-    snprintf(detail, sizeof(detail), "version=%" PRIu64 " applied=%u message=%s",
-             request->config_version, applied ? 1U : 0U, applied ? "" : error);
-    edge_log_write(applied ? "info" : "warn", "vpn", "VPN configuration", detail);
-}
-
-void edge_ws_vpn_capability_ready(edge_ws_session *session) {
-    edge_ws_queue_capability_report(session, false);
-}
-
-static void handle_vpn_config(edge_ws_session *session,
-                              const iot_edge_v1_VpnConfigRequest *request) {
-    if (request->request_id.size != 16U || !request->config_version)
-        edge_ws_vpn_completed(session, request, false,
-                               "invalid VPN request identity or version");
-    else if (!edge_ws_vpn_submit(session, request))
-        edge_ws_vpn_completed(session, request, false, "VPN operation queue is busy");
-}
-
-void edge_ws_broadcast_network_result(edge_ws_app *app,
-                                      const uint8_t request_id[16], bool success,
-                                      bool rolled_back, const char *message) {
-    for (size_t index = 0U; index < app->config->platform_count; ++index) {
-        edge_ws_session *session = &app->sessions[index];
-        if (session->websocket_open && session->enrolled)
-            edge_ws_send_network_result(session, request_id, success, rolled_back, message);
-    }
-}
-
-void edge_ws_arm_network_probe(edge_ws_session *session) {
-    session->network_probe.nonce = 0U;
-    ev_timer_stop(session->app->loop, &session->network_probe.timer);
-    ev_timer_set(&session->network_probe.timer, 0., 1.);
-    ev_timer_start(session->app->loop, &session->network_probe.timer);
-}
-
-static void confirm_network_for_session(edge_ws_session *session) {
-    const uint8_t *request_id = session->network_probe.request_id;
-    if (!edge_network_confirm(session->config->id, request_id))
-        return;
-    session->network_probe.nonce = 0U;
-    ev_timer_stop(session->app->loop, &session->network_probe.timer);
-    edge_ws_broadcast_network_result(session->app, request_id, true, false,
-                                     "network configuration confirmed");
-    network_inventory_changed(session->app);
-}
-
-bool edge_ws_report_network_rollback(edge_ws_app *app, const uint8_t *expected_id) {
-    /* The completion handler owns the outcome until it can correlate the ID. */
-    if (app->network_job)
-        return false;
-    uint8_t owner_platform_id[16];
-    uint8_t request_id[16];
-    bool restored;
-    if (!edge_network_take_rollback(owner_platform_id, request_id, &restored))
-        return false;
-    (void)owner_platform_id;
-    edge_ws_broadcast_network_result(app, request_id, false, restored,
-        restored ? "network configuration rolled back"
-                 : "network rollback failed; backup retained for recovery");
-    network_inventory_changed(app);
-    return expected_id != NULL && memcmp(expected_id, request_id, sizeof(request_id)) == 0;
-}
-
-static bool send_heartbeat(edge_ws_session *session) {
-    const uint64_t probe_sent_ms = monotonic_ms();
-    const bool mapping_was_valid = session->command_clock.valid;
-    uint64_t clock_nonce = 0U;
-    if (probe_sent_ms == 0U ||
-        !edge_command_clock_begin_heartbeat(&session->command_clock,
-                                            probe_sent_ms, &clock_nonce)) {
-        invalidate_command_clock(session);
-        return false;
-    }
-    if (mapping_was_valid && !session->command_clock.valid)
-        edge_acquisition_invalidate_command_clock(session->app->acquisition,
-                                                 session->config->id);
-    iot_edge_v1_Envelope *envelope = &session->app->envelope;
-    if (!edge_ws_init_envelope(session, envelope))
-        goto failed;
-    envelope->which_payload = iot_edge_v1_Envelope_heartbeat_tag;
-    iot_edge_v1_Heartbeat *heartbeat = &envelope->payload.heartbeat;
-    edge_traffic_sample(&session->app->traffic,
-        (size_t)(session - session->app->sessions), monotonic_ms(), &heartbeat->tcp_traffic);
-    heartbeat->has_tcp_traffic = heartbeat->tcp_traffic.sample_id != 0U;
-    heartbeat->has_vpn_traffic =
-        edge_vpn_sample(&session->vpn, monotonic_ms(), &heartbeat->vpn_traffic);
-    heartbeat->supports_modem_control =
-        session->config->bootstrap && session->app->config->modem_at_port[0] != '\0';
-    safe_copy(heartbeat->log_level, sizeof(heartbeat->log_level), edge_log_level());
-    populate_modem_fields(
-        session, &heartbeat->modem_available, heartbeat->iccid,
-        sizeof(heartbeat->iccid), &heartbeat->signal_csq,
-        &heartbeat->signal_rssi_dbm, &heartbeat->signal_percent,
-        &heartbeat->mobile_registered, &heartbeat->mobile_registration_status,
-        &heartbeat->sim_state, heartbeat->apn,
-        sizeof(heartbeat->apn), heartbeat->mobile_operator,
-        sizeof(heartbeat->mobile_operator), &heartbeat->mobile_connected,
-        heartbeat->mobile_ipv4, sizeof(heartbeat->mobile_ipv4));
-    struct sysinfo info;
-    if (sysinfo(&info) == 0)
-        heartbeat->uptime_sec = (uint64_t)info.uptime;
-    heartbeat->has_nonce = true;
-    heartbeat->nonce = clock_nonce;
-    heartbeat->active_config_version = session->spool.active_config.revision;
-    heartbeat->managed_endpoint_count = session->runtime_config.endpoint_count;
-    heartbeat->managed_device_count = session->runtime_config.device_count;
-    edge_spool_maintain(&session->spool);
-    heartbeat->outbox_records = session->spool.outbox.count;
-    heartbeat->outbox_bytes = session->spool.outbox.bytes;
-    if (!edge_ws_send_envelope(session, envelope))
-        goto failed;
-    session->last_report_ms = monotonic_ms();
-    if (session->initial_report_pending) {
-        session->initial_report_pending = false;
-        ev_timer_again(session->app->loop, &session->status_report_timer);
-    }
-    return true;
-
-failed:
-    if (session->initial_report_pending) {
-        /* No probe left the node. Keep the HelloAck time mapping and start
-         * a fresh RTT measurement when the transport releases credit. */
-        session->command_clock.pending = false;
-        session->command_clock.pending_nonce = 0U;
-        session->command_clock.pending_sent_monotonic_ms = 0U;
-    } else {
-        invalidate_command_clock(session);
-    }
-    return false;
-}
-
-static void start_status_reports(edge_ws_session *session, unsigned interval, bool immediate) {
-    session->report_interval_sec = (uint16_t)interval;
-    session->initial_report_pending = immediate;
-    ev_timer_stop(session->app->loop, &session->status_report_timer);
-    ev_timer_set(&session->status_report_timer, (ev_tstamp)interval, (ev_tstamp)interval);
-    /* Keep the regular timer as a fallback even if enqueue failed without
-     * outstanding transport credit. HelloAck already handles outbox/rollback. */
-    if (!immediate || !send_heartbeat(session))
-        ev_timer_start(session->app->loop, &session->status_report_timer);
-}
-
-static bool send_status_report(edge_ws_session *session) {
-    if (!send_heartbeat(session))
-        return false;
-    send_outbox_window(session);
-    (void)edge_ws_report_network_rollback(session->app, NULL);
-    return true;
-}
-
-static void handle_firmware_update(edge_ws_session *session,
-                                   const iot_edge_v1_FirmwareUpdateRequest *request) {
-    uint8_t request_id[16] = {0};
-    const uint64_t total_bytes = request->size_bytes;
-    if (request->request_id.size == 16U)
-        memcpy(request_id, request->request_id.bytes, sizeof(request_id));
-    char message[257] = {0};
-    const bool accepted =
-        edge_mutation_can_start_firmware(session->app, message, sizeof(message)) &&
-        edge_firmware_start(session->config->id, request, message, sizeof(message));
-    send_firmware_result(
-        session, request_id,
-        accepted ? iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_ACCEPTED
-                 : iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED,
-        accepted ? "firmware update accepted" : message, 0U, total_bytes, 0U);
-    char summary[160];
-    snprintf(summary, sizeof(summary), "bytes=%" PRIu64 " %.120s",
-             total_bytes, accepted ? "transport=ws" : message);
-    edge_ws_log_uuid_task(session, "firmware-update", request_id,
-                          accepted ? "accepted" : "rejected", summary);
-    if (accepted) {
-        memcpy(session->firmware_request_id, request_id,
-               sizeof(session->firmware_request_id));
-        session->firmware_total_bytes = total_bytes;
-        session->firmware_operation_active = true;
-        ev_timer_stop(session->app->loop, &session->firmware_timer);
-        ev_timer_set(&session->firmware_timer, 0.25, 0.5);
-        ev_timer_start(session->app->loop, &session->firmware_timer);
-        (void)send_firmware_chunk_request(session, true);
-    }
-}
-
-static void flush_firmware_traffic(edge_ws_session *session) {
-    if (session->firmware_traffic_reports_left && send_status_report(session))
-        return;
-    session->firmware_traffic_reports_left = 0U;
-    edge_firmware_mark_traffic_flushed();
-}
-
-static void handle_firmware_chunk(edge_ws_session *session,
-                                  const iot_edge_v1_FirmwareChunk *chunk) {
-    char message[257] = {0};
-    const edge_firmware_chunk_result result = edge_firmware_receive_chunk(
-        session->config->id, chunk, message, sizeof(message));
-    if (result == EDGE_FIRMWARE_CHUNK_NEXT || result == EDGE_FIRMWARE_CHUNK_WAIT)
-        (void)send_firmware_chunk_request(session, result == EDGE_FIRMWARE_CHUNK_NEXT);
-    if (result == EDGE_FIRMWARE_CHUNK_COMPLETE) {
-        /* ACK any outstanding sample first, then report the transfer's final bytes. */
-        session->firmware_traffic_reports_left = 2U;
-        flush_firmware_traffic(session);
-    }
-}
-
-static void dispatch_platform_message(edge_ws_session *session,
-                                      iot_edge_v1_Envelope *envelope) {
-    // Telemetry is node -> platform only; the receive wrapper owns allocations.
-    if (envelope->which_payload == iot_edge_v1_Envelope_telemetry_batch_tag) {
-        edge_ws_transport_close(&session->transport, 1002, "unexpected telemetry");
-        return;
-    }
-    session->last_inbound_ms = monotonic_ms();
-
-    switch (envelope->which_payload) {
-    case iot_edge_v1_Envelope_hello_ack_tag: {
-        iot_edge_v1_HelloAck *ack = &envelope->payload.hello_ack;
-        if (ack->assigned_node_id.size != 16U ||
-            ack->negotiated_protocol_version != EDGENODE_PROTOCOL_VERSION ||
-            ack->session_epoch == 0U) {
-            edge_ws_transport_close(&session->transport, 1002, "invalid hello ack");
-            return;
-        }
-        if (session->enrolled && session->session_epoch == ack->session_epoch)
-            break;
-        const uint64_t hello_ack_received_ms = session->last_inbound_ms;
-        if (ack->has_database_time_ms && session->hello_sent_monotonic_ms != 0U) {
-            const bool was_valid = session->command_clock.valid;
-            const bool accepted = edge_command_clock_accept_hello(
-                &session->command_clock, ack->database_time_ms,
-                session->hello_sent_monotonic_ms, hello_ack_received_ms);
-            if (!accepted && was_valid)
-                edge_acquisition_invalidate_command_clock(session->app->acquisition,
-                                                         session->config->id);
-        } else {
-            invalidate_command_clock(session);
-        }
-        session->hello_sent_monotonic_ms = 0U;
-        memcpy(session->node_id, ack->assigned_node_id.bytes, 16U);
-        session->session_epoch = ack->session_epoch;
-        session->enrolled = true;
-        session->raw_telemetry = ack->raw_telemetry;
-        session->external_io = ack->external_io && ack->raw_telemetry && access("/etc/init.d/dtu-io", X_OK) == 0;
-        session->node_io = session->external_io && ack->node_io;
-        if (!edge_acquisition_set_raw_telemetry(session->app->acquisition,
-                                               session->config->id, session->raw_telemetry)) {
-            edge_ws_transport_close(&session->transport, 1002, "cannot activate telemetry format");
-            return;
-        }
-        if (!edge_acquisition_set_external_io(session->app->acquisition, session->config->id, session->external_io)) {
-            edge_ws_transport_close(&session->transport, 1002, "cannot activate external IO");
-            return;
-        }
-        syslog(LOG_INFO, "platform %s enrollment approved on existing WebSocket",
-               session->config->name);
-        const unsigned heartbeat = ack->heartbeat_interval_sec != 0U
-                                       ? ack->heartbeat_interval_sec
-                                       : session->app->config->heartbeat_interval_sec;
-        edge_retry_application_ready(&session->retry, monotonic_ms());
-        clear_report_snapshots(session);
-        edge_ws_queue_capability_report(session, true);
-        (void)send_io_status(session);
-        edge_ws_send_device_status(session, true);
-        if (edge_network_pending())
-            edge_ws_arm_network_probe(session);
-        (void)edge_ws_report_network_rollback(session->app, NULL);
-        for (size_t i = 0; i < session->dtu.status_count; ++i) session->dtu.status_dirty[i] = true;
-        send_dtu_status(session);
-        start_status_reports(session, heartbeat, true);
-        send_outbox_window(session);
-        edge_ws_send_pending_modem_result(session);
-        break;
-    }
-    case iot_edge_v1_Envelope_heartbeat_ack_tag: {
-        const iot_edge_v1_HeartbeatAck *ack = &envelope->payload.heartbeat_ack;
-        {
-            const bool was_valid = session->command_clock.valid;
-            const bool accepted = edge_command_clock_accept_heartbeat(
-                &session->command_clock, ack->has_nonce, ack->nonce,
-                ack->has_database_time_ms, ack->database_time_ms,
-                session->last_inbound_ms);
-            if (!accepted && was_valid && !session->command_clock.valid)
-                edge_acquisition_invalidate_command_clock(session->app->acquisition,
-                                                         session->config->id);
-        }
-        edge_traffic_ack(&session->app->traffic,
-                         (size_t)(session - session->app->sessions), ack->traffic_sample_id);
-        edge_vpn_ack(&session->vpn, ack->vpn_traffic_sample_id);
-        if (ack->request_capability_report)
-            edge_ws_queue_capability_report(session, true);
-        if (ack->request_device_status)
-            edge_ws_send_device_status(session, true);
-        if (session->firmware_traffic_reports_left) {
-            --session->firmware_traffic_reports_left;
-            flush_firmware_traffic(session);
-        }
-        break;
-    }
-    case iot_edge_v1_Envelope_config_begin_tag:
-    case iot_edge_v1_Envelope_config_item_tag:
-    case iot_edge_v1_Envelope_config_commit_tag:
-        if (session->enrolled)
-            edge_ws_handle_config(session, envelope);
-        break;
-    case iot_edge_v1_Envelope_telemetry_ack_tag:
-        for (pb_size_t index = 0; index < envelope->payload.telemetry_ack.accepted_record_ids_count;
-             ++index) {
-            const iot_edge_v1_TelemetryAck_accepted_record_ids_t *id =
-                &envelope->payload.telemetry_ack.accepted_record_ids[index];
-            if (id->size == 16U)
-                edge_spool_outbox_ack(&session->spool, id->bytes);
-        }
-        send_outbox_window(session);
-        break;
-    case iot_edge_v1_Envelope_raw_packet_ack_tag:
-        if (envelope->payload.raw_packet_ack.packet_id.size == 16U) {
-            edge_spool_outbox_ack(
-                &session->spool, envelope->payload.raw_packet_ack.packet_id.bytes);
-            send_outbox_window(session);
-        }
-        break;
-    case iot_edge_v1_Envelope_command_result_ack_tag:
-        if (envelope->payload.command_result_ack.command_id.size == 16U) {
-            edge_spool_outbox_ack(
-                &session->spool, envelope->payload.command_result_ack.command_id.bytes);
-            send_outbox_window(session);
-        }
-        break;
-    case iot_edge_v1_Envelope_command_request_tag:
-        if (session->enrolled)
-            handle_device_command(session, &envelope->payload.command_request);
-        break;
-    case iot_edge_v1_Envelope_ping_tag:
-        send_pong(session, envelope);
-        break;
-    case iot_edge_v1_Envelope_pong_tag:
-        if (session->network_probe.nonce != 0U &&
-            envelope->payload.pong.nonce == session->network_probe.nonce)
-            confirm_network_for_session(session);
-        break;
-    case iot_edge_v1_Envelope_network_config_request_tag:
-        if (session->enrolled)
-            edge_ws_handle_network_config(session, &envelope->payload.network_config_request);
-        break;
-    case iot_edge_v1_Envelope_vpn_config_request_tag:
-        if (session->enrolled)
-            handle_vpn_config(session, &envelope->payload.vpn_config_request);
-        break;
-    case iot_edge_v1_Envelope_firmware_update_request_tag:
-        if (session->enrolled)
-            handle_firmware_update(session, &envelope->payload.firmware_update_request);
-        break;
-    case iot_edge_v1_Envelope_firmware_chunk_tag:
-        if (session->enrolled)
-            handle_firmware_chunk(session, &envelope->payload.firmware_chunk);
-        break;
-    case iot_edge_v1_Envelope_modem_control_request_tag:
-        if (session->enrolled && session->config->bootstrap)
-            edge_ws_handle_modem_control(session, &envelope->payload.modem_control_request);
-        break;
-    case iot_edge_v1_Envelope_log_request_tag:
-        if (session->enrolled)
-            handle_log_request(session, envelope);
-        break;
-    case iot_edge_v1_Envelope_modbus_gateway_request_tag:
-        edge_ws_handle_gateway_request(session, envelope);
-        break;
-    case iot_edge_v1_Envelope_log_level_request_tag:
-        if (session->enrolled)
-            handle_log_level_request(session, envelope);
-        break;
-    case iot_edge_v1_Envelope_serial_debug_request_tag: {
-        const iot_edge_v1_SerialDebugRequest *request = &envelope->payload.serial_debug_request;
-        if (!session->enrolled || request->session_id.size != 16) break;
-        if (!strcmp(request->action, "open") && !session->serial_debug.active) {
-            memcpy(session->serial_debug.id, request->session_id.bytes, 16);
-            session->serial_debug.active = true;
-            session->serial_debug.sequence = 0;
-        }
-        if (!session->serial_debug.active || memcmp(session->serial_debug.id, request->session_id.bytes, 16)) {
-            iot_edge_v1_SerialDebugEvent rejected = iot_edge_v1_SerialDebugEvent_init_zero;
-            edge_protocol_set_bytes(&rejected.session_id, 16, request->session_id.bytes, 16);
-            rejected.sequence = 1;
-            rejected.request_sequence = request->request_sequence;
-            safe_copy(rejected.kind, sizeof(rejected.kind), "closed");
-            safe_copy(rejected.message, sizeof(rejected.message), "another serial session is active or this session expired");
-            iot_edge_v1_Envelope *output = &session->app->envelope;
-            if (edge_ws_init_envelope(session, output)) {
-                output->which_payload = iot_edge_v1_Envelope_serial_debug_event_tag;
-                output->payload.serial_debug_event = rejected;
-                (void)edge_ws_send_envelope(session, output);
-            }
-            break;
-        }
-        if (!edge_acquisition_serial_request(session->app->acquisition, session->config->id, request))
-            edge_ws_close_serial_debug(session, "acquisition worker unavailable");
-        break;
-    }
-    case iot_edge_v1_Envelope_terminal_open_tag:
-        if (session->enrolled && edge_capability_has_terminal())
-            edge_ws_handle_terminal_open(session, &envelope->payload.terminal_open);
-        break;
-    case iot_edge_v1_Envelope_terminal_data_tag:
-        edge_ws_handle_terminal_data(session, &envelope->payload.terminal_data);
-        break;
-    case iot_edge_v1_Envelope_terminal_data_ack_tag:
-        edge_ws_handle_terminal_data_ack(session, &envelope->payload.terminal_data_ack);
-        break;
-    case iot_edge_v1_Envelope_terminal_resize_tag:
-        edge_ws_handle_terminal_resize(session, &envelope->payload.terminal_resize);
-        break;
-    case iot_edge_v1_Envelope_terminal_close_tag:
-        edge_ws_handle_terminal_close(session, &envelope->payload.terminal_close);
-        break;
-    case iot_edge_v1_Envelope_enrollment_pending_tag:
-        syslog(LOG_INFO, "platform %s enrollment pending", session->config->name);
-        // 待审批是有效应用响应，不应每 30 秒重连。仅发送心跳等待原连接获批。
-        edge_retry_application_ready(&session->retry, monotonic_ms());
-        start_status_reports(session, 300U, false);
-        break;
-    case iot_edge_v1_Envelope_enrollment_rejected_tag:
-        syslog(LOG_WARNING, "platform %s enrollment rejected", session->config->name);
-        edge_log_local_fault(session->config->id, NULL, 0U,
-                             EDGE_LOCAL_FAULT_NETWORK, 14U);
-        edge_ws_transport_close(&session->transport, 1008,
-                           "enrollment rejected");
-        break;
-    default:
-        break;
-    }
-}
-
-static void status_report_timer(struct ev_loop *loop, struct ev_timer *timer, int events) {
-    (void)loop;
-    (void)events;
-    (void)send_status_report(session_from_status_report(timer));
-}
-
-static void websocket_message(void *user, void *data, size_t size, bool binary) {
-    edge_ws_session *session = user;
-    /* Decode into the dedicated heap-backed inbound envelope, never the
-     * outbound scratch buffer and never a 13+ KiB stack frame. */
-    iot_edge_v1_Envelope *incoming = &session->app->inbound_envelope;
-    *incoming = (iot_edge_v1_Envelope)iot_edge_v1_Envelope_init_zero;
-    const char *error = NULL;
-    if (!binary || !edge_protocol_decode(data, size, incoming, &error) ||
-        !valid_origin(session, incoming)) {
-        syslog(LOG_WARNING, "platform %s sent invalid nanopb envelope: %s",
-               session->config->name, error != NULL ? error : "wrong origin or frame type");
-        edge_log_local_fault(session->config->id, NULL, 0U,
-                             EDGE_LOCAL_FAULT_PROTOCOL_DECODE, 8U);
-        edge_ws_transport_close(&session->transport, 1002, "invalid envelope");
-    } else {
-        dispatch_platform_message(session, incoming);
-    }
-    edge_protocol_release(incoming);
-}
-
 static void status_timer(struct ev_loop *loop, struct ev_timer *timer, int events) {
     (void)loop;
     (void)events;
-    edge_ws_app *app = app_from_status(timer);
+    edge_ws_app *app = timer->data;
     edge_ws_vpn_start(app);
     edge_terminal_reap();
     edge_status_platform platforms[EDGE_MAX_PLATFORMS];
@@ -1468,7 +185,7 @@ static void status_timer(struct ev_loop *loop, struct ev_timer *timer, int event
     }
     const edge_status_snapshot snapshot = {
         .software_version = EDGE_SOFTWARE_VERSION,
-        .now_ms = monotonic_ms(),
+        .now_ms = edge_monotonic_ms(),
         .platforms = platforms,
         .platform_count = app->config->platform_count,
     };
@@ -1476,113 +193,8 @@ static void status_timer(struct ev_loop *loop, struct ev_timer *timer, int event
     edge_process_report_progress();
 }
 
-static void firmware_timer(struct ev_loop *loop, struct ev_timer *timer, int events) {
-    (void)loop;
-    (void)events;
-    edge_ws_session *session = session_from_firmware(timer);
-    const bool receiving = edge_firmware_receiving(session->config->id);
-    if (!session->enrolled)
-        return;
-    if (receiving)
-        (void)send_firmware_chunk_request(session, false);
-    iot_edge_v1_FirmwareUpdateResult result = iot_edge_v1_FirmwareUpdateResult_init_zero;
-    if (!edge_firmware_read_status(session->config->id, &result)) {
-        if (session->firmware_operation_active && !edge_firmware_active()) {
-            if (!send_firmware_result(
-                    session, session->firmware_request_id,
-                    iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED,
-                    "firmware worker exited unexpectedly", 0U,
-                    session->firmware_total_bytes, 0U))
-                return;
-            edge_ws_log_uuid_task(session, "firmware-update",
-                                  session->firmware_request_id, "failed",
-                                  "firmware worker exited unexpectedly");
-            session->firmware_operation_active = false;
-            ev_timer_stop(session->app->loop, &session->firmware_timer);
-        }
-        return;
-    }
-    uint8_t request_id[16] = {0};
-    if (result.request_id.size == 16U)
-        memcpy(request_id, result.request_id.bytes, sizeof(request_id));
-    memcpy(session->firmware_request_id, request_id,
-           sizeof(session->firmware_request_id));
-    session->firmware_total_bytes = result.total_bytes;
-    session->firmware_operation_active = true;
-    const iot_edge_v1_FirmwareUpdateState state = result.state;
-    char message[257];
-    safe_copy(message, sizeof(message), result.message);
-    if (!send_firmware_result(session, request_id, state, message,
-                              result.downloaded_bytes, result.total_bytes,
-                              result.progress_percent))
-        return;
-    edge_firmware_ack_status(session->config->id);
-    char summary[160];
-    snprintf(summary, sizeof(summary), "progress=%u bytes=%" PRIu64 "/%" PRIu64
-             " message=%.80s", result.progress_percent, result.downloaded_bytes,
-             result.total_bytes, message);
-    edge_ws_log_uuid_task(session, "firmware-update", request_id,
-                          firmware_state_name(state), summary);
-    if (state == iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED) {
-        session->firmware_operation_active = false;
-        ev_timer_stop(session->app->loop, &session->firmware_timer);
-    }
-}
-
-static void network_timer(struct ev_loop *loop, struct ev_timer *timer, int events) {
-    (void)events;
-    edge_ws_session *session = session_from_network(timer);
-    if (!session->websocket_open || !session->enrolled) {
-        session->network_probe.nonce = 0U;
-        ev_timer_stop(loop, timer);
-        return;
-    }
-    if (!edge_network_pending()) {
-        session->network_probe.nonce = 0U;
-        ev_timer_stop(loop, timer);
-        (void)edge_ws_report_network_rollback(session->app, NULL);
-        return;
-    }
-    uint8_t request_id[16];
-    if (!edge_network_probe_ready(session->config->id, request_id))
-        return;
-    iot_edge_v1_Envelope *envelope = &session->app->envelope;
-    if (!edge_ws_init_envelope(session, envelope))
-        return;
-    envelope->which_payload = iot_edge_v1_Envelope_ping_tag;
-    if (session->network_probe.nonce == 0U ||
-        memcmp(session->network_probe.request_id, request_id, sizeof(request_id)) != 0) {
-        session->network_probe.nonce = session->sequence;
-        memcpy(session->network_probe.request_id, request_id, sizeof(request_id));
-    }
-    envelope->payload.ping.nonce = session->network_probe.nonce;
-    (void)edge_ws_send_envelope(session, envelope);
-}
-
-static void process_acquisition(edge_ws_app *app, bool periodic) {
-    edge_acquisition_tick(app->acquisition, monotonic_ms());
-    for (size_t i = 0; i < app->config->platform_count; ++i) {
-        send_dtu_status(&app->sessions[i]);
-        if (periodic)
-            send_outbox_window(&app->sessions[i]);
-    }
-    edge_ws_sync_acquisition_io(app);
-}
-
-static void acquisition_timer(struct ev_loop *loop, struct ev_timer *timer, int events) {
-    (void)loop;
-    (void)events;
-    process_acquisition(app_from_acquisition(timer), true);
-}
-
-static void acquisition_io(struct ev_loop *loop, struct ev_io *watcher, int events) {
-    (void)loop;
-    (void)events;
-    process_acquisition(app_from_acquisition_io(watcher), false);
-}
-
 static void start_connection(edge_ws_session *session) {
-    edge_retry_attempt_started(&session->retry, monotonic_ms());
+    edge_retry_attempt_started(&session->retry, edge_monotonic_ms());
     if (!edge_url_make_platform_transport(session->config->url,
                                           session->transport_url,
                                           sizeof(session->transport_url))) {
@@ -1597,7 +209,7 @@ static void start_connection(edge_ws_session *session) {
            session->transport_url);
     if (!edge_ws_transport_connect(&session->transport, session->app->loop,
                                     session->transport_url, EDGENODE_MAX_WS_MESSAGE,
-                                    session, websocket_open, websocket_message, websocket_close)) {
+                                    session, websocket_open, edge_ws_receive, websocket_close)) {
         syslog(LOG_WARNING, "platform %s WebSocket connect initialization failed",
                session->config->name);
         edge_log_local_fault(session->config->id, NULL, 0U,
@@ -1605,15 +217,15 @@ static void start_connection(edge_ws_session *session) {
         schedule_reconnect(session);
         return;
     }
-    edge_ws_transport_set_writable_callback(&session->transport, report_transport_writable);
+    edge_ws_transport_set_writable_callback(&session->transport, edge_ws_report_transport_writable);
     arm_reconnect_timer(session);
 }
 
 static void reconnect_timer(struct ev_loop *loop, struct ev_timer *timer, int events) {
     (void)loop;
     (void)events;
-    edge_ws_session *session = session_from_reconnect(timer);
-    const uint64_t current_ms = monotonic_ms();
+    edge_ws_session *session = timer->data;
+    const uint64_t current_ms = edge_monotonic_ms();
     if (edge_retry_attempt_timed_out(&session->retry, current_ms)) {
         syslog(LOG_WARNING, "platform %s WebSocket connection attempt timed out",
                session->config->name);
@@ -1633,10 +245,10 @@ static void reconnect_timer(struct ev_loop *loop, struct ev_timer *timer, int ev
 static void liveness_timer(struct ev_loop *loop, struct ev_timer *timer, int events) {
     (void)loop;
     (void)events;
-    edge_ws_session *session = session_from_liveness(timer);
+    edge_ws_session *session = timer->data;
     if (!session->websocket_open)
         return;
-    const uint64_t current_ms = monotonic_ms();
+    const uint64_t current_ms = edge_monotonic_ms();
     const bool application_stalled =
         edge_retry_application_timed_out(&session->retry, current_ms);
     bool acknowledgement_stalled =
@@ -1650,7 +262,7 @@ static void liveness_timer(struct ev_loop *loop, struct ev_timer *timer, int eve
             &session->spool.outbox, current_ms, EDGE_OUTBOX_ACK_TIMEOUT_MS, 2U);
         if (retried != SIZE_MAX) {
             acknowledgement_stalled = false;
-            send_outbox_window(session);
+            edge_ws_send_outbox_window(session);
         }
     }
     if (!application_stalled && !acknowledgement_stalled)
@@ -1687,13 +299,11 @@ bool edge_ws_app_init(edge_ws_app *app, struct ev_loop *loop,
     config = &app->config_storage;
     app->config = config;
     app->traffic.event_fd = app->traffic.query_fd = -1;
-    ev_timer_init(&app->capability_timer, capability_report_timer, 0.0, 0.0);
-    app->capability_timer.data = app;
+    edge_ws_reports_init(app);
     for (size_t index = 0; index < config->platform_count; ++index) {
         edge_ws_session *session = &app->sessions[index];
         session->app = app;
         session->config = &config->platforms[index];
-        session->modem.worker_fd = -1;
         if (!edge_vpn_init(&session->vpn, session->config->id, index) ||
             !edge_spool_init(&session->spool, session->config->id,
                              session->config->outbox_max_bytes))
@@ -1711,30 +321,29 @@ bool edge_ws_app_init(edge_ws_app *app, struct ev_loop *loop,
             }
         }
         ev_timer_init(&session->reconnect_timer, reconnect_timer, 0.0, 0.0);
+        session->reconnect_timer.data = session;
         if (!edge_retry_init(&session->retry,
                              (uint32_t)session->config->reconnect_interval_sec * 1000U,
                              EDGE_CONNECT_TIMEOUT_SEC * 1000U))
             goto failed;
         ev_timer_init(&session->liveness_timer, liveness_timer, 0.0, 0.0);
-        ev_timer_init(&session->status_report_timer, status_report_timer, 0.0, 0.0);
-        ev_timer_init(&session->firmware_timer, firmware_timer, 0.0, 0.0);
-        ev_timer_init(&session->modem.timer, edge_ws_modem_timer, 0.0, 0.0);
-        ev_io_init(&session->modem.io, edge_ws_modem_io, 0, EV_READ);
-        ev_child_init(&session->modem.child, edge_ws_modem_child, 0, 0);
-        ev_timer_init(&session->network_probe.timer, network_timer, 0.0, 0.0);
-        ev_io_init(&session->terminal.io, edge_ws_terminal_io, 0, EV_READ);
-        ev_timer_init(&session->terminal.timer, edge_ws_terminal_timer, 0.0, 0.0);
+        session->liveness_timer.data = session;
+        edge_ws_heartbeat_init(session);
+        edge_ws_firmware_init(session);
+        edge_ws_modem_init(session);
+        edge_ws_network_probe_init(session);
+        edge_ws_terminal_init(session);
     }
-    ev_timer_init(&app->acquisition_timer, acquisition_timer, 0.0, 0.0);
+    edge_ws_acquisition_init(app);
     ev_timer_init(&app->status_timer, status_timer, 0.0, 0.0);
-    ev_io_init(&app->acquisition_io, acquisition_io, 0, EV_READ);
+    app->status_timer.data = app;
     edge_acquisition_source sources[EDGE_MAX_PLATFORMS];
     const size_t source_count = edge_ws_build_acquisition_sources(app, NULL, NULL, sources);
     app->acquisition = edge_ws_create_acquisition(app);
     char acquisition_error[256] = {0};
     if (app->acquisition == NULL ||
         !edge_acquisition_apply_multi(app->acquisition, sources, source_count,
-                                      monotonic_ms(), acquisition_error,
+                                      edge_monotonic_ms(), acquisition_error,
                                       sizeof(acquisition_error)) ||
         (config->modbus_gateway &&
          (!(app->gateway = edge_ws_prepare_gateway(sources, source_count, config->modbus_gateway_port)) ||
@@ -1755,14 +364,14 @@ bool edge_ws_app_init(edge_ws_app *app, struct ev_loop *loop,
     if (edge_network_gateway_migrate(previous, logical_name, app->gateway_error, sizeof(app->gateway_error))) {
         if (strcmp(logical_name, config->modbus_gateway_interface)) {
             edge_app_config candidate = app->config_storage;
-            safe_copy(candidate.modbus_gateway_interface, sizeof(candidate.modbus_gateway_interface), logical_name);
+            edge_copy_text(candidate.modbus_gateway_interface, sizeof(candidate.modbus_gateway_interface), logical_name);
             if (edge_config_save_modbus_gateway(&candidate))
                 app->config_storage = candidate;
-            else safe_copy(app->gateway_error, sizeof(app->gateway_error), "cannot atomically persist legacy gateway interface migration");
+            else edge_copy_text(app->gateway_error, sizeof(app->gateway_error), "cannot atomically persist legacy gateway interface migration");
         }
     }
     app->network_watch = edge_network_watch_open(loop, edge_ws_gateway_network_changed,
-        network_inventory_changed, uplink_recovered, app, &app->gateway_network_available);
+        edge_ws_network_inventory_changed, uplink_recovered, app, &app->gateway_network_available);
     if (!app->gateway_error[0])
         edge_ws_gateway_network_changed(app, app->gateway_network_available);
     if (app->gateway_error[0])
@@ -1781,24 +390,19 @@ void edge_ws_app_start(edge_ws_app *app) {
         return;
     edge_ws_vpn_start(app);
     _Static_assert(EDGE_MAX_PLATFORMS <= EDGE_TRAFFIC_MAX_PLATFORMS, "traffic platform capacity");
-    if (edge_traffic_open(&app->traffic, app->config->platform_count, monotonic_ms())) {
+    if (edge_traffic_open(&app->traffic, app->config->platform_count, edge_monotonic_ms())) {
         ev_io_init(&app->traffic_io, traffic_ready, app->traffic.event_fd, EV_READ);
+        app->traffic_io.data = app;
         ev_io_start(app->loop, &app->traffic_io);
     } else {
         syslog(LOG_WARNING, "TCP traffic accounting unavailable");
     }
-    ev_timer_set(&app->acquisition_timer, 0.0, 1.0);
     ev_timer_start(app->loop, &app->acquisition_timer);
     ev_timer_set(&app->status_timer, 0.1, 2.0);
     ev_timer_start(app->loop, &app->status_timer);
     edge_ws_sync_acquisition_io(app);
     for (size_t index = 0; index < app->config->platform_count; ++index) {
-        if (edge_firmware_has_status(app->sessions[index].config->id) ||
-            edge_firmware_receiving(app->sessions[index].config->id)) {
-            app->sessions[index].firmware_operation_active = true;
-            ev_timer_set(&app->sessions[index].firmware_timer, 0.25, 0.5);
-            ev_timer_start(app->loop, &app->sessions[index].firmware_timer);
-        }
+        edge_ws_firmware_resume(&app->sessions[index]);
         start_connection(&app->sessions[index]);
     }
 }
@@ -1827,35 +431,14 @@ void edge_ws_app_stop(edge_ws_app *app) {
     remove(EDGE_GATEWAY_CSV_PATH);
     for (size_t index = 0; index < app->config->platform_count; ++index) {
         edge_ws_session *session = &app->sessions[index];
-        clear_report_snapshots(session);
+        edge_ws_clear_report_snapshots(session);
         ev_timer_stop(app->loop, &session->reconnect_timer);
         ev_timer_stop(app->loop, &session->liveness_timer);
         ev_timer_stop(app->loop, &session->status_report_timer);
         ev_timer_stop(app->loop, &session->firmware_timer);
-        ev_timer_stop(app->loop, &session->modem.timer);
         ev_timer_stop(app->loop, &session->network_probe.timer);
-        ev_io_stop(app->loop, &session->modem.io);
-        ev_child_stop(app->loop, &session->modem.child);
+        edge_ws_modem_stop(session);
         edge_ws_reset_terminal_flow(session);
-        if (session->modem.worker_pid > 0) {
-            (void)kill(session->modem.worker_pid, SIGTERM);
-            for (unsigned attempt = 0U; attempt < 5U; ++attempt) {
-                if (edge_process_reap_nonblock(&session->modem.worker_pid))
-                    break;
-                usleep(5000U);
-            }
-            if (session->modem.worker_pid > 0) {
-                (void)kill(session->modem.worker_pid, SIGKILL);
-                while (waitpid(session->modem.worker_pid, NULL, 0) < 0 &&
-                       errno == EINTR) {
-                }
-                session->modem.worker_pid = 0;
-            }
-        }
-        if (session->modem.worker_fd >= 0) {
-            close(session->modem.worker_fd);
-            session->modem.worker_fd = -1;
-        }
         edge_ws_transport_destroy(&session->transport);
         free_session_config(session);
         session->websocket_open = false;

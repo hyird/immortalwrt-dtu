@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "edge_acquisition_internal.h"
+#include "edge_serial.h"
 
 void edge_acq_device_detail(const edge_acquisition_device *device, const char *operation,
                    char *detail, size_t size) {
@@ -21,7 +22,7 @@ void edge_acq_log_io_result(edge_acquisition_device *device, edge_io_result resu
                    const char *operation) {
     if (result == EDGE_IO_DEFERRED)
         return;
-    const int64_t now = current_ms();
+    const int64_t now = edge_realtime_ms();
     const unsigned stage = !strcmp(operation, "connect") ? 1U :
         !strcmp(operation, "s7-cotp") ? 2U :
         !strcmp(operation, "s7-setup") ? 3U :
@@ -46,7 +47,7 @@ void edge_acq_log_io_result(edge_acquisition_device *device, edge_io_result resu
         char extended[256];
         snprintf(extended, sizeof(extended), "%.160s error=%.80s",
                  detail, device->last_error);
-        copy_text(detail, sizeof(detail), extended);
+        edge_copy_text(detail, sizeof(detail), extended);
     }
     char message[96];
     snprintf(message, sizeof(message), "device io %s: %s",
@@ -66,7 +67,7 @@ void edge_acq_log_incomplete_sample(edge_acquisition_device *device) {
         device->last_sample_failure_log_ms = 0;
         return;
     }
-    const int64_t now = current_ms();
+    const int64_t now = edge_realtime_ms();
     if (device->last_sample_failure_log_ms == 0 ||
         now - device->last_sample_failure_log_ms >= EDGE_IO_LOG_REPEAT_MS) {
         edge_log_local_fault(device->platform_id, device->config->device_id.bytes,
@@ -172,11 +173,11 @@ static void handle_link_state(edge_acquisition *acquisition, const char *name, b
              * carrier-up event can use the normal connect path. */
             edge_device_runtime_close(&device->runtime);
             close_fd(&device->link->listen_fd);
-            copy_text(device->last_error, sizeof(device->last_error),
-                      "network link down");
+            edge_copy_text(device->last_error, sizeof(device->last_error),
+                           "network link down");
             device->last_io_result = EDGE_IO_OFFLINE;
             device->has_last_io_result = true;
-            device->last_io_log_ms = current_ms();
+            device->last_io_log_ms = edge_realtime_ms();
             edge_log_write("warn", "network", "device network link down", detail);
             edge_log_local_fault(device->platform_id, device->config->device_id.bytes,
                                  (unsigned)device->config->protocol,
@@ -240,118 +241,10 @@ static int wait_fd(int fd, short events) {
     return wait_fd_with_timeout(fd, events, NULL);
 }
 
-void edge_acq_debug_acquisition_state(edge_acquisition_device *device, const char *state) {
-    if (!automatic_debug_enabled(device) ||
-        (!device->endpoint->debug_enabled && !device->config->debug_enabled) || !device->owner->debug) return;
-    iot_edge_v1_RawPacket packet = iot_edge_v1_RawPacket_init_zero;
-    packet.debug = true;
-    packet.acquisition_id.size = 16;
-    memcpy(packet.acquisition_id.bytes, device->acquisition_id, 16);
-    packet.packet_id.size = 16;
-    record_id((uint64_t)current_ms(), packet.packet_id.bytes);
-    packet.endpoint_id.size = 16;
-    memcpy(packet.endpoint_id.bytes, device->endpoint->endpoint_id.bytes, 16);
-    packet.device_id.size = 16;
-    memcpy(packet.device_id.bytes, device->config->device_id.bytes, 16);
-    packet.observed_at_ms = current_ms();
-    copy_text(packet.direction, sizeof(packet.direction), "RX");
-    copy_text(packet.acquisition_state, sizeof(packet.acquisition_state), state);
-    device->owner->debug(device->owner->callback_context, device->platform_id, &packet);
-}
-
-void edge_acq_finish_debug_acquisition(edge_acquisition_device *device, edge_io_result result) {
-    if (result == EDGE_IO_DEFERRED) {
-        edge_acq_debug_acquisition_state(device, "deferred");
-        return;
-    }
-    bool partial = false;
-    for (size_t index = 0; index < device->point_count; ++index) partial |= device->points[index].valid;
-    edge_acq_debug_acquisition_state(device, result == EDGE_IO_OK ? "success" : partial ? "partial" : "failed");
-}
-
-void edge_acq_debug_packet_with_id(edge_acquisition_device *device, const uint8_t id[16], const char *direction,
-                          const uint8_t *data, size_t size, bool identified, bool device_only) {
-    if (!automatic_debug_enabled(device) ||
-        (!device->endpoint->debug_enabled && !device->config->debug_enabled) ||
-        !device->owner->debug || !data || !size) return;
-    for (size_t offset = 0; offset < size; offset += 4096U) {
-        iot_edge_v1_RawPacket packet = iot_edge_v1_RawPacket_init_zero;
-        packet.debug = true;
-        packet.acquisition_id.size = 16;
-        memcpy(packet.acquisition_id.bytes, device->acquisition_id, 16);
-        packet.device_only = device_only;
-        packet.packet_id.size = 16;
-        memcpy(packet.packet_id.bytes, id, 16);
-        packet.payload_offset = (uint32_t)offset;
-        if (!strcmp(direction, "RX") && device->debug_request) {
-            packet.reply_to_packet_id.size = 16;
-            memcpy(packet.reply_to_packet_id.bytes, device->debug_request->packet_id.bytes, 16);
-        }
-        if (!strcmp(direction, "TX") && device->config->protocol == iot_edge_v1_Protocol_PROTOCOL_SL651) {
-            bool has_reply = false;
-            for (size_t index = 0; index < 16; ++index) has_reply |= device->received_packet_id[index] != 0;
-            if (has_reply) {
-                packet.reply_to_packet_id.size = 16;
-                memcpy(packet.reply_to_packet_id.bytes, device->received_packet_id, 16);
-            }
-        }
-        packet.endpoint_id.size = 16;
-        memcpy(packet.endpoint_id.bytes, device->endpoint->endpoint_id.bytes, 16);
-        if (identified) { packet.device_id.size = 16; memcpy(packet.device_id.bytes, device->config->device_id.bytes, 16); }
-        packet.observed_at_ms = current_ms();
-        copy_text(packet.direction, sizeof(packet.direction), direction);
-        copy_text(packet.status, sizeof(packet.status), strcmp(direction, "TX") == 0 ? "sent" : "received");
-        packet.payload.size = (pb_size_t)((size-offset) > 4096U ? 4096U : (size-offset));
-        memcpy(packet.payload.bytes, data+offset, packet.payload.size);
-        device->owner->debug(device->owner->callback_context, device->platform_id, &packet);
-    }
-}
-
-void edge_acq_debug_packet(edge_acquisition_device *device, const char *direction,
-                  const uint8_t *data, size_t size, bool identified, bool device_only) {
-    uint8_t id[16]; record_id((uint64_t)current_ms(), id);
-    edge_acq_debug_packet_with_id(device, id, direction, data, size, identified, device_only);
-}
-
-void edge_acq_debug_request_status(edge_acquisition_device *device, const char *status,
-                          const char *reason, bool finished) {
-    iot_edge_v1_RawPacket *packet = device->debug_request;
-    if (!packet) return;
-    copy_text(packet->status, sizeof(packet->status), status);
-    copy_text(packet->reason, sizeof(packet->reason), reason ? reason : "");
-    if (device->owner->debug)
-        device->owner->debug(device->owner->callback_context, device->platform_id, packet);
-    if (finished) { free(packet); device->debug_request = NULL; }
-}
-
-void edge_acq_debug_request_begin(edge_acquisition_device *device, const uint8_t *request, size_t size) {
-    edge_acq_debug_request_status(device, "failed", "request_replaced", true);
-    if (!automatic_debug_enabled(device) ||
-        (!device->endpoint->debug_enabled && !device->config->debug_enabled) ||
-        !device->owner->debug || !size || size > 4096U) return;
-    iot_edge_v1_RawPacket *packet = calloc(1, sizeof(*packet));
-    if (!packet) return;
-    device->debug_request = packet;
-    packet->acquisition_id.size = 16;
-    memcpy(packet->acquisition_id.bytes, device->acquisition_id, 16);
-    packet->debug = true;
-    packet->packet_id.size = 16;
-    record_id((uint64_t)current_ms(), packet->packet_id.bytes);
-    packet->endpoint_id.size = 16;
-    memcpy(packet->endpoint_id.bytes, device->config->endpoint_id.bytes, 16);
-    packet->device_id.size = 16;
-    memcpy(packet->device_id.bytes, device->config->device_id.bytes, 16);
-    packet->observed_at_ms = current_ms();
-    copy_text(packet->direction, sizeof(packet->direction), "TX");
-    packet->payload.size = (pb_size_t)size;
-    memcpy(packet->payload.bytes, request, size);
-    edge_acq_debug_request_status(device, "sending", "", false);
-}
-
 static bool command_start_expired(edge_acquisition_device *device) {
     if (!device->command_start_check || device->runtime.southbound_write_started)
         return false;
-    const uint64_t now = monotonic_milliseconds();
+    const uint64_t now = edge_monotonic_ms();
     if (now != 0U && now < device->command_start_before_monotonic_ms &&
         now < device->mapping_valid_until_monotonic_ms &&
         command_clock_generation_is_current(device->owner, device->platform_id,
@@ -392,7 +285,7 @@ static bool write_all(edge_acquisition_device *device, const uint8_t *data, size
             edge_acq_serial_observe(device->owner, device->endpoint->serial.channel,
                 &device->endpoint->serial, "TX", data + offset, (size_t)count);
         if (!device->debug_request && device->config->protocol != iot_edge_v1_Protocol_PROTOCOL_DLT645)
-            edge_acq_debug_packet(device, "TX", data + offset, (size_t)count, true, false);
+            edge_acq_debug_packet(device, NULL, "TX", data + offset, (size_t)count, true, false);
         offset += (size_t)count;
     }
     return true;
@@ -454,7 +347,7 @@ static bool read_exact(edge_acquisition_device *device, uint8_t *data, size_t si
 }
 
 static bool configure_serial(int fd, const iot_edge_v1_SerialSettings *settings) {
-    const speed_t speed = baud_rate(settings->baud_rate);
+    const speed_t speed = edge_serial_baud_speed(settings->baud_rate);
     if (fd < 0 || speed == (speed_t)0)
         return false;
     struct termios options;
@@ -463,19 +356,7 @@ static bool configure_serial(int fd, const iot_edge_v1_SerialSettings *settings)
     cfmakeraw(&options);
     cfsetispeed(&options, speed);
     cfsetospeed(&options, speed);
-    options.c_cflag &= ~(CSIZE | PARENB | PARODD | CSTOPB);
-    options.c_cflag |= CLOCAL | CREAD;
-    options.c_cflag |= settings->data_bits == 5U ? CS5
-                       : settings->data_bits == 6U ? CS6
-                       : settings->data_bits == 7U ? CS7 : CS8;
-    if (strcmp(settings->parity, "even") == 0)
-        options.c_cflag |= PARENB;
-    else if (strcmp(settings->parity, "odd") == 0)
-        options.c_cflag |= PARENB | PARODD;
-    if (settings->stop_bits == 2U)
-        options.c_cflag |= CSTOPB;
-    options.c_cc[VMIN] = 0;
-    options.c_cc[VTIME] = 0;
+    edge_serial_set_framing(&options, settings, 0);
     /* Every exchange already bounds request completion before the scheduler can
      * select another task. On the mt76x8 RS485 UART, tcdrain() can nevertheless
      * wait forever after a silent slave and stall the acquisition worker. Apply
@@ -533,7 +414,7 @@ static bool bind_interface(int fd, const char *name, char *error, size_t error_s
 #ifdef SO_BINDTODEVICE
     if (name != NULL && name[0] != '\0' &&
         setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, name, strlen(name) + 1U) != 0) {
-        set_error(error, error_size, strerror(errno));
+        edge_set_error(error, error_size, strerror(errno));
         return false;
     }
 #else
@@ -550,12 +431,12 @@ static int open_tcp_client(edge_acquisition_device *device) {
     device->last_error[0] = '\0';
     struct sockaddr_in address;
     if (!socket_address(endpoint->ip, endpoint->port, &address)) {
-        set_error(device->last_error, sizeof(device->last_error), "invalid endpoint address");
+        edge_set_error(device->last_error, sizeof(device->last_error), "invalid endpoint address");
         return -1;
     }
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
-        set_error(device->last_error, sizeof(device->last_error), strerror(errno));
+        edge_set_error(device->last_error, sizeof(device->last_error), strerror(errno));
         return -1;
     }
     close_on_exec(fd);
@@ -566,28 +447,28 @@ static int open_tcp_client(edge_acquisition_device *device) {
     }
     const int flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
-        set_error(device->last_error, sizeof(device->last_error), strerror(errno));
+        edge_set_error(device->last_error, sizeof(device->last_error), strerror(errno));
         close(fd);
         return -1;
     }
     if (connect(fd, (const struct sockaddr *)&address, sizeof(address)) != 0) {
         if (errno != EINPROGRESS || wait_fd(fd, POLLOUT) != 0) {
-            set_error(device->last_error, sizeof(device->last_error),
-                      errno == EINPROGRESS ? "connect timeout" : strerror(errno));
+            edge_set_error(device->last_error, sizeof(device->last_error),
+                           errno == EINPROGRESS ? "connect timeout" : strerror(errno));
             close(fd);
             return -1;
         }
         int error = 0;
         socklen_t size = sizeof(error);
         if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) != 0 || error != 0) {
-            set_error(device->last_error, sizeof(device->last_error),
-                      error != 0 ? strerror(error) : strerror(errno));
+            edge_set_error(device->last_error, sizeof(device->last_error),
+                           error != 0 ? strerror(error) : strerror(errno));
             close(fd);
             return -1;
         }
     }
     if (fcntl(fd, F_SETFL, flags) != 0) {
-        set_error(device->last_error, sizeof(device->last_error), strerror(errno));
+        edge_set_error(device->last_error, sizeof(device->last_error), strerror(errno));
         close(fd);
         return -1;
     }
@@ -639,7 +520,7 @@ edge_io_result edge_acq_device_connect(void *context) {
     if (device->endpoint->transport == iot_edge_v1_Transport_TRANSPORT_ETHERNET &&
         device->endpoint->interface_name[0] != '\0' && device->link_state_known &&
         !device->link_up) {
-        copy_text(device->last_error, sizeof(device->last_error), "network link down");
+        edge_copy_text(device->last_error, sizeof(device->last_error), "network link down");
         return EDGE_IO_OFFLINE;
     }
     if (device->endpoint->transport == iot_edge_v1_Transport_TRANSPORT_SERIAL)
@@ -776,8 +657,8 @@ edge_io_result edge_acq_exchange(edge_acquisition_device *device,
     if (device->endpoint->transport == iot_edge_v1_Transport_TRANSPORT_ETHERNET &&
         tcp_socket_is_broken(device->link->fd)) {
         close_fd(&device->link->fd);
-        copy_text(device->last_error, sizeof(device->last_error),
-                  "TCP peer disconnected before request");
+        edge_copy_text(device->last_error, sizeof(device->last_error),
+                       "TCP peer disconnected before request");
         return EDGE_IO_OFFLINE;
     }
     if (device->endpoint->transport == iot_edge_v1_Transport_TRANSPORT_SERIAL) {
@@ -786,7 +667,7 @@ edge_io_result edge_acq_exchange(edge_acquisition_device *device,
     } else if (device->endpoint->mode == iot_edge_v1_LinkMode_LINK_MODE_TCP_SERVER &&
              device->config->heartbeat_payload.size != 0U) {
         const size_t heartbeat_size = device->config->heartbeat_payload.size;
-        const uint64_t drain_started = monotonic_milliseconds();
+        const uint64_t drain_started = edge_monotonic_ms();
         size_t drained = 0U;
         for (;;) {
             if (command_start_expired(device))
@@ -806,7 +687,7 @@ edge_io_result edge_acq_exchange(edge_acquisition_device *device,
              * the stream. Leaving whole frames queued preserves framing and
              * never reinterprets a heartbeat as a business response. */
             if (drained >= EDGE_TCP_HEARTBEAT_DRAIN_FRAMES ||
-                monotonic_milliseconds() - drain_started >= EDGE_TCP_HEARTBEAT_DRAIN_MS)
+                edge_monotonic_ms() - drain_started >= EDGE_TCP_HEARTBEAT_DRAIN_MS)
                 return EDGE_IO_DEFERRED;
             if (!read_exact(device, heartbeat, heartbeat_size))
                 break;
@@ -829,12 +710,12 @@ edge_io_result edge_acq_exchange(edge_acquisition_device *device,
         if (device->endpoint->transport == iot_edge_v1_Transport_TRANSPORT_ETHERNET ||
             device->config->protocol == iot_edge_v1_Protocol_PROTOCOL_S7) {
             close_fd(&device->link->fd);
-            copy_text(device->last_error, sizeof(device->last_error),
-                      "TCP write failed");
+            edge_copy_text(device->last_error, sizeof(device->last_error),
+                           "TCP write failed");
         }
         return device->link->fd < 0 ? EDGE_IO_OFFLINE : EDGE_IO_NO_RESPONSE;
     }
-    device->last_activity_at_ms = current_ms();
+    device->last_activity_at_ms = edge_realtime_ms();
     if (automatic_debug_enabled(device))
         edge_log_packet(log_source(device), "tx", device_label(device), logged_request, request_size);
     edge_acq_debug_request_status(device, "waiting", "", false);
@@ -870,10 +751,11 @@ edge_io_result edge_acq_exchange(edge_acquisition_device *device,
             edge_industrial_redact(device->config->protocol, sanitized, *response_size);
             logged_response = sanitized;
         }
-        record_id((uint64_t)current_ms(), device->received_packet_id);
-        device->received_packet_time = current_ms();
-        edge_acq_debug_packet_with_id(device, device->received_packet_id, "RX", logged_response, *response_size, true, false);
-        device->last_activity_at_ms = current_ms();
+        record_id((uint64_t)edge_realtime_ms(), device->received_packet_id);
+        device->received_packet_time = edge_realtime_ms();
+        edge_acq_debug_packet(device, device->received_packet_id, "RX",
+                              logged_response, *response_size, true, false);
+        device->last_activity_at_ms = edge_realtime_ms();
         if (automatic_debug_enabled(device))
             edge_log_packet(log_source(device), "rx", device_label(device), logged_response,
                             *response_size);
@@ -1018,7 +900,7 @@ edge_io_result edge_acq_device_handshake(void *context) {
     edge_acquisition_device *device = context;
     const bool standalone = !device->acquisition_active;
     if (standalone) {
-        record_id((uint64_t)current_ms(), device->acquisition_id);
+        record_id((uint64_t)edge_realtime_ms(), device->acquisition_id);
         device->acquisition_active = true;
         edge_acq_debug_acquisition_state(device, "running");
     }

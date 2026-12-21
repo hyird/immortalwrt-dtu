@@ -11,7 +11,7 @@ static int fixture_clock_gettime(clockid_t clock, struct timespec *value) {
     return 0;
 }
 #define clock_gettime fixture_clock_gettime
-#include "../src/edge_ws.c"
+#include "../src/edge_ws_report.c"
 #undef clock_gettime
 
 static edge_ws_app *application;
@@ -130,10 +130,10 @@ static void network_job_checks(edge_ws_app *app) {
     memcpy(request.request_id.bytes, change_id, 16);
     owner->session_epoch = 1;
     for (unsigned i = 0; i < 2; ++i)
-        ev_timer_init(&app->sessions[i].network_probe.timer, network_timer, 0., 1.);
+        edge_ws_network_probe_init(&app->sessions[i]);
     edge_ws_handle_network_config(owner, &request);
     const unsigned before = collected;
-    network_inventory_changed(app);
+    edge_ws_network_inventory_changed(app);
     ev_timer_stop(app->loop, &app->capability_timer);
     ev_invoke(app->loop, &app->capability_timer, EV_TIMER);
     assert(collected == before);
@@ -168,8 +168,7 @@ int main(void) {
     app->config = &config;
     app->loop = ev_loop_new(0);
     assert(app->loop);
-    ev_timer_init(&app->capability_timer, capability_report_timer, 0., 0.);
-    app->capability_timer.data = app;
+    edge_ws_reports_init(app);
     for (size_t i = 0; i < 2; ++i) {
         config.platforms[i].id[0] = (uint8_t)(i + 1);
         edge_ws_session *session = &app->sessions[i];
@@ -194,14 +193,14 @@ int main(void) {
 
     transaction_pending = true;
     link_up = true;
-    network_inventory_changed(app);
+    edge_ws_network_inventory_changed(app);
     ev_run(app->loop, 0);
     expect_delivered(1, 1);
     assert(collected == 2U);
 
     transaction_pending = false;
     blocked = true;
-    network_inventory_changed(app);
+    edge_ws_network_inventory_changed(app);
     ev_run(app->loop, 0);
     expect_delivered(1, 2);
     assert(!seen_up[0] && seen_up[1]);
@@ -209,14 +208,14 @@ int main(void) {
     ev_run(app->loop, 0);
     assert(collected == before_credit);
     blocked = false;
-    capability_transport_writable(&app->sessions[0]);
+    edge_ws_capability_transport_writable(&app->sessions[0]);
     ev_run(app->loop, 0);
     expect_delivered(2, 2);
     assert(seen_up[0] && collected == before_credit + 1U);
 
     /* Events every 100 ms must not extend the last quiet window past 2 s. */
     for (elapsed_ms = 0; elapsed_ms <= 2000U; elapsed_ms += 100U)
-        network_inventory_changed(app);
+        edge_ws_network_inventory_changed(app);
     const double remaining = ev_timer_remaining(app->loop, &app->capability_timer);
     assert(remaining > 0.09 && remaining < 0.11);
     ev_run(app->loop, 0);
@@ -233,9 +232,9 @@ int main(void) {
 
     edge_ws_session *second = &app->sessions[1];
     second->enrolled = second->websocket_open = false;
-    clear_report_snapshots(second);
+    edge_ws_clear_report_snapshots(second);
     link_up = false;
-    network_inventory_changed(app);
+    edge_ws_network_inventory_changed(app);
     ev_run(app->loop, 0);
     expect_delivered(4, 2);
     second->enrolled = second->websocket_open = true;
@@ -245,7 +244,7 @@ int main(void) {
     assert(!seen_up[1]);
 
     network_ready = false;
-    network_inventory_changed(app);
+    edge_ws_network_inventory_changed(app);
     struct ev_timer *timer = &app->capability_timer;
     const unsigned delays[] = {1, 2, 4, 8, 16, 30, 30};
     for (size_t i = 0; i < sizeof(delays) / sizeof(delays[0]); ++i) {
@@ -253,21 +252,21 @@ int main(void) {
         assert(ev_is_active(timer));
         ev_timer_stop(app->loop, timer);
         ev_invoke(app->loop, timer, EV_TIMER);
-        network_inventory_changed(app);
+        edge_ws_network_inventory_changed(app);
         assert(ev_timer_remaining(app->loop, timer) == delays[i]);
     }
     expect_delivered(4, 3);
-    clear_report_snapshots(first);
+    edge_ws_clear_report_snapshots(first);
     assert(ev_is_active(timer));
-    clear_report_snapshots(second);
+    edge_ws_clear_report_snapshots(second);
     assert(!ev_is_active(timer));
     network_ready = true;
     edge_ws_queue_capability_report(first, true);
     ev_run(app->loop, 0);
     expect_delivered(5, 3);
     network_job_checks(app);
-    clear_report_snapshots(first);
-    clear_report_snapshots(second);
+    edge_ws_clear_report_snapshots(first);
+    edge_ws_clear_report_snapshots(second);
     ev_loop_destroy(app->loop);
     free(app);
     puts("network capability snapshots wait for readiness and recover on real scheduling events");

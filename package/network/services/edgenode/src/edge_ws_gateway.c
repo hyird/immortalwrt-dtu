@@ -14,7 +14,7 @@ void edge_ws_export_gateway(edge_ws_app *app) {
 void edge_ws_acquisition_sample(void *context, const uint8_t platform[16],
                                 const edge_acquisition_sample *sample) {
     edge_ws_app *app = context;
-    edge_modbus_gateway_update(app->gateway, platform, sample, monotonic_ms());
+    edge_modbus_gateway_update(app->gateway, platform, sample, edge_monotonic_ms());
     if (sample == NULL)
         edge_ws_gateway_commands_stopped(app);
 }
@@ -43,7 +43,7 @@ uint8_t edge_ws_gateway_write(void *context,
                               const edge_modbus_gateway_write *write,
                               uint8_t command_id[16], uint64_t deadline_ms) {
     edge_ws_app *app = context;
-    const uint64_t now = monotonic_ms();
+    const uint64_t now = edge_monotonic_ms();
     if (now == 0U || now >= deadline_ms)
         return 4U;
     edge_ws_gateway_command *pending = NULL;
@@ -55,20 +55,20 @@ uint8_t edge_ws_gateway_write(void *context,
         if (!pending)
             pending = &app->gateway_commands[i];
     }
-    if (!random_bytes(command_id, 16U))
+    if (!edge_random_bytes(command_id, 16U))
         return 4U;
     iot_edge_v1_CommandRequest request = iot_edge_v1_CommandRequest_init_zero;
     request.command_id.size = request.device_id.size = 16U;
     memcpy(request.command_id.bytes, command_id, 16U);
     memcpy(request.device_id.bytes, write->device_id, 16U);
     request.values_count = 1U;
-    safe_copy(request.values[0].element_id, sizeof(request.values[0].element_id),
+    edge_copy_text(request.values[0].element_id, sizeof(request.values[0].element_id),
               write->element_id);
     request.values[0].has_expected = true;
     request.values[0].expected.kind = iot_edge_v1_ValueKind_VALUE_STRING;
     request.values[0].expected.which_value =
         iot_edge_v1_ScalarValue_string_value_tag;
-    safe_copy(request.values[0].expected.value.string_value,
+    edge_copy_text(request.values[0].expected.value.string_value,
               sizeof(request.values[0].expected.value.string_value), write->value);
     request.external_io = write->external_io;
     const uint64_t remaining = deadline_ms - now;
@@ -120,10 +120,10 @@ bool edge_ws_consume_gateway_result(edge_ws_app *app,
                     .value = actual->value,
                 };
                 memcpy(sample.device_id, result->device_id.bytes, 16U);
-                safe_copy(sample.element_id, sizeof(sample.element_id),
+                edge_copy_text(sample.element_id, sizeof(sample.element_id),
                           actual->element_id);
                 edge_modbus_gateway_update(app->gateway, platform_id, &sample,
-                                           monotonic_ms());
+                                           edge_monotonic_ms());
             }
         }
         /* A replaced/destroyed server has no matching random command ID. */
@@ -156,7 +156,7 @@ void edge_ws_gateway_network_changed(void *context, bool available) {
                               app->config->modbus_gateway_interface, true, device,
                               app->gateway_error, sizeof(app->gateway_error));
     if (!available)
-        safe_copy(app->gateway_error, sizeof(app->gateway_error),
+        edge_copy_text(app->gateway_error, sizeof(app->gateway_error),
                   "network event subscription unavailable; restart required");
     /* A recovering server still owns this binding even without a listener FD. */
     if (resolved && app->config->modbus_gateway && app->gateway_server &&
@@ -179,25 +179,25 @@ void edge_ws_gateway_network_changed(void *context, bool available) {
         app->gateway =
             edge_ws_prepare_gateway(sources, count, app->config->modbus_gateway_port);
         if (!app->gateway) {
-            safe_copy(app->gateway_error, sizeof(app->gateway_error),
+            edge_copy_text(app->gateway_error, sizeof(app->gateway_error),
                       "gateway map unavailable");
             return;
         }
     }
     if (!edge_modbus_gateway_set_unit_id(app->gateway,
                                          app->config->modbus_gateway_unit_id)) {
-        safe_copy(app->gateway_error, sizeof(app->gateway_error),
+        edge_copy_text(app->gateway_error, sizeof(app->gateway_error),
                   "gateway Unit ID must be between 1 and 247");
         return;
     }
     app->gateway_server = edge_modbus_gateway_listen(
         app->loop, app->gateway, device, app->config->modbus_gateway_port);
     if (!app->gateway_server) {
-        safe_copy(app->gateway_error, sizeof(app->gateway_error),
+        edge_copy_text(app->gateway_error, sizeof(app->gateway_error),
                   "cannot bind logical interface L3 device");
         return;
     }
-    safe_copy(app->gateway_device, sizeof(app->gateway_device), device);
+    edge_copy_text(app->gateway_device, sizeof(app->gateway_device), device);
     app->gateway_error[0] = '\0';
     edge_modbus_gateway_set_writer(app->gateway_server, edge_ws_gateway_write, app);
 }
@@ -222,7 +222,7 @@ static bool apply_gateway_settings(edge_ws_app *app,
     candidate.modbus_gateway_port = (uint16_t)settings->port;
     candidate.modbus_gateway_unit_id =
         settings->unit_id ? (uint8_t)settings->unit_id : 1U;
-    safe_copy(candidate.modbus_gateway_interface,
+    edge_copy_text(candidate.modbus_gateway_interface,
               sizeof(candidate.modbus_gateway_interface), settings->interface_name);
     const bool reuse = settings->enabled &&
                        app->gateway_server &&
@@ -280,7 +280,7 @@ static bool apply_gateway_settings(edge_ws_app *app,
     app->gateway = map;
     app->gateway_server = server;
     app->config_storage = candidate;
-    safe_copy(app->gateway_device, sizeof(app->gateway_device),
+    edge_copy_text(app->gateway_device, sizeof(app->gateway_device),
               settings->enabled ? device : "");
     app->gateway_error[0] = '\0';
     edge_ws_export_gateway(app);
@@ -296,7 +296,7 @@ static bool gateway_points(edge_ws_session *session,
         loaded = edge_modbus_gateway_load(EDGE_GATEWAY_MAP_PATH);
         map = loaded;
         if (!map) {
-            safe_copy(result->message, sizeof(result->message),
+            edge_copy_text(result->message, sizeof(result->message),
                       "无法读取寄存器地址预留表");
             return false;
         }
@@ -304,7 +304,7 @@ static bool gateway_points(edge_ws_session *session,
     if (!edge_modbus_gateway_digest(map, session->config->id,
                                     result->mapping_digest.bytes)) {
         edge_modbus_gateway_free(loaded);
-        safe_copy(result->message, sizeof(result->message), "无法计算映射表版本");
+        edge_copy_text(result->message, sizeof(result->message), "无法计算映射表版本");
         return false;
     }
     result->mapping_digest.size = 32;
@@ -312,7 +312,7 @@ static bool gateway_points(edge_ws_session *session,
         map, session->config->id, &session->runtime_config,
         session->app->config->modbus_gateway,
         edge_modbus_gateway_listening(session->app->gateway_server), request,
-        result, monotonic_ms());
+        result, edge_monotonic_ms());
     edge_modbus_gateway_free(loaded);
     return success;
 }
@@ -362,16 +362,16 @@ void edge_ws_handle_gateway_request(edge_ws_session *session,
     result->success = success;
     result->order_applied = success && request->has_order;
     result->order_supported = true;
-    safe_copy(result->message, sizeof(result->message), success ? "ok" : error);
+    edge_copy_text(result->message, sizeof(result->message), success ? "ok" : error);
     result->has_settings = true;
     result->settings.enabled = session->app->config->modbus_gateway;
     result->settings.port = session->app->config->modbus_gateway_port;
     result->settings.unit_id = session->app->config->modbus_gateway_unit_id;
-    safe_copy(result->settings.interface_name,
+    edge_copy_text(result->settings.interface_name,
               sizeof(result->settings.interface_name),
               session->app->config->modbus_gateway_interface);
     if (success && !request->has_settings && session->app->gateway_error[0])
-        safe_copy(result->message, sizeof(result->message),
+        edge_copy_text(result->message, sizeof(result->message),
                   session->app->gateway_error);
     if (result->success && request->include_points)
         result->success = gateway_points(session, request, result);

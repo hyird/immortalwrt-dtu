@@ -17,6 +17,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "edge_serial.h"
 #include "edge_util.h"
 
 typedef struct { uint8_t *bytes; size_t offset, size, capacity; } dtu_queue;
@@ -28,8 +29,6 @@ typedef struct {
     dtu_queue queue;
 } dtu_peer;
 
-#define clock_ms edge_monotonic_ms
-
 static void disconnect_peer(dtu_peer *peer) {
     if (peer->fd >= 0) close(peer->fd);
     peer->fd = -1;
@@ -37,7 +36,7 @@ static void disconnect_peer(dtu_peer *peer) {
     peer->queue.size = peer->queue.offset = 0;
     peer->backoff = peer->backoff ? peer->backoff * 2U : 1000U;
     if (peer->backoff > 30000U) peer->backoff = 30000U;
-    peer->retry_at = clock_ms() + peer->backoff;
+    peer->retry_at = edge_monotonic_ms() + peer->backoff;
 }
 
 static void retry_connection(dtu_peer *peer) {
@@ -62,7 +61,7 @@ static bool enqueue(dtu_queue *queue, const uint8_t *bytes, size_t size) {
 static void trace(const iot_edge_v1_DtuConfig *config, iot_edge_v1_DtuStatus *status,
                   const char *direction, size_t slot, const uint8_t *bytes, size_t size) {
     if (!config->debug_enabled) return;
-    const uint64_t now = clock_ms();
+    const uint64_t now = edge_monotonic_ms();
     uint64_t sequence = status->traces_count ? status->traces[status->traces_count - 1].sequence : 0;
     if (status->traces_count && now - status->traces[0].monotonic_ms >= 1000) status->traces_count = 0;
     if (status->traces_count >= 8) { ++status->omitted_traces; return; }
@@ -131,24 +130,15 @@ static int tcp_socket(const char *host, uint32_t port, bool listener) {
     return fd;
 }
 
-#define baud_speed edge_serial_baud_speed
-
 static int serial_open(const iot_edge_v1_SerialSettings *settings) {
     int fd = open(settings->channel, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return -1;
     struct termios attrs;
     if (ioctl(fd, TIOCEXCL) || tcgetattr(fd, &attrs)) goto failed;
     cfmakeraw(&attrs);
-    attrs.c_cflag &= ~(CSIZE | PARENB | PARODD | CSTOPB | CRTSCTS);
-    attrs.c_cflag |= CLOCAL | CREAD;
-    attrs.c_cflag |= settings->data_bits == 5 ? CS5 : settings->data_bits == 6 ? CS6 :
-                    settings->data_bits == 7 ? CS7 : CS8;
-    if (!strcmp(settings->parity, "even")) attrs.c_cflag |= PARENB;
-    if (!strcmp(settings->parity, "odd")) attrs.c_cflag |= PARENB | PARODD;
-    if (settings->stop_bits == 2) attrs.c_cflag |= CSTOPB;
-    attrs.c_cc[VMIN] = 1;
-    attrs.c_cc[VTIME] = 0;
-    speed_t speed = baud_speed(settings->baud_rate);
+    attrs.c_cflag &= ~CRTSCTS;
+    edge_serial_set_framing(&attrs, settings, 1);
+    const speed_t speed = edge_serial_baud_speed(settings->baud_rate);
     if (!speed || cfsetispeed(&attrs, speed) || cfsetospeed(&attrs, speed) ||
         tcsetattr(fd, TCSANOW, &attrs)) goto failed;
     if (settings->rs485) {
@@ -201,7 +191,7 @@ void edge_dtu_run(const iot_edge_v1_DtuConfig *config,
     status.channel_id.size = 16;
     memcpy(status.channel_id.bytes, config->channel_id.bytes, 16);
     for (;;) {
-        const uint64_t now = clock_ms();
+        const uint64_t now = edge_monotonic_ms();
         if (north->fd < 0 && now >= north->retry_at) {
             north->fd = tcp_socket(config->north_host, config->north_port, false);
             if (north->fd < 0) retry_connection(north);
@@ -255,7 +245,7 @@ void edge_dtu_run(const iot_edge_v1_DtuConfig *config,
             if (peer->fd < 0 || fds[i + 1].fd != peer->fd) continue;
             if (peer->connecting) {
                 if ((events & (POLLOUT | POLLERR | POLLHUP)) && connected(peer)) {
-                    if (!i) heartbeat_at = clock_ms() + heartbeat_interval;
+                    if (!i) heartbeat_at = edge_monotonic_ms() + heartbeat_interval;
                     continue;
                 }
                 if ((events & (POLLOUT | POLLERR | POLLHUP)) || now >= peer->deadline) retry_connection(peer);
@@ -298,7 +288,7 @@ void edge_dtu_run(const iot_edge_v1_DtuConfig *config,
                         trace(config, &status, "registration", 0, config->registration.bytes + registration_offset, (size_t)n);
                         registration_offset += (size_t)n;
                         if (registration_offset == config->registration.size)
-                            heartbeat_at = clock_ms() + heartbeat_interval;
+                            heartbeat_at = edge_monotonic_ms() + heartbeat_interval;
                     }
                     else if (!n || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) disconnect_peer(peer);
                 } else if (!i && heartbeat_pending && !heartbeat_before) {
@@ -309,7 +299,7 @@ void edge_dtu_run(const iot_edge_v1_DtuConfig *config,
                         heartbeat_offset += (size_t)n;
                         if (heartbeat_offset == config->heartbeat.size) {
                             heartbeat_pending = false;
-                            heartbeat_at = clock_ms() + heartbeat_interval;
+                            heartbeat_at = edge_monotonic_ms() + heartbeat_interval;
                         }
                     } else if (!n || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) disconnect_peer(peer);
                 } else if (peer->queue.size) {
