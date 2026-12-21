@@ -440,9 +440,6 @@ static bool load_outbox(edge_spool *spool) {
     return true;
 }
 
-#ifndef EDGE_DTU_CONFIG_ROOT
-#define EDGE_DTU_CONFIG_ROOT "/etc/edgenode-dtu"
-#endif
 #define EDGE_DTU_CHECKPOINT_MAX (1024U * 1024U)
 
 static void checkpoint_length(uint8_t *bytes, uint32_t value) {

@@ -465,7 +465,7 @@ bool edge_status_render(FILE *output, const edge_status_snapshot *snapshot) {
 }
 
 bool edge_status_write(const edge_status_snapshot *snapshot) {
-    if (make_directory("/tmp/edgenode") != 0 && errno != EEXIST)
+    if (make_directory(EDGE_RUNTIME_DIR) != 0 && errno != EEXIST)
         return false;
     const char temporary[] = EDGE_STATUS_PATH ".new";
     FILE *output = fopen(temporary, "w");

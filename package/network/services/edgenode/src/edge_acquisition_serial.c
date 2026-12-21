@@ -2,7 +2,7 @@
 
 #include "edge_acquisition_internal.h"
 
-bool serial_paused(const edge_acquisition_device *device) {
+bool edge_acq_serial_paused(const edge_acquisition_device *device) {
     if (device->endpoint->transport != iot_edge_v1_Transport_TRANSPORT_SERIAL) return false;
     for (size_t i = 0; i < 4; ++i) {
         const edge_serial_session *session = &device->owner->serial_sessions[i];
@@ -15,11 +15,11 @@ bool serial_paused(const edge_acquisition_device *device) {
 static void serial_emit(edge_acquisition *acquisition, edge_serial_session *session,
                         uint64_t request, const char *kind, const char *direction,
                         const uint8_t *bytes, size_t size, const char *reason) {
-    edge_acquisition_message message;
-    acquisition_init_message(&message, EDGE_ACQUISITION_EVENT_SERIAL,
-                             sizeof(message.payload.serial_event));
-    memcpy(message.platform_id, session->platform_id, 16);
-    iot_edge_v1_SerialDebugEvent *event = &message.payload.serial_event;
+    edge_acquisition_message *message = acquisition->ipc_tx;
+    acquisition_init_message(message, EDGE_ACQUISITION_EVENT_SERIAL,
+                             sizeof(message->payload.serial_event));
+    memcpy(message->platform_id, session->platform_id, 16);
+    iot_edge_v1_SerialDebugEvent *event = &message->payload.serial_event;
     memset(event, 0, sizeof(*event));
     edge_protocol_set_bytes(&event->session_id, 16, session->id, 16);
     event->request_sequence = request;
@@ -33,12 +33,12 @@ static void serial_emit(edge_acquisition *acquisition, edge_serial_session *sess
     copy_text(event->direction, sizeof(event->direction), direction);
     copy_text(event->message, sizeof(event->message), reason);
     edge_protocol_set_bytes(&event->data, sizeof(event->data.bytes), bytes, size);
-    const size_t wire_size = acquisition_message_size(message.payload_size);
-    if (send(acquisition->worker_fd, &message, wire_size, MSG_DONTWAIT | MSG_NOSIGNAL) != (ssize_t)wire_size)
+    const size_t wire_size = acquisition_message_size(message->payload_size);
+    if (send(acquisition->worker_fd, message, wire_size, MSG_DONTWAIT | MSG_NOSIGNAL) != (ssize_t)wire_size)
         session->dropped_bytes += size;
 }
 
-void serial_observe(edge_acquisition *acquisition, const char *path,
+void edge_acq_serial_observe(edge_acquisition *acquisition, const char *path,
                     const iot_edge_v1_SerialSettings *settings, const char *direction,
                     const uint8_t *bytes, size_t size) {
     for (size_t i = 0; i < 4; ++i) {
@@ -82,7 +82,7 @@ static bool serial_settings_valid(const iot_edge_v1_SerialSettings *settings) {
         (!strcmp(settings->parity, "none") || !strcmp(settings->parity, "even") || !strcmp(settings->parity, "odd"));
 }
 
-void serial_control(edge_acquisition *acquisition, const uint8_t platform_id[16],
+void edge_acq_serial_control(edge_acquisition *acquisition, const uint8_t platform_id[16],
                     const iot_edge_v1_SerialDebugRequest *request) {
     if (request->session_id.size != 16 || request->request_sequence == 0) return;
     edge_serial_session *session = NULL;
@@ -169,7 +169,7 @@ void serial_control(edge_acquisition *acquisition, const uint8_t platform_id[16]
             if (device->endpoint->transport != iot_edge_v1_Transport_TRANSPORT_SERIAL ||
                 strcmp(device->endpoint->serial.channel, session->settings.channel)) continue;
             if (device->runtime.write_count || (device->sl651 &&
-                (!edge_sl651_ready(device->sl651) || device->sl651_query_active || device->sl651_result_pending))) {
+                (!edge_sl651_ready(device->sl651->session) || device->sl651->query_active || device->sl651->result_pending))) {
                 serial_emit(acquisition, session, request->request_sequence, "error", "", NULL, 0,
                             "device transaction pending; retry after it completes"); return;
             }
@@ -180,14 +180,14 @@ void serial_control(edge_acquisition *acquisition, const uint8_t platform_id[16]
                 strcmp(device->endpoint->serial.channel, session->settings.channel)) continue;
             edge_device_runtime_close(&device->runtime);
             close_fd(&device->link->fd);
-            if (device->sl651) edge_sl651_reset(device->sl651);
+            if (device->sl651) edge_sl651_reset(device->sl651->session);
         }
         for (size_t i = 0; i < 4; ++i)
             if (acquisition->serial_sessions[i].active &&
                 !strcmp(acquisition->serial_sessions[i].settings.channel, session->settings.channel))
                 close_fd(&acquisition->serial_sessions[i].fd);
         session->settings = request->settings;
-        session->fd = open_serial(&session->settings);
+        session->fd = edge_acq_open_serial(&session->settings);
         if (session->fd < 0) {
             session->manual = false;
             serial_emit(acquisition, session, request->request_sequence, "error", "", NULL, 0, "cannot configure serial port"); return;
@@ -214,7 +214,7 @@ void serial_control(edge_acquisition *acquisition, const uint8_t platform_id[16]
     serial_emit(acquisition, session, request->request_sequence, "state", "", NULL, 0, "");
 }
 
-void serial_tick(edge_acquisition *acquisition, uint64_t now) {
+void edge_acq_serial_tick(edge_acquisition *acquisition, uint64_t now) {
     for (size_t i = 0; i < 4; ++i) {
         edge_serial_session *session = &acquisition->serial_sessions[i];
         if (!session->active) continue;
@@ -227,14 +227,14 @@ void serial_tick(edge_acquisition *acquisition, uint64_t now) {
                     acquisition->serial_sessions[j].fd >= 0 &&
                     !strcmp(acquisition->serial_sessions[j].settings.channel, session->settings.channel)) held = true;
             if (held) continue;
-            session->fd = open_serial(&session->settings);
+            session->fd = edge_acq_open_serial(&session->settings);
             if (session->fd < 0) { serial_release(acquisition, session, 0, "cannot open serial port"); continue; }
         }
         if (session->pending_size) {
             const ssize_t count = write(session->fd, session->pending + session->pending_offset,
                 session->pending_size - session->pending_offset);
             if (count > 0) {
-                serial_observe(acquisition, session->settings.channel, &session->settings, "TX",
+                edge_acq_serial_observe(acquisition, session->settings.channel, &session->settings, "TX",
                     session->pending + session->pending_offset, (size_t)count);
                 session->pending_offset += (size_t)count;
             } else if ((count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) ||
@@ -256,7 +256,7 @@ void serial_tick(edge_acquisition *acquisition, uint64_t now) {
         if (descriptor.revents & POLLIN) {
             uint8_t bytes[1024];
             const ssize_t count = read(session->fd, bytes, sizeof(bytes));
-            if (count > 0) serial_observe(acquisition, session->settings.channel, &session->settings, "RX", bytes, (size_t)count);
+            if (count > 0) edge_acq_serial_observe(acquisition, session->settings.channel, &session->settings, "RX", bytes, (size_t)count);
             else if (count < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)
                 serial_release(acquisition, session, 0, "serial read failed");
         }
@@ -276,11 +276,11 @@ void edge_acquisition_enable_serial_debug(edge_acquisition *acquisition, const c
 bool edge_acquisition_serial_request(edge_acquisition *acquisition, const uint8_t platform_id[16],
                                      const iot_edge_v1_SerialDebugRequest *request) {
     if (!acquisition || acquisition->worker_fd < 0 || !platform_id || !request) return false;
-    edge_acquisition_message message;
-    acquisition_init_message(&message, EDGE_ACQUISITION_CONTROL_SERIAL,
-                             sizeof(message.payload.serial_request));
-    memcpy(message.platform_id, platform_id, 16);
-    message.payload.serial_request = *request;
-    const size_t size = acquisition_message_size(message.payload_size);
-    return send(acquisition->worker_fd, &message, size, MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)size;
+    edge_acquisition_message *message = acquisition->ipc_tx;
+    acquisition_init_message(message, EDGE_ACQUISITION_CONTROL_SERIAL,
+                             sizeof(message->payload.serial_request));
+    memcpy(message->platform_id, platform_id, 16);
+    message->payload.serial_request = *request;
+    const size_t size = acquisition_message_size(message->payload_size);
+    return send(acquisition->worker_fd, message, size, MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)size;
 }

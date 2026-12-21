@@ -24,14 +24,8 @@ static void safe_copy(char *output, size_t capacity, const char *input) {
 }
 
 static bool protected_device(const char *name, const char *protected_name) {
-    if (edge_interface_is_managed_vpn(name) || edge_interface_is_modem_device(name))
-        return true;
-    if (name == NULL || protected_name == NULL || protected_name[0] == '\0')
-        return false;
-    const size_t length = strlen(protected_name);
-    return strcmp(name, protected_name) == 0 ||
-           (strncmp(name, protected_name, length) == 0 &&
-            (name[length] == '.' || name[length] == ':'));
+    return edge_interface_is_modem_device(name) ||
+           edge_network_protected_device(name, protected_name);
 }
 
 static uint32_t prefix_length(struct in_addr mask) {
@@ -124,48 +118,6 @@ find_interface(iot_edge_v1_CapabilityReport *report, const char *name) {
     return NULL;
 }
 
-static size_t split_devices(const char *value, char output[][33], size_t capacity,
-                            size_t count) {
-    if (value == NULL)
-        return count;
-    while (*value != '\0' && count < capacity) {
-        while (isspace((unsigned char)*value))
-            ++value;
-        if (*value == '\0')
-            break;
-        const char *end = value;
-        while (*end != '\0' && !isspace((unsigned char)*end))
-            ++end;
-        const size_t length = (size_t)(end - value);
-        if (length != 0U && length < 33U) {
-            memcpy(output[count], value, length);
-            output[count][length] = '\0';
-            ++count;
-        }
-        value = end;
-    }
-    return count;
-}
-
-static size_t option_devices(struct uci_context *context, struct uci_section *section,
-                             const char *name, char output[][33], size_t capacity,
-                             size_t count) {
-    struct uci_option *option = uci_lookup_option(context, section, name);
-    if (option == NULL)
-        return count;
-    if (option->type == UCI_TYPE_STRING)
-        return split_devices(option->v.string, output, capacity, count);
-    if (option->type == UCI_TYPE_LIST) {
-        struct uci_element *element;
-        uci_foreach_element(&option->v.list, element) {
-            count = split_devices(element->name, output, capacity, count);
-            if (count == capacity)
-                break;
-        }
-    }
-    return count;
-}
-
 static iot_edge_v1_NetworkAddressMode address_mode(const char *value) {
     if (value != NULL && strcmp(value, "dhcp") == 0)
         return iot_edge_v1_NetworkAddressMode_NETWORK_ADDRESS_DHCP;
@@ -204,9 +156,9 @@ static void collect_logical_networks(iot_edge_v1_CapabilityReport *report,
         const char *type = uci_lookup_option_string(context, section, "type");
         const bool bridge = type != NULL && strcmp(type, "bridge") == 0;
         char devices[8][33] = {{0}};
-        size_t device_count = option_devices(context, section, "ifname", devices, 8U, 0U);
+        size_t device_count = edge_network_option_devices(context, section, "ifname", devices, 8U, 0U);
         if (device_count == 0U)
-            device_count = option_devices(context, section, "device", devices, 8U, 0U);
+            device_count = edge_network_option_devices(context, section, "device", devices, 8U, 0U);
         bool skip = device_count == 0U;
         for (size_t index = 0; index < device_count; ++index)
             if (protected_device(devices[index], excluded) ||
@@ -237,7 +189,7 @@ static void collect_logical_networks(iot_edge_v1_CapabilityReport *report,
             network->bridge = true;
             const char *ports = uci_lookup_option(context, bridge_section, "ports")
                                     ? "ports" : "ifname";
-            device_count = option_devices(context, bridge_section, ports, devices, 8U, 0U);
+            device_count = edge_network_option_devices(context, bridge_section, ports, devices, 8U, 0U);
         }
         if (network->bridge) {
             for (size_t index = 0; index < device_count; ++index) {

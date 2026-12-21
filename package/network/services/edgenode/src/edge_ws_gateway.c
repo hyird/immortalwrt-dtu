@@ -2,11 +2,11 @@
 
 void edge_ws_export_gateway(edge_ws_app *app) {
     if (!app->gateway) {
-        remove("/tmp/edgenode-modbus.csv");
+        remove(EDGE_GATEWAY_CSV_PATH);
         return;
     }
-    if (app->gateway && !edge_modbus_gateway_export(app->gateway, "/tmp/edgenode-modbus.csv")) {
-        remove("/tmp/edgenode-modbus.csv");
+    if (app->gateway && !edge_modbus_gateway_export(app->gateway, EDGE_GATEWAY_CSV_PATH)) {
+        remove(EDGE_GATEWAY_CSV_PATH);
         syslog(LOG_ERR, "cannot export Modbus gateway register map");
     }
 }
@@ -340,16 +340,16 @@ static bool apply_gateway_order(edge_ws_session *session,
 
 void edge_ws_handle_gateway_request(edge_ws_session *session,
                                     const iot_edge_v1_Envelope *input) {
-    const iot_edge_v1_ModbusGatewayRequest request =
-        input->payload.modbus_gateway_request;
-    if (request.request_id.size != 16U)
+    const iot_edge_v1_ModbusGatewayRequest *request =
+        &input->payload.modbus_gateway_request;
+    if (request->request_id.size != 16U)
         return;
     char error[257] = {0};
     const bool success =
-        request.has_order
-            ? apply_gateway_order(session, &request, error, sizeof(error))
-            : !request.has_settings ||
-                  apply_gateway_settings(session->app, &request.settings, error,
+        request->has_order
+            ? apply_gateway_order(session, request, error, sizeof(error))
+            : !request->has_settings ||
+                  apply_gateway_settings(session->app, &request->settings, error,
                                          sizeof(error));
     iot_edge_v1_Envelope *output = &session->app->envelope;
     if (!edge_ws_init_envelope(session, output))
@@ -358,9 +358,9 @@ void edge_ws_handle_gateway_request(edge_ws_session *session,
     iot_edge_v1_ModbusGatewayResult *result =
         &output->payload.modbus_gateway_result;
     edge_protocol_set_bytes(&result->request_id, sizeof(result->request_id.bytes),
-                            request.request_id.bytes, 16U);
+                            request->request_id.bytes, 16U);
     result->success = success;
-    result->order_applied = success && request.has_order;
+    result->order_applied = success && request->has_order;
     result->order_supported = true;
     safe_copy(result->message, sizeof(result->message), success ? "ok" : error);
     result->has_settings = true;
@@ -370,11 +370,11 @@ void edge_ws_handle_gateway_request(edge_ws_session *session,
     safe_copy(result->settings.interface_name,
               sizeof(result->settings.interface_name),
               session->app->config->modbus_gateway_interface);
-    if (success && !request.has_settings && session->app->gateway_error[0])
+    if (success && !request->has_settings && session->app->gateway_error[0])
         safe_copy(result->message, sizeof(result->message),
                   session->app->gateway_error);
-    if (result->success && request.include_points)
-        result->success = gateway_points(session, &request, result);
+    if (result->success && request->include_points)
+        result->success = gateway_points(session, request, result);
     if (!edge_ws_send_envelope(session, output))
         syslog(LOG_WARNING, "Modbus gateway configuration reply was not sent");
 }

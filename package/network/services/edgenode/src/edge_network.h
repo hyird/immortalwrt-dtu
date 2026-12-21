@@ -13,6 +13,10 @@ struct ev_loop;
 typedef struct edge_network_watch edge_network_watch;
 
 /* Shared UCI identity/device parsing for capability reporting and gateway use. */
+bool edge_network_protected_device(const char *name, const char *protected_name);
+size_t edge_network_option_devices(struct uci_context *context, struct uci_section *section,
+                                   const char *name, char output[][33], size_t capacity,
+                                   size_t count);
 bool edge_network_interface_device(struct uci_context *context, struct uci_section *section,
                                     char device[33]);
 /* Returns the named device only if it is defined unambiguously as a bridge. */

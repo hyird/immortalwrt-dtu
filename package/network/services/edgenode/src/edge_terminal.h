@@ -33,6 +33,9 @@ void edge_terminal_reap(void);
 /* Nonblocking. Returns output bytes; closed is set once the shell exits. */
 ssize_t edge_terminal_read(const uint8_t terminal_id[16], uint8_t *output, size_t capacity,
                            bool *closed, int32_t *exit_code);
+/* Returns the active PTY master descriptor for event-driven I/O, or -1. */
+int edge_terminal_fd(const uint8_t terminal_id[16]);
+bool edge_terminal_has_pending_input(const uint8_t terminal_id[16]);
 
 #ifdef EDGENODE_TERMINAL_TEST
 /* Takes ownership of master. */

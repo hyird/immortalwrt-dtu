@@ -114,6 +114,10 @@ int main(void) {
     };
     require(edge_terminal_test_attach(pipes[1], terminal_id),
             "cannot attach test terminal");
+    require(edge_terminal_fd(terminal_id) == pipes[1],
+            "edge_terminal_fd did not return attached fd");
+    require(!edge_terminal_has_pending_input(terminal_id),
+            "fresh terminal reported pending input");
     require(edge_terminal_test_attach(other_pipes[1], other_terminal_id),
             "cannot attach concurrent test terminal");
     require(!edge_terminal_test_attach(other_pipes[1], other_terminal_id),
@@ -125,6 +129,8 @@ int main(void) {
     require(edge_terminal_write(&first, &acked) == EDGE_TERMINAL_INPUT_PENDING &&
                 acked == 0U,
             "backpressured input was acknowledged before reaching the PTY");
+    require(edge_terminal_has_pending_input(terminal_id),
+            "backpressured terminal did not report pending input");
 
     iot_edge_v1_TerminalData other = request(other_terminal_id, 1U, "other");
     require(edge_terminal_write(&other, &acked) == EDGE_TERMINAL_INPUT_ACKED &&
@@ -139,6 +145,8 @@ int main(void) {
     require(edge_terminal_flush(terminal_id, &acked) == EDGE_TERMINAL_INPUT_ACKED &&
                 acked == 1U,
             "flushed input did not acknowledge its sequence");
+    require(!edge_terminal_has_pending_input(terminal_id),
+            "flushed terminal still reported pending input");
     read_exact(pipes[0], "first");
 
     acked = 0U;
@@ -155,6 +163,9 @@ int main(void) {
     read_exact(pipes[0], "second");
 
     edge_terminal_close(terminal_id);
+    require(edge_terminal_fd(terminal_id) == -1 &&
+                !edge_terminal_has_pending_input(terminal_id),
+            "closed terminal retained fd or pending input state");
     edge_terminal_close(other_terminal_id);
     close(pipes[0]);
     close(other_pipes[0]);

@@ -8,23 +8,25 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
+#include "edge_paths.h"
 #include "edge_util.h"
 
 #define monotonic_milliseconds edge_monotonic_ms
 
 void edge_process_report_progress(void) {
-    FILE *health = fopen("/tmp/edgenode/loop.health.new", "w");
+    FILE *health = fopen(EDGE_LOOP_HEALTH_TMP_PATH, "w");
     if (health == NULL)
         return;
     const bool written = fprintf(health, "%ld %llu\n", (long)getpid(),
                                  (unsigned long long)monotonic_milliseconds()) > 0;
     const bool closed = fclose(health) == 0;
     if (written && closed)
-        (void)rename("/tmp/edgenode/loop.health.new", "/tmp/edgenode/loop.health");
+        (void)rename(EDGE_LOOP_HEALTH_TMP_PATH, EDGE_LOOP_HEALTH_PATH);
 }
 
 int edge_process_run_timeout(const char *const argv[], int stdin_fd, int stdout_fd,
@@ -134,4 +136,46 @@ void edge_process_close_inherited_fds(int keep_fd) {
     for (int fd = 3; fd < (int)maximum; ++fd)
         if (fd != keep_fd)
             close(fd);
+}
+
+void edge_process_reset_signals(void) {
+    (void)signal(SIGTERM, SIG_DFL);
+    (void)signal(SIGINT, SIG_DFL);
+    (void)signal(SIGHUP, SIG_DFL);
+    (void)signal(SIGCHLD, SIG_DFL);
+    (void)signal(SIGPIPE, SIG_IGN);
+    sigset_t mask;
+    sigemptyset(&mask);
+    (void)sigprocmask(SIG_SETMASK, &mask, NULL);
+}
+
+bool edge_process_bind_parent(pid_t parent, int pdeathsig, const char *comm_name) {
+    if (parent > 0 && pdeathsig > 0) {
+        if (prctl(PR_SET_PDEATHSIG, pdeathsig) != 0 || getppid() != parent)
+            return false;
+    }
+    if (comm_name != NULL && comm_name[0] != '\0')
+        (void)prctl(PR_SET_NAME, comm_name, 0, 0, 0);
+    return true;
+}
+
+bool edge_process_reap_nonblock(pid_t *pid) {
+    if (pid == NULL || *pid <= 0)
+        return true;
+    pid_t result;
+    do {
+        result = waitpid(*pid, NULL, WNOHANG);
+    } while (result < 0 && errno == EINTR);
+    if (result == *pid || (result < 0 && errno == ECHILD)) {
+        *pid = 0;
+        return true;
+    }
+    return false;
+}
+
+void edge_process_kill_group(pid_t pid, int signal_number) {
+    if (pid <= 0)
+        return;
+    (void)kill(-pid, signal_number);
+    (void)kill(pid, signal_number);
 }

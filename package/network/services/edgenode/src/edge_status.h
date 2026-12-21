@@ -7,10 +7,9 @@
 
 #include "edge_config.h"
 #include "edge_memory.h"
+#include "edge_paths.h"
 #include "edge_retry.h"
 #include "edge_runtime_config.h"
-
-#define EDGE_STATUS_PATH "/tmp/edgenode/status.json"
 
 typedef struct {
     const edge_platform_config *config;

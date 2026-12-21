@@ -62,6 +62,37 @@
 
 typedef struct edge_acquisition_device edge_acquisition_device;
 typedef struct edge_acquisition_link edge_acquisition_link;
+typedef struct edge_acquisition_message edge_acquisition_message;
+
+typedef struct {
+    const iot_edge_v1_ExternalIoPointConfig *points[15];
+    size_t count;
+    uint64_t next_ms;
+    uint64_t retry_ms;
+    uint8_t *pending;
+    size_t pending_size;
+    uint8_t pending_id[16];
+    bool unavailable;
+    iot_edge_v1_CommandResult *result;
+    uint64_t result_retry_ms;
+} edge_acquisition_extio_state;
+
+typedef struct {
+    edge_sl651_session *session;
+    uint8_t station[5];
+    bool transmitter, query_active, command_pending;
+    uint8_t command_id[16];
+    uint8_t *request;
+    size_t request_size;
+    uint64_t token;
+    bool report_encoded;
+    bool report_raw;
+    uint32_t parts;
+    bool committed[256];
+    uint8_t record_ids[256][16];
+    iot_edge_v1_CommandResult result;
+    bool result_pending;
+} edge_acquisition_sl651_state;
 
 typedef struct {
     _Atomic uint32_t command_clock_generations[4];
@@ -104,16 +135,7 @@ struct edge_acquisition_device {
     bool raw_telemetry;
     bool external_io_enabled;
     uint8_t configuration_digest[32];
-    const iot_edge_v1_ExternalIoPointConfig *external_io[15];
-    size_t external_io_count;
-    uint64_t external_io_next_ms;
-    uint64_t external_io_retry_ms;
-    uint8_t *external_io_pending;
-    size_t external_io_pending_size;
-    uint8_t external_io_pending_id[16];
-    bool external_io_unavailable;
-    iot_edge_v1_CommandResult *external_io_result;
-    uint64_t external_io_result_retry_ms;
+    edge_acquisition_extio_state *extio;
     iot_edge_v1_RawPacket *debug_request;
     uint8_t received_packet_id[16];
     int64_t received_packet_time;
@@ -134,29 +156,14 @@ struct edge_acquisition_device {
     edge_acquisition_response *read_response;
     uint64_t response_sequence;
     edge_device_runtime runtime;
-    edge_sl651_session *sl651;
-    uint8_t sl651_station[5];
-    bool sl651_transmitter, sl651_query_active;
+    edge_acquisition_sl651_state *sl651;
     bool command_start_check, command_start_expired;
-    bool sl651_command_pending;
     uint64_t mapping_valid_until_monotonic_ms;
     uint32_t command_clock_generation;
     bool southbound_command_id_valid;
     uint8_t southbound_command_id[16];
-    uint8_t sl651_command_id[16];
     uint64_t command_start_before_monotonic_ms;
     uint64_t write_link_generation;
-
-    uint8_t *sl651_request;
-    size_t sl651_request_size;
-    uint64_t sl651_token;
-    bool sl651_report_encoded;
-    bool sl651_report_raw;
-    uint32_t sl651_parts;
-    bool sl651_committed[256];
-    uint8_t sl651_record_ids[256][16];
-    iot_edge_v1_CommandResult sl651_result;
-    bool sl651_result_pending;
     uint16_t transaction;
     uint16_t s7_reference;
     uint16_t s7_pdu_length;
@@ -235,6 +242,9 @@ struct edge_acquisition {
     uint8_t platform_ids[4][16];
     edge_acquisition_shared *shared;
     iot_edge_v1_DeviceStatusReport cached_status[4];
+    edge_acquisition_message *ipc_tx;
+    edge_acquisition_message *ipc_rx;
+    iot_edge_v1_DeviceStatusReport *status_scratch;
     size_t platform_count;
     pid_t worker_pid;
     int worker_fd;
@@ -272,7 +282,7 @@ typedef enum {
     EDGE_ACQUISITION_CONTROL_SL651_COMMAND_COMMIT = 8,
 } edge_acquisition_message_type;
 
-typedef struct {
+struct edge_acquisition_message {
     uint32_t magic;
     uint32_t type;
     uint32_t payload_size;
@@ -294,7 +304,7 @@ typedef struct {
         edge_external_io_snapshot io_capability;
         edge_acquisition_sample sample;
     } payload;
-} edge_acquisition_message;
+};
 
 static inline void set_error(char *error, size_t size, const char *message) {
     edge_set_error(error, size, message);
@@ -393,22 +403,42 @@ static inline bool automatic_debug_enabled(const edge_acquisition_device *device
     return !device->runtime.silent_background_read;
 }
 
+typedef struct {
+    iot_edge_v1_Protocol wire_protocol;
+    edge_device_protocol device_protocol;
+    const char *name;
+    const char *log_source;
+    pb_size_t point_item_tag;
+} edge_acq_protocol_descriptor;
+
+static inline const edge_acq_protocol_descriptor *edge_acq_protocol_info(
+    iot_edge_v1_Protocol protocol) {
+    static const edge_acq_protocol_descriptor kProtocols[] = {
+        {iot_edge_v1_Protocol_PROTOCOL_MODBUS, EDGE_DEVICE_MODBUS, "Modbus", "modbus",
+         iot_edge_v1_ConfigItem_modbus_register_tag},
+        {iot_edge_v1_Protocol_PROTOCOL_S7, EDGE_DEVICE_S7, "S7", "s7",
+         iot_edge_v1_ConfigItem_s7_area_tag},
+        {iot_edge_v1_Protocol_PROTOCOL_SL651, EDGE_DEVICE_MODBUS, "SL651", "sl651",
+         iot_edge_v1_ConfigItem_sl651_element_tag},
+        {iot_edge_v1_Protocol_PROTOCOL_MC, EDGE_DEVICE_MC, "MC", "mc",
+         iot_edge_v1_ConfigItem_industrial_point_tag},
+        {iot_edge_v1_Protocol_PROTOCOL_FINS, EDGE_DEVICE_FINS, "FINS", "fins",
+         iot_edge_v1_ConfigItem_industrial_point_tag},
+        {iot_edge_v1_Protocol_PROTOCOL_DLT645, EDGE_DEVICE_DLT645, "DLT645", "dlt645",
+         iot_edge_v1_ConfigItem_industrial_point_tag},
+    };
+    for (size_t i = 0U; i < sizeof(kProtocols) / sizeof(kProtocols[0]); ++i)
+        if (kProtocols[i].wire_protocol == protocol)
+            return &kProtocols[i];
+    return &kProtocols[0];
+}
+
 static inline const char *protocol_name(const edge_acquisition_device *device) {
-    if (device->config->protocol == iot_edge_v1_Protocol_PROTOCOL_SL651)
-        return "SL651";
-    return device->config->protocol == iot_edge_v1_Protocol_PROTOCOL_S7 ? "S7" :
-        device->config->protocol == iot_edge_v1_Protocol_PROTOCOL_MC ? "MC" :
-        device->config->protocol == iot_edge_v1_Protocol_PROTOCOL_FINS ? "FINS" :
-        device->config->protocol == iot_edge_v1_Protocol_PROTOCOL_DLT645 ? "DLT645" : "Modbus";
+    return edge_acq_protocol_info(device->config->protocol)->name;
 }
 
 static inline const char *log_source(const edge_acquisition_device *device) {
-    if (device->config->protocol == iot_edge_v1_Protocol_PROTOCOL_SL651)
-        return "sl651";
-    return device->config->protocol == iot_edge_v1_Protocol_PROTOCOL_S7 ? "s7" :
-        device->config->protocol == iot_edge_v1_Protocol_PROTOCOL_MC ? "mc" :
-        device->config->protocol == iot_edge_v1_Protocol_PROTOCOL_FINS ? "fins" :
-        device->config->protocol == iot_edge_v1_Protocol_PROTOCOL_DLT645 ? "dlt645" : "modbus";
+    return edge_acq_protocol_info(device->config->protocol)->log_source;
 }
 
 static inline const char *mode_name(iot_edge_v1_LinkMode mode) {
@@ -594,64 +624,5 @@ bool edge_acq_node_io_request_valid(const edge_acquisition *acquisition,
 bool edge_acq_external_io_command(edge_acquisition *acquisition,
                                   const edge_acquisition_message *message);
 void edge_acq_external_io_tick(edge_acquisition *acquisition, uint64_t now);
-
-/* Short internal aliases */
-#define worker_send edge_acq_worker_send
-#define find_device edge_acq_find_device
-#define publish_gateway_value edge_acq_publish_gateway_value
-#define update_derived edge_acq_update_derived
-#define acquisition_status_local edge_acq_acquisition_status_local
-#define log_report_result edge_acq_log_report_result
-#define publish_acquisition_cycle edge_acq_publish_acquisition_cycle
-#define publish_derived_expiry edge_acq_publish_derived_expiry
-#define drain_worker edge_acq_drain_worker
-
-#define device_detail edge_acq_device_detail
-#define log_io_result edge_acq_log_io_result
-#define log_incomplete_sample edge_acq_log_incomplete_sample
-#define open_link_monitor edge_acq_open_link_monitor
-#define drain_link_events edge_acq_drain_link_events
-#define debug_acquisition_state edge_acq_debug_acquisition_state
-#define finish_debug_acquisition edge_acq_finish_debug_acquisition
-#define debug_packet_with_id edge_acq_debug_packet_with_id
-#define debug_packet edge_acq_debug_packet
-#define debug_request_status edge_acq_debug_request_status
-#define debug_request_begin edge_acq_debug_request_begin
-#define open_serial edge_acq_open_serial
-#define prepare_serial_task edge_acq_prepare_serial_task
-#define device_connect edge_acq_device_connect
-#define device_disconnect edge_acq_device_disconnect
-#define exchange edge_acq_exchange
-#define write_command_exchange edge_acq_write_command_exchange
-#define device_handshake edge_acq_device_handshake
-
-#define modbus_function edge_acq_modbus_function
-#define release_response edge_acq_release_response
-#define publish_debug_value edge_acq_publish_debug_value
-#define fill_point_value edge_acq_fill_point_value
-#define find_point edge_acq_find_point
-#define device_read edge_acq_device_read
-#define device_write_readback edge_acq_device_write_readback
-#define build_write_command edge_acq_build_write_command
-
-#define sl651_time edge_acq_sl651_time
-#define sl651_send edge_acq_sl651_send
-#define sl651_trace edge_acq_sl651_trace
-#define sl651_diagnostic edge_acq_sl651_diagnostic
-#define sl651_report edge_acq_sl651_report
-#define sl651_command_result edge_acq_sl651_command_result
-#define sl651_poll edge_acq_sl651_poll
-#define sl651_query_request edge_acq_sl651_query_request
-
-#define serial_paused edge_acq_serial_paused
-#define serial_observe edge_acq_serial_observe
-#define serial_control edge_acq_serial_control
-#define serial_tick edge_acq_serial_tick
-
-#define external_io_command_point edge_acq_external_io_command_point
-#define node_io_platform_index edge_acq_node_io_platform_index
-#define node_io_request_valid edge_acq_node_io_request_valid
-#define external_io_command edge_acq_external_io_command
-#define external_io_tick edge_acq_external_io_tick
 
 #endif

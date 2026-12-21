@@ -2,7 +2,7 @@
 
 #include "edge_acquisition_internal.h"
 
-uint8_t modbus_function(const char *type) {
+uint8_t edge_acq_modbus_function(const char *type) {
     if (strcmp(type, "COIL") == 0)
         return 1U;
     if (strcmp(type, "DISCRETE_INPUT") == 0)
@@ -44,9 +44,9 @@ static edge_s7_address s7_address(const iot_edge_v1_S7AreaConfig *point) {
     return address;
 }
 
-void release_response(edge_acquisition_response *response) {
+void edge_acq_release_response(edge_acquisition_response *response) {
     if (response != NULL && --response->references == 0U) {
-        release_response(response->previous);
+        edge_acq_release_response(response->previous);
         free(response);
     }
 }
@@ -76,7 +76,7 @@ static bool retain_read_response(edge_acquisition_device *device,
     memcpy(response->packet_id, device->received_packet_id, 16);
     memcpy(response->bytes, bytes, size);
     memcpy(response->bytes + size, request, request_size);
-    release_response(device->read_response);
+    edge_acq_release_response(device->read_response);
     device->read_response = response;
     return true;
 }
@@ -85,7 +85,7 @@ static edge_io_result read_industrial_point(edge_acquisition_device *device,
     const iot_edge_v1_IndustrialPointConfig *point, uint8_t *data, size_t capacity, size_t *size) {
     if (device->config->protocol == iot_edge_v1_Protocol_PROTOCOL_FINS &&
         device->industrial_generation != device->link->generation) {
-        edge_io_result ready = device_handshake(device);
+        edge_io_result ready = edge_acq_device_handshake(device);
         if (ready != EDGE_IO_OK) return ready;
     }
     uint8_t request[EDGE_INDUSTRIAL_MAX_FRAME], response[EDGE_INDUSTRIAL_MAX_FRAME];
@@ -96,7 +96,7 @@ static edge_io_result read_industrial_point(edge_acquisition_device *device,
         size_t response_size = 0, count = 0; bool more = false;
         if (!request_size) return EDGE_IO_PROTOCOL_ERROR;
         const edge_io_result exchanged =
-            exchange(device, request, request_size, response, sizeof(response), &response_size);
+            edge_acq_exchange(device, request, request_size, response, sizeof(response), &response_size);
         if (exchanged != EDGE_IO_OK)
             return exchanged == EDGE_IO_DEFERRED ? exchanged : EDGE_IO_NO_RESPONSE;
         const bool decoded = edge_industrial_response(
@@ -106,18 +106,18 @@ static edge_io_result read_industrial_point(edge_acquisition_device *device,
             edge_log_local_fault(device->platform_id, device->config->device_id.bytes,
                                  (unsigned)device->config->protocol,
                                  EDGE_LOCAL_FAULT_PROTOCOL_DECODE, decoded ? 2U : 1U);
-            debug_request_status(device, "failed", "industrial_read_invalid", true);
+            edge_acq_debug_request_status(device, "failed", "industrial_read_invalid", true);
             close_fd(&device->link->fd); return EDGE_IO_OFFLINE;
         }
         edge_acquisition_response *previous = sequence ? device->read_response : NULL;
         if (previous) ++previous->references;
         if (!retain_read_response(device, request, request_size, response, response_size)) {
-            release_response(previous); return EDGE_IO_PROTOCOL_ERROR;
+            edge_acq_release_response(previous); return EDGE_IO_PROTOCOL_ERROR;
         }
         device->read_response->previous = previous;
         wire_size += response_size; total += count;
         if (total > edge_industrial_width(point) || (more && total == edge_industrial_width(point))) return EDGE_IO_PROTOCOL_ERROR;
-        debug_request_status(device, "success", "", true);
+        edge_acq_debug_request_status(device, "success", "", true);
         if (!more) {
             if (total != edge_industrial_width(point)) return EDGE_IO_PROTOCOL_ERROR;
             *size = total; return EDGE_IO_OK;
@@ -146,12 +146,12 @@ static edge_io_result read_modbus_range(edge_acquisition_device *device,
         edge_modbus_build_read(&request, output, sizeof(output), &output_size) != EDGE_MODBUS_OK)
         return EDGE_IO_PROTOCOL_ERROR;
     const edge_io_result exchanged =
-        exchange(device, output, output_size, response, sizeof(response), &response_size);
+        edge_acq_exchange(device, output, output_size, response, sizeof(response), &response_size);
     if (exchanged != EDGE_IO_OK)
         return exchanged;
     const edge_modbus_result parsed = edge_modbus_parse_response(
         &request, response, response_size, NULL, 0U, data, capacity, data_size, &exception);
-    debug_request_status(device, parsed == EDGE_MODBUS_OK ? "success" : "failed",
+    edge_acq_debug_request_status(device, parsed == EDGE_MODBUS_OK ? "success" : "failed",
         parsed == EDGE_MODBUS_OK ? "" : "modbus_exception_or_invalid_response", true);
     if (parsed != EDGE_MODBUS_OK) {
         edge_log_local_fault(device->platform_id, device->config->device_id.bytes,
@@ -168,7 +168,7 @@ static edge_io_result read_modbus_range(edge_acquisition_device *device,
 static edge_io_result read_modbus_point(edge_acquisition_device *device,
                                         const iot_edge_v1_ModbusRegisterConfig *point,
                                         uint8_t *data, size_t capacity, size_t *data_size) {
-    const uint8_t function = modbus_function(point->register_type);
+    const uint8_t function = edge_acq_modbus_function(point->register_type);
     const edge_io_result result = read_modbus_range(
         device, function, (uint16_t)point->address, (uint16_t)point->quantity,
         data, capacity, data_size);
@@ -192,13 +192,13 @@ static edge_io_result read_s7_point(edge_acquisition_device *device,
     if (output_size == 0U)
         return EDGE_IO_OFFLINE; /* Local request construction failed; nothing was sent. */
     const edge_io_result exchanged =
-        exchange(device, output, output_size, response, sizeof(response), &response_size);
+        edge_acq_exchange(device, output, output_size, response, sizeof(response), &response_size);
     if (exchanged != EDGE_IO_OK)
         return exchanged;
     const edge_s7_result result = edge_s7_parse_read(response, response_size, reference,
                                                      &address, data, capacity, data_size,
                                                      &return_code);
-    debug_request_status(device, result == EDGE_S7_OK ? "success" : "failed",
+    edge_acq_debug_request_status(device, result == EDGE_S7_OK ? "success" : "failed",
         result == EDGE_S7_OK ? "" : "s7_exception_or_invalid_response", true);
     if (result != EDGE_S7_OK) {
         edge_log_local_fault(device->platform_id, device->config->device_id.bytes,
@@ -388,7 +388,7 @@ static bool decode_scalar(const iot_edge_v1_ConfigItem *item, const uint8_t *raw
 }
 
 /* Share the decoded value with debug before history policy or outbox work. */
-void publish_debug_value(edge_acquisition_device *device, const uint8_t packet_id[16],
+void edge_acq_publish_debug_value(edge_acquisition_device *device, const uint8_t packet_id[16],
                          const iot_edge_v1_TelemetryValue *value) {
     if (!automatic_debug_enabled(device) ||
         (!device->endpoint->debug_enabled && !device->config->debug_enabled) || !device->owner->debug)
@@ -408,11 +408,11 @@ void publish_debug_value(edge_acquisition_device *device, const uint8_t packet_i
     device->owner->debug(device->owner->callback_context, device->platform_id, &packet);
 }
 
-void fill_point_value(edge_acquisition_device *device, edge_acquisition_point *point, const uint8_t *raw, size_t size,
+void edge_acq_fill_point_value(edge_acquisition_device *device, edge_acquisition_point *point, const uint8_t *raw, size_t size,
                       edge_acquisition_response *response) {
     if (response != NULL)
         ++response->references;
-    release_response(point->response);
+    edge_acq_release_response(point->response);
     point->response = response;
     if (!device->owner->gateway_enabled && device->raw_telemetry && device->acquisition_active &&
         device->runtime.write_count == 0) {
@@ -440,14 +440,14 @@ void fill_point_value(edge_acquisition_device *device, edge_acquisition_point *p
     /* Raw telemetry validity depends on the exchange, not the optional local decoder. */
     point->valid = device->raw_telemetry && device->acquisition_active && device->runtime.write_count == 0
         ? response != NULL : point->value.has_value;
-    publish_gateway_value(device, &point->value, response ? response->observed_at_ms : current_ms());
-    if (point->value.has_value && response) publish_debug_value(device, response->packet_id, &point->value);
+    edge_acq_publish_gateway_value(device, &point->value, response ? response->observed_at_ms : current_ms());
+    if (point->value.has_value && response) edge_acq_publish_debug_value(device, response->packet_id, &point->value);
 }
 
 static edge_io_result read_acquisition(void *context, edge_device_sample *sample) {
     edge_acquisition_device *device = context;
-    if (!prepare_serial_task(device)) {
-        log_io_result(device, EDGE_IO_OFFLINE, "read");
+    if (!edge_acq_prepare_serial_task(device)) {
+        edge_acq_log_io_result(device, EDGE_IO_OFFLINE, "read");
         return EDGE_IO_OFFLINE;
     }
     bool any = false;
@@ -463,7 +463,7 @@ static edge_io_result read_acquisition(void *context, edge_device_sample *sample
                 device, group->function, group->address, group->quantity,
                 grouped, sizeof(grouped), &grouped_size);
             if (result != EDGE_IO_OK) {
-                log_io_result(device, result, "read");
+                edge_acq_log_io_result(device, result, "read");
                 if (result == EDGE_IO_NO_RESPONSE &&
                     device->endpoint->transport ==
                         iot_edge_v1_Transport_TRANSPORT_SERIAL) {
@@ -492,14 +492,14 @@ static edge_io_result read_acquisition(void *context, edge_device_sample *sample
                     edge_log_local_fault(device->platform_id, device->config->device_id.bytes,
                                          (unsigned)device->config->protocol,
                                          EDGE_LOCAL_FAULT_PROTOCOL_DECODE, 3U);
-                    log_io_result(device, EDGE_IO_PROTOCOL_ERROR, "read");
+                    edge_acq_log_io_result(device, EDGE_IO_PROTOCOL_ERROR, "read");
                     return EDGE_IO_PROTOCOL_ERROR;
                 }
                 edge_acquisition_point *point = &device->points[planned->point_index];
-                fill_point_value(device, point, raw, raw_size, device->read_response);
+                edge_acq_fill_point_value(device, point, raw, raw_size, device->read_response);
                 if (!point->valid) {
-                    log_incomplete_sample(device);
-                    log_io_result(device, EDGE_IO_PROTOCOL_ERROR, "read");
+                    edge_acq_log_incomplete_sample(device);
+                    edge_acq_log_io_result(device, EDGE_IO_PROTOCOL_ERROR, "read");
                     return EDGE_IO_PROTOCOL_ERROR;
                 }
                 any = any || point->valid;
@@ -507,13 +507,13 @@ static edge_io_result read_acquisition(void *context, edge_device_sample *sample
         }
         for (size_t index = 0U; index < device->point_count; ++index) {
             if (!device->points[index].valid) {
-                log_incomplete_sample(device);
-                log_io_result(device, EDGE_IO_PROTOCOL_ERROR, "read");
+                edge_acq_log_incomplete_sample(device);
+                edge_acq_log_io_result(device, EDGE_IO_PROTOCOL_ERROR, "read");
                 return EDGE_IO_PROTOCOL_ERROR;
             }
         }
-        log_incomplete_sample(device);
-        log_io_result(device, EDGE_IO_OK, "read");
+        edge_acq_log_incomplete_sample(device);
+        edge_acq_log_io_result(device, EDGE_IO_OK, "read");
         sample->bytes[0] = any || device->point_count == 0U ? 1U : 0U;
         sample->size = 1U;
         return EDGE_IO_OK;
@@ -526,25 +526,25 @@ static edge_io_result read_acquisition(void *context, edge_device_sample *sample
             ? read_industrial_point(device, &point->item->item.industrial_point, raw, sizeof(raw), &raw_size)
             : read_s7_point(device, &point->item->item.s7_area, raw, sizeof(raw), &raw_size);
         if (result != EDGE_IO_OK) {
-            log_io_result(device, result, "read");
+            edge_acq_log_io_result(device, result, "read");
             return result;
         }
-        fill_point_value(device, point, raw, raw_size, device->read_response);
+        edge_acq_fill_point_value(device, point, raw, raw_size, device->read_response);
         if (!point->valid) {
-            log_incomplete_sample(device);
-            log_io_result(device, EDGE_IO_PROTOCOL_ERROR, "read");
+            edge_acq_log_incomplete_sample(device);
+            edge_acq_log_io_result(device, EDGE_IO_PROTOCOL_ERROR, "read");
             return EDGE_IO_PROTOCOL_ERROR;
         }
         any = any || point->valid;
     }
-    log_incomplete_sample(device);
-    log_io_result(device, EDGE_IO_OK, "read");
+    edge_acq_log_incomplete_sample(device);
+    edge_acq_log_io_result(device, EDGE_IO_OK, "read");
     sample->bytes[0] = any || device->point_count == 0U ? 1U : 0U;
     sample->size = 1U;
     return EDGE_IO_OK;
 }
 
-edge_acquisition_point *find_point(edge_acquisition_device *device,
+edge_acquisition_point *edge_acq_find_point(edge_acquisition_device *device,
                                    const char *element_id) {
     for (size_t index = 0U; index < device->point_count; ++index) {
         const iot_edge_v1_ConfigItem *item = device->points[index].item;
@@ -679,7 +679,7 @@ static bool encode_scalar(const iot_edge_v1_ConfigItem *item, const char *text,
 static edge_io_result write_modbus(edge_acquisition_device *device,
                                    const iot_edge_v1_ModbusRegisterConfig *point,
                                    const edge_write_command *command) {
-    const uint8_t read_function = modbus_function(point->register_type);
+    const uint8_t read_function = edge_acq_modbus_function(point->register_type);
     edge_modbus_request request = {
         .transport = modbus_transport(device),
         .transaction_id = ++device->transaction,
@@ -696,17 +696,17 @@ static edge_io_result write_modbus(edge_acquisition_device *device,
     if (edge_modbus_build_write(&request, command->value, command->value_size,
                                 output, sizeof(output), &output_size) != EDGE_MODBUS_OK)
         return EDGE_IO_PROTOCOL_ERROR;
-    const edge_io_result exchanged = write_command_exchange(
+    const edge_io_result exchanged = edge_acq_write_command_exchange(
         device, output, output_size, response, sizeof(response), &response_size);
     if (exchanged != EDGE_IO_OK)
         return exchanged;
     if (edge_modbus_parse_response(&request, response, response_size, command->value,
                                    command->value_size, NULL, 0U, &ignored,
                                    &exception) != EDGE_MODBUS_OK) {
-        debug_request_status(device, "failed", "modbus_write_exception", true);
+        edge_acq_debug_request_status(device, "failed", "modbus_write_exception", true);
         return EDGE_IO_PROTOCOL_ERROR;
     }
-    debug_request_status(device, "success", "", true);
+    edge_acq_debug_request_status(device, "success", "", true);
     return EDGE_IO_OK;
 }
 
@@ -724,15 +724,15 @@ static edge_io_result write_s7(edge_acquisition_device *device,
     uint8_t return_code = 0U;
     if (output_size == 0U)
         return EDGE_IO_PROTOCOL_ERROR;
-    const edge_io_result exchanged = write_command_exchange(
+    const edge_io_result exchanged = edge_acq_write_command_exchange(
         device, output, output_size, response, sizeof(response), &response_size);
     if (exchanged != EDGE_IO_OK)
         return exchanged;
     if (edge_s7_parse_write(response, response_size, reference, &return_code) != EDGE_S7_OK) {
-        debug_request_status(device, "failed", "s7_write_exception", true);
+        edge_acq_debug_request_status(device, "failed", "s7_write_exception", true);
         return EDGE_IO_PROTOCOL_ERROR;
     }
-    debug_request_status(device, "success", "", true);
+    edge_acq_debug_request_status(device, "success", "", true);
     return EDGE_IO_OK;
 }
 
@@ -740,7 +740,7 @@ static edge_io_result write_industrial(edge_acquisition_device *device,
     const iot_edge_v1_IndustrialPointConfig *point, const edge_write_command *command) {
     if (device->config->protocol == iot_edge_v1_Protocol_PROTOCOL_FINS &&
         device->industrial_generation != device->link->generation) {
-        edge_io_result ready = device_handshake(device);
+        edge_io_result ready = edge_acq_device_handshake(device);
         if (ready != EDGE_IO_OK) return ready;
     }
     uint8_t request[EDGE_INDUSTRIAL_MAX_FRAME], response[EDGE_INDUSTRIAL_MAX_FRAME];
@@ -748,15 +748,15 @@ static edge_io_result write_industrial(edge_acquisition_device *device,
         0, command->value, command->value_size, request, sizeof(request));
     size_t received = 0, ignored = 0; bool more = false;
     if (!n) return EDGE_IO_PROTOCOL_ERROR;
-    const edge_io_result exchanged = write_command_exchange(
+    const edge_io_result exchanged = edge_acq_write_command_exchange(
         device, request, n, response, sizeof(response), &received);
     if (exchanged != EDGE_IO_OK)
         return exchanged;
     if (!edge_industrial_response(device->config, request, n, response, received, NULL, 0, &ignored, &more)) {
-        debug_request_status(device, "failed", "industrial_write_invalid", true);
+        edge_acq_debug_request_status(device, "failed", "industrial_write_invalid", true);
         close_fd(&device->link->fd); return EDGE_IO_OFFLINE;
     }
-    debug_request_status(device, "success", "", true);
+    edge_acq_debug_request_status(device, "success", "", true);
     return EDGE_IO_OK;
 }
 
@@ -764,13 +764,13 @@ static edge_io_result write_acquisition(void *context,
                                         const edge_write_command *command,
                                         edge_device_sample *actual) {
     edge_acquisition_device *device = context;
-    if (!prepare_serial_task(device)) {
+    if (!edge_acq_prepare_serial_task(device)) {
         edge_log_local_fault(device->platform_id, device->config->device_id.bytes,
                              (unsigned)device->config->protocol,
                              EDGE_LOCAL_FAULT_NETWORK, 8U);
         return EDGE_IO_OFFLINE;
     }
-    edge_acquisition_point *point = find_point(device, command->element_id);
+    edge_acquisition_point *point = edge_acq_find_point(device, command->element_id);
     if (point == NULL) {
         edge_log_local_fault(device->platform_id, device->config->device_id.bytes,
                              (unsigned)device->config->protocol,
@@ -805,7 +805,7 @@ static edge_io_result write_acquisition(void *context,
             : read_s7_point(device, &item->item.s7_area, actual->bytes,
                             sizeof(actual->bytes), &actual->size);
     if (result == EDGE_IO_OK)
-        fill_point_value(device, point, actual->bytes, actual->size, device->read_response);
+        edge_acq_fill_point_value(device, point, actual->bytes, actual->size, device->read_response);
     else if (result == EDGE_IO_DEFERRED)
         device->write_link_generation = device->link->generation;
     return result;
@@ -824,15 +824,15 @@ static void update_derived_samples(edge_acquisition_device *device) {
     size_t count = 0;
     for (size_t i = 0; i < device->point_count; ++i) if (device->points[i].valid) values[count++] = device->points[i].value;
     const int64_t now = current_ms();
-    (void)update_derived(device, values, count, now);
+    (void)edge_acq_update_derived(device, values, count, now);
     free(values);
 }
 
-edge_io_result device_read(void *context, edge_device_sample *sample) {
+edge_io_result edge_acq_device_read(void *context, edge_device_sample *sample) {
     edge_acquisition_device *device = context;
     record_id((uint64_t)current_ms(), device->acquisition_id);
     device->acquisition_active = true;
-    debug_acquisition_state(device, "running");
+    edge_acq_debug_acquisition_state(device, "running");
     for (size_t index = 0; index < device->point_count; ++index) device->points[index].valid = false;
     const edge_io_result result = read_acquisition(context, sample);
     if (result != EDGE_IO_OK) {
@@ -851,14 +851,14 @@ edge_io_result device_read(void *context, edge_device_sample *sample) {
             : point->item->which_item == iot_edge_v1_ConfigItem_industrial_point_tag
                 ? point->item->item.industrial_point.element_id : point->item->item.s7_area.element_id;
         copy_text(invalid.element_id, sizeof(invalid.element_id), element);
-        publish_gateway_value(device, &invalid, current_ms());
+        edge_acq_publish_gateway_value(device, &invalid, current_ms());
     }
-    finish_debug_acquisition(device, result);
+    edge_acq_finish_debug_acquisition(device, result);
     device->acquisition_active = false;
     return result;
 }
 
-edge_io_result device_write_readback(void *context, const edge_write_command *command,
+edge_io_result edge_acq_device_write_readback(void *context, const edge_write_command *command,
                                      edge_device_sample *actual) {
     edge_acquisition_device *device = context;
     memcpy(device->acquisition_id, command->command_id, 16);
@@ -868,12 +868,12 @@ edge_io_result device_write_readback(void *context, const edge_write_command *co
     device->command_clock_generation = command->command_clock_generation;
     device->command_start_expired = false;
     device->command_start_check = false;
-    debug_acquisition_state(device, "running");
+    edge_acq_debug_acquisition_state(device, "running");
     for (size_t index = 0; index < device->point_count; ++index) device->points[index].valid = false;
     const edge_io_result result = write_acquisition(context, command, actual);
     if (result != EDGE_IO_DEFERRED)
         update_derived_samples(device);
-    finish_debug_acquisition(device, result);
+    edge_acq_finish_debug_acquisition(device, result);
     device->acquisition_active = false;
     return result;
 }
@@ -885,7 +885,7 @@ static bool writable_point(const edge_acquisition_point *point) {
                    ? point->item->item.industrial_point.writable : point->item->item.s7_area.writable;
 }
 
-bool build_write_command(edge_acquisition *acquisition,
+bool edge_acq_build_write_command(edge_acquisition *acquisition,
                          const uint8_t platform_id[16],
                          const iot_edge_v1_CommandRequest *request,
                          uint64_t start_before_monotonic_ms,
@@ -901,13 +901,13 @@ bool build_write_command(edge_acquisition *acquisition,
         return false;
     }
     edge_acquisition_device *device =
-        find_device(acquisition, platform_id, request->device_id.bytes);
+        edge_acq_find_device(acquisition, platform_id, request->device_id.bytes);
     if (device == NULL) {
         set_error(error, error_size, "edge device is not active in this platform config");
         return false;
     }
     const iot_edge_v1_CommandValue *value = &request->values[0];
-    edge_acquisition_point *point = find_point(device, value->element_id);
+    edge_acquisition_point *point = edge_acq_find_point(device, value->element_id);
     if (point == NULL || !writable_point(point)) {
         set_error(error, error_size, "command element is missing or not writable");
         return false;

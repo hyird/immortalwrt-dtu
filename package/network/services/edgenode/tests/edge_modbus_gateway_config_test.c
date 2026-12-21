@@ -1498,6 +1498,14 @@ int main(void) {
     assert(!strcmp(device, "new-device"));
     network_bridge_checks();
     network_address_checks();
+    {
+        iot_edge_v1_NetworkConfigRequest empty = iot_edge_v1_NetworkConfigRequest_init_zero;
+        empty.request_id.size = 16U;
+        empty.rollback_timeout_sec = 30U;
+        empty.interfaces_count = 0U;
+        assert(!edge_network_prepare(&empty, "protected-test", error, sizeof(error)));
+        assert(strstr(error, "between one and eight") != NULL);
+    }
     network_dhcp_checks();
     managed_network_checks();
     network_rollback_checks();

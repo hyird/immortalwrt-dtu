@@ -234,13 +234,13 @@ static void store_sample(void *context, const uint8_t platform[16],
             ++current_fixture->samples;
         }
     }
-    acquisition_sample(context, platform, sample);
+    edge_ws_acquisition_sample(context, platform, sample);
 }
 
 static bool store_result(void *context, const uint8_t platform[16],
                           const iot_edge_v1_CommandResult *result) {
     ++current_fixture->results;
-    assert(consume_gateway_result(context, platform, result));
+    assert(edge_ws_consume_gateway_result(context, platform, result));
     return true; /* Local IDs never enter any platform outbox. */
 }
 
@@ -361,7 +361,7 @@ static void setup(fixture *test, bool short_period, bool external_io, bool deriv
     test->app->gateway_server = edge_modbus_gateway_listen(test->loop, test->app->gateway,
         "lo", test->gateway_port);
     assert(test->app->gateway_server != NULL);
-    edge_modbus_gateway_set_writer(test->app->gateway_server, gateway_write, test->app);
+    edge_modbus_gateway_set_writer(test->app->gateway_server, edge_ws_gateway_write, test->app);
     current_fixture = test;
     test->app->acquisition = edge_acquisition_create(store_record, store_result, test->app);
     assert(test->app->acquisition != NULL);
@@ -388,7 +388,7 @@ static void teardown(fixture *test) {
     edge_modbus_gateway_close(test->app->gateway_server);
     test->app->gateway_server = NULL;
     edge_acquisition_destroy(test->app->acquisition);
-    gateway_commands_stopped(test->app);
+    edge_ws_gateway_commands_stopped(test->app);
     edge_modbus_gateway_free(test->app->gateway);
     if (test->plc_fd >= 0)
         close(test->plc_fd);
@@ -540,7 +540,7 @@ static void verify_write_chain(void) {
     foreign.device_id.bytes[0] = 2U;
     memcpy(foreign.command_id.bytes, test.app->gateway_commands[0].command_id, 16U);
     foreign.state = iot_edge_v1_CommandState_COMMAND_STATE_SUCCEEDED;
-    assert(!consume_gateway_result(test.app, (const uint8_t[16]){9U}, &foreign));
+    assert(!edge_ws_consume_gateway_result(test.app, (const uint8_t[16]){9U}, &foreign));
     assert(pending_count(&test) == 1U);
     const uint16_t before[] = {0x1122U, 0x3344U};
     expect_read(&test, reader, 7U, 1U, 2U, before);
@@ -650,7 +650,7 @@ static void verify_write_chain(void) {
     test.app->gateway_server = edge_modbus_gateway_listen(test.loop, test.app->gateway,
         "lo", test.gateway_port);
     assert(test.app->gateway_server != NULL && pending_count(&test) == 1U);
-    edge_modbus_gateway_set_writer(test.app->gateway_server, gateway_write, test.app);
+    edge_modbus_gateway_set_writer(test.app->gateway_server, edge_ws_gateway_write, test.app);
     close(first); close(second); close(reader);
     first = connect_north(&test);
     request(first, 24U, 6U, 2U, 0xffffU, NULL, 0U);
@@ -781,7 +781,7 @@ static void verify_scaled_write_readback(void) {
     strcpy(raw.element_id, "word");
     strcpy(raw.value, "250");
     uint8_t command_id[16];
-    assert(gateway_write(test.app, &raw, command_id, monotonic_ms() + 3000U) == 0U);
+    assert(edge_ws_gateway_write(test.app, &raw, command_id, monotonic_ms() + 3000U) == 0U);
     const uint64_t until = monotonic_ms() + 3000U;
     while (pending_count(&test) && monotonic_ms() < until)
         step(&test);

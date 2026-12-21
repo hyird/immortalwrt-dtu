@@ -234,6 +234,16 @@ void edge_terminal_close(const uint8_t terminal_id[16]) {
     terminate_later(terminal);
 }
 
+int edge_terminal_fd(const uint8_t terminal_id[16]) {
+    const terminal_state *terminal = find_terminal(terminal_id);
+    return terminal != NULL ? terminal->master : -1;
+}
+
+bool edge_terminal_has_pending_input(const uint8_t terminal_id[16]) {
+    const terminal_state *terminal = find_terminal(terminal_id);
+    return terminal != NULL && terminal->pending_input_size != 0U;
+}
+
 #ifdef EDGENODE_TERMINAL_TEST
 void edge_terminal_test_set_child(const uint8_t terminal_id[16], pid_t child) {
     terminal_state *terminal = find_terminal(terminal_id);

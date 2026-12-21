@@ -100,6 +100,8 @@ if(EDGENODE_WS_TRANSPORT_TESTS)
     # firmware application broken while isolated transport fixtures still pass.
     add_library(edge_ws_application_compile OBJECT
         "${EDGENODE_ROOT}/src/edge_ws.c" "${EDGENODE_ROOT}/src/main.c"
+        "${EDGENODE_ROOT}/src/edge_ws_config.c"
+        "${EDGENODE_ROOT}/src/edge_ws_network.c"
         "${EDGENODE_ROOT}/src/edge_ws_vpn.c" "${EDGENODE_ROOT}/src/edge_vpn.c")
     target_include_directories(edge_ws_application_compile PRIVATE
         "${EDGENODE_ROOT}/src" "${LWS_INCLUDE_DIR}" "${LWS_CONFIG_INCLUDE_DIR}"
@@ -317,7 +319,11 @@ if(UNIX)
         find_library(GATEWAY_UBOX_LIBRARY ubox REQUIRED)
         find_package(json-c CONFIG REQUIRED)
         add_executable(edge_modbus_gateway_config_test edge_modbus_gateway_config_test.c
-            "${EDGENODE_ROOT}/src/edge_config.c" "${EDGENODE_ROOT}/src/edge_network.c"
+            "${EDGENODE_ROOT}/src/edge_config.c"
+            "${EDGENODE_ROOT}/src/edge_network.c"
+            "${EDGENODE_ROOT}/src/edge_network_uci.c"
+            "${EDGENODE_ROOT}/src/edge_network_watch.c"
+            "${EDGENODE_ROOT}/src/edge_network_managed.c"
             "${EDGENODE_ROOT}/src/edge_interface.c" "${EDGENODE_ROOT}/src/edge_process.c"
             "${EDGENODE_ROOT}/src/edge_capability.c"
             "${EDGENODE_ROOT}/src/edge_protocol.c" "${EDGENODE_ROOT}/src/edge_url.c")
@@ -456,8 +462,10 @@ if(UNIX)
         find_path(GATEWAY_LWS_CONFIG_INCLUDE_DIR lws_config.h REQUIRED)
         add_executable(edge_modbus_gateway_write_test edge_modbus_gateway_write_test.c
             ${EDGENODE_ACQUISITION_TEST_SOURCES}
+            "${EDGENODE_ROOT}/src/edge_ws_config.c"
             "${EDGENODE_ROOT}/src/edge_ws_gateway.c"
             "${EDGENODE_ROOT}/src/edge_ws_modem.c"
+            "${EDGENODE_ROOT}/src/edge_ws_network.c"
             "${EDGENODE_ROOT}/src/edge_ws_terminal.c"
             "${EDGENODE_ROOT}/src/edge_modbus_gateway.c"
             "${EDGENODE_ROOT}/src/edge_modbus_gateway_transport.c")

@@ -1,5 +1,6 @@
 #include "edge_vpn_plan.h"
 #include "edge_config.h"
+#include "edge_paths.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -46,9 +47,9 @@ bool edge_vpn_plan_init(edge_vpn_plan *plan, const uint8_t platform_id[16], size
     snprintf(plan->peer_host, sizeof(plan->peer_host), "169.254.240.%u", (unsigned)slot * 4U + 2U);
     snprintf(plan->host_address, sizeof(plan->host_address), "%s/30", plan->host_ip);
     snprintf(plan->peer_address, sizeof(plan->peer_address), "%s/30", plan->peer_host);
-    snprintf(plan->key_path, sizeof(plan->key_path), "/etc/edgenode/vpn-%s.key", id);
-    snprintf(plan->rules_path, sizeof(plan->rules_path), "/tmp/edgenode/vpn-%s.nft", id);
-    snprintf(plan->root_rules_path, sizeof(plan->root_rules_path), "/tmp/edgenode/vpn-root-%s.nft", id);
+    snprintf(plan->key_path, sizeof(plan->key_path), EDGE_VPN_KEY_DIRECTORY "/vpn-%s.key", id);
+    snprintf(plan->rules_path, sizeof(plan->rules_path), EDGE_RUNTIME_DIR "/vpn-%s.nft", id);
+    snprintf(plan->root_rules_path, sizeof(plan->root_rules_path), EDGE_RUNTIME_DIR "/vpn-root-%s.nft", id);
     snprintf(plan->include_section, sizeof(plan->include_section), "edgenode_vpn_%s", id);
     return true;
 }

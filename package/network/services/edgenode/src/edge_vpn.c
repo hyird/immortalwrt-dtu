@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "edge_vpn.h"
 #include "edge_config.h"
+#include "edge_paths.h"
 #include "edge_version.h"
 #include "edge_process.h"
 #include "edge_util.h"
@@ -17,10 +18,6 @@
 #include <sys/wait.h>
 #include <uci.h>
 #include <unistd.h>
-
-#ifndef EDGE_VPN_KEY_DIRECTORY
-#define EDGE_VPN_KEY_DIRECTORY "/etc/edgenode"
-#endif
 
 static void set_error(char *output, size_t capacity, const char *message) {
     edge_set_error(output, capacity, message != NULL ? message : "VPN operation failed");
@@ -489,8 +486,8 @@ bool edge_vpn_recover_resources(void) {
             const char *path = uci_lookup_option_string(context, section, "path");
             if (strcmp(section->type, "include") == 0 &&
                 (managed_id(section->e.name, "edgenode_vpn_") ||
-                 (legacy && path && (strcmp(path, "/tmp/edgenode/vpn-dstnat.nft") == 0 ||
-                    strcmp(path, "/tmp/edgenode/vpn-forward.nft") == 0 || strcmp(path, "/tmp/edgenode/vpn-srcnat.nft") == 0)))) {
+                 (legacy && path && (strcmp(path, EDGE_RUNTIME_DIR "/vpn-dstnat.nft") == 0 ||
+                    strcmp(path, EDGE_RUNTIME_DIR "/vpn-forward.nft") == 0 || strcmp(path, EDGE_RUNTIME_DIR "/vpn-srcnat.nft") == 0)))) {
                 struct uci_ptr pointer = {.p = package, .s = section};
                 success = uci_delete(context, &pointer) == UCI_OK; changed = true;
                 if (!success) break;
@@ -547,10 +544,10 @@ bool edge_vpn_apply(edge_vpn_session *session, const iot_edge_v1_VpnConfigReques
         !base64_decode_key(request->hub_public_key, public_key) ||
         !split_endpoint(request->hub_endpoint, request->hub_listen_port, endpoint_host, endpoint_port)) { set_error(error, error_size, "invalid VPN network configuration"); return false; }
     if (!load_or_create_private_key(session->plan.key_path, private_hex) || !private_key_base64(private_hex, private_key) ||
-        (mkdir("/tmp/edgenode", 0755) != 0 && errno != EEXIST)) { set_error(error, error_size, "cannot load platform VPN key"); return false; }
+        (mkdir(EDGE_RUNTIME_DIR, 0755) != 0 && errno != EEXIST)) { set_error(error, error_size, "cannot load platform VPN key"); return false; }
     snprintf(endpoint, sizeof(endpoint), strchr(endpoint_host, ':') ? "[%s]:%s" : "%s:%s", endpoint_host, endpoint_port);
     edge_vpn_shutdown(session);
-    char secret[] = "/tmp/edgenode/vpn-private.XXXXXX"; const int key_file = mkstemp(secret);
+    char secret[] = EDGE_RUNTIME_DIR "/vpn-private.XXXXXX"; const int key_file = mkstemp(secret);
     if (key_file < 0) { set_error(error, error_size, "cannot stage platform VPN key"); return false; }
     bool success = write_all(key_file, private_key, strlen(private_key)); close(key_file);
     char peer_link[16]; safe_copy(peer_link, sizeof(peer_link), session->plan.host_link); peer_link[strlen(peer_link) - 1U] = 'p';

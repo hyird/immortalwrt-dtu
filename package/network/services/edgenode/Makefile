@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=edgenode
-PKG_VERSION:=0.3.99
+PKG_VERSION:=0.3.100
 PKG_RELEASE:=1
 
 NANOPB_VERSION:=0.4.9.1
@@ -14,6 +14,7 @@ PKG_LICENSE_FILES:=LICENSE
 PKG_BUILD_FLAGS:=lto
 
 include $(INCLUDE_DIR)/package.mk
+include $(CURDIR)/sources.mk
 
 define Package/edgenode
   SECTION:=net
@@ -36,6 +37,7 @@ endef
 
 define Build/Prepare
 	$(call Build/Prepare/Default)
+	rm -rf $(PKG_BUILD_DIR)/edge
 	$(INSTALL_DIR) $(PKG_BUILD_DIR)/edge/src $(PKG_BUILD_DIR)/edge/proto \
 		$(PKG_BUILD_DIR)/edge/generated
 	$(CP) $(CURDIR)/src/* $(PKG_BUILD_DIR)/edge/src/
@@ -54,51 +56,7 @@ define Build/Compile
 		$(PKG_BUILD_DIR)/pb_encode.c \
 		$(PKG_BUILD_DIR)/pb_decode.c \
 		$(PKG_BUILD_DIR)/edge/generated/edge.pb.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_protocol.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_report.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_traffic.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_retry.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_url.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_config.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_memory.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_outbox.c \
-		$(PKG_BUILD_DIR)/edge/src/log.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_spool.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_runtime_config.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_process.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_interface.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_capability.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_network.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_firmware_stream.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_firmware.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_status.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_vpn.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_vpn_plan.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_terminal.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_ws.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_ws_gateway.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_ws_modem.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_ws_terminal.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_ws_vpn.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_ws_transport.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_derived.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_dtu.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_external_io.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_acquisition.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_acquisition_transport.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_acquisition_codec.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_acquisition_sl651.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_acquisition_extio.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_acquisition_serial.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_device_runtime.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_modbus.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_modbus_gateway.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_modbus_gateway_transport.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_s7.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_industrial.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_sl651.c \
-		$(PKG_BUILD_DIR)/edge/src/edge_modem.c \
-		$(PKG_BUILD_DIR)/edge/src/main.c \
+		$(addprefix $(PKG_BUILD_DIR)/edge/src/,$(EDGENODE_SRCS)) \
 		$(TARGET_LDFLAGS) -Wl,--gc-sections -flto \
 		-lev -lwebsockets -luci -lubus -lubox -ljson-c -lmbedcrypto -lm \
 		-o $(PKG_BUILD_DIR)/edgenode

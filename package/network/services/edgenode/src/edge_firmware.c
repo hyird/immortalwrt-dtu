@@ -12,13 +12,11 @@
 
 #include "edge_firmware_policy.h"
 #include "edge_firmware_stream.h"
+#include "edge_paths.h"
 #include "edge_process.h"
 #include "edge_sha256.h"
 #include "edge_util.h"
 
-#ifndef EDGE_FIRMWARE_DIRECTORY
-#define EDGE_FIRMWARE_DIRECTORY "/tmp/edgenode"
-#endif
 #define FIRMWARE_IMAGE EDGE_FIRMWARE_DIRECTORY "/firmware.bin"
 #define FIRMWARE_LOCK EDGE_FIRMWARE_DIRECTORY "/firmware.lock"
 #define OVERLAY_BINARY "/overlay/upper/usr/sbin/edgenode"

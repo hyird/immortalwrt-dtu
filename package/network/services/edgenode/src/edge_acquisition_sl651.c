@@ -4,14 +4,14 @@
 
 static bool worker_sl651_report(edge_acquisition_device *device,
                                 const iot_edge_v1_TelemetryRecord *record, uint32_t part) {
-    edge_acquisition_message message;
-    acquisition_init_message(&message, EDGE_ACQUISITION_EVENT_SL651, 0U);
-    memcpy(message.platform_id, device->platform_id, 16);
-    memcpy(message.device_id, device->config->device_id.bytes, 16);
-    message.report_token = device->sl651_token;
-    message.report_part = part;
+    edge_acquisition_message *message = device->owner->ipc_tx;
+    acquisition_init_message(message, EDGE_ACQUISITION_EVENT_SL651, 0U);
+    memcpy(message->platform_id, device->platform_id, 16);
+    memcpy(message->device_id, device->config->device_id.bytes, 16);
+    message->report_token = device->sl651->token;
+    message->report_part = part;
     pb_ostream_t stream =
-        pb_ostream_from_buffer(message.payload.telemetry, sizeof(message.payload.telemetry));
+        pb_ostream_from_buffer(message->payload.telemetry, sizeof(message->payload.telemetry));
     iot_edge_v1_TelemetryRecord stamped = *record;
     if (device->raw_telemetry) {
         stamped.configuration_sha256.size = 32U;
@@ -23,9 +23,9 @@ static bool worker_sl651_report(edge_acquisition_device *device,
                              EDGE_LOCAL_FAULT_WORKER_ENCODE, 1U);
         return false;
     }
-    message.payload_size = (uint32_t)stream.bytes_written;
-    const size_t size = acquisition_message_size(message.payload_size);
-    const bool sent = send(device->owner->worker_fd, &message, size,
+    message->payload_size = (uint32_t)stream.bytes_written;
+    const size_t size = acquisition_message_size(message->payload_size);
+    const bool sent = send(device->owner->worker_fd, message, size,
                            MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)size;
     if (!sent)
         edge_log_local_fault(device->platform_id, device->config->device_id.bytes,
@@ -43,7 +43,7 @@ static int sl651_timezone(const edge_acquisition_device *device) {
     return (zone[0] == '-' ? -1 : 1) * (int)(hours * 3600 + minutes * 60);
 }
 
-void sl651_time(edge_acquisition_device *device, uint8_t output[6]) {
+void edge_acq_sl651_time(edge_acquisition_device *device, uint8_t output[6]) {
     time_t now = (time_t)(current_ms() / 1000 + sl651_timezone(device));
     struct tm local;
     gmtime_r(&now, &local);
@@ -70,12 +70,13 @@ static int64_t sl651_observed(edge_acquisition_device *device, const uint8_t *bo
     return ((int64_t)timegm(&local) - sl651_timezone(device)) * 1000;
 }
 
-bool sl651_send(void *context, const uint8_t *bytes, size_t size,
+bool edge_acq_sl651_send(void *context, const uint8_t *bytes, size_t size,
                 const uint8_t acquisition_id[16], const uint8_t *reply_to_packet_id) {
     edge_acquisition_device *device = context;
-    const bool control_request = device->sl651_command_pending &&
+    edge_acquisition_sl651_state *sl = device->sl651;
+    const bool control_request = sl->command_pending &&
         reply_to_packet_id == NULL &&
-        memcmp(acquisition_id, device->sl651_command_id, 16U) == 0 &&
+        memcmp(acquisition_id, sl->command_id, 16U) == 0 &&
         edge_sl651_is_control_request(bytes, size);
     if (control_request && device->runtime.southbound_write_started)
         return false; /* Never retransmit an already-started control request. */
@@ -84,15 +85,15 @@ bool sl651_send(void *context, const uint8_t *bytes, size_t size,
         uint8_t *request = malloc(size);
         if (!request) return false;
         memcpy(request, bytes, size);
-        free(device->sl651_request);
-        device->sl651_request = request;
-        device->sl651_request_size = size;
+        free(sl->request);
+        sl->request = request;
+        sl->request_size = size;
     }
-    if (serial_paused(device)) return false;
+    if (edge_acq_serial_paused(device)) return false;
     memcpy(device->acquisition_id, acquisition_id, 16);
     if (reply_to_packet_id) memcpy(device->received_packet_id, reply_to_packet_id, 16);
     else memset(device->received_packet_id, 0, 16);
-    if (!device->sl651_transmitter)
+    if (!sl->transmitter)
         return true;
     if (device->link->fd < 0)
         return false;
@@ -110,19 +111,19 @@ bool sl651_send(void *context, const uint8_t *bytes, size_t size,
             return false;
         if (guarded_first_write) {
             device->runtime.southbound_write_started = true;
-            memcpy(device->southbound_command_id, device->sl651_command_id, 16U);
+            memcpy(device->southbound_command_id, sl->command_id, 16U);
             device->southbound_command_id_valid = true;
         }
-        debug_packet(device, "TX", bytes + offset, (size_t)n, true, false);
+        edge_acq_debug_packet(device, "TX", bytes + offset, (size_t)n, true, false);
         if (device->endpoint->transport == iot_edge_v1_Transport_TRANSPORT_SERIAL)
-            serial_observe(device->owner, device->endpoint->serial.channel,
+            edge_acq_serial_observe(device->owner, device->endpoint->serial.channel,
                 &device->endpoint->serial, "TX", bytes + offset, (size_t)n);
         offset += (size_t)n;
     }
     return true;
 }
 
-void sl651_trace(void *context, const uint8_t *bytes, size_t size,
+void edge_acq_sl651_trace(void *context, const uint8_t *bytes, size_t size,
                  uint8_t packet_id[16], uint8_t acquisition_id[16]) {
     edge_acquisition_device *device = context;
     static const uint8_t empty[16] = {0};
@@ -130,7 +131,7 @@ void sl651_trace(void *context, const uint8_t *bytes, size_t size,
     memcpy(device->acquisition_id, acquisition_id, 16);
     record_id((uint64_t)current_ms(), packet_id);
     memcpy(device->received_packet_id, packet_id, 16);
-    debug_packet_with_id(device, packet_id, "RX", bytes, size, true, false);
+    edge_acq_debug_packet_with_id(device, packet_id, "RX", bytes, size, true, false);
 }
 
 static bool sl651_value(const iot_edge_v1_Sl651ElementConfig *element, const uint8_t *bytes,
@@ -173,7 +174,7 @@ static bool sl651_value(const iot_edge_v1_Sl651ElementConfig *element, const uin
     return true;
 }
 
-void sl651_diagnostic(void *context, edge_sl651_fault_reason reason) {
+void edge_acq_sl651_diagnostic(void *context, edge_sl651_fault_reason reason) {
     edge_acquisition_device *device = context;
     edge_log_local_fault(device->platform_id, device->config->device_id.bytes,
                          (unsigned)device->config->protocol,
@@ -182,13 +183,14 @@ void sl651_diagnostic(void *context, edge_sl651_fault_reason reason) {
                          EDGE_LOCAL_FAULT_SL651_REPORT, (unsigned)reason);
 }
 
-bool sl651_report(void *context, uint64_t token, const edge_sl651_frame *frame) {
+bool edge_acq_sl651_report(void *context, uint64_t token, const edge_sl651_frame *frame) {
     edge_acquisition_device *device = context;
-    if (device->sl651_token != token) {
-        device->sl651_report_encoded = false;
-        device->sl651_report_raw = device->raw_telemetry;
+    edge_acquisition_sl651_state *sl = device->sl651;
+    if (sl->token != token) {
+        sl->report_encoded = false;
+        sl->report_raw = device->raw_telemetry;
     }
-    const bool raw_report = device->sl651_report_raw;
+    const bool raw_report = sl->report_raw;
     char function[3];
     snprintf(function, sizeof(function), "%02X", frame->function);
     bool response = false;
@@ -210,7 +212,7 @@ bool sl651_report(void *context, uint64_t token, const edge_sl651_frame *frame) 
     iot_edge_v1_TelemetryValue *values =
         calloc((device->point_count ? device->point_count : 1) + edge_derived_count(device->derived), sizeof(*values));
     if (!values) {
-        log_report_result(device, EDGE_LOCAL_REPORT_ALLOCATION, 0U);
+        edge_acq_log_report_result(device, EDGE_LOCAL_REPORT_ALLOCATION, 0U);
         return false;
     }
     size_t count = 0, binary_size = 0;
@@ -245,7 +247,7 @@ bool sl651_report(void *context, uint64_t token, const edge_sl651_frame *frame) 
                 decoded = sl651_value(element, bytes, size, &value->value);
             if (!decoded && raw_report) {
                 copy_text(value->element_id, sizeof(value->element_id), element->element_id);
-                publish_gateway_value(device, value, sl651_observed(device, frame->body));
+                edge_acq_publish_gateway_value(device, value, sl651_observed(device, frame->body));
                 free(value->encoded_value);
                 memset(value, 0, sizeof(*value));
                 continue;
@@ -256,7 +258,7 @@ bool sl651_report(void *context, uint64_t token, const edge_sl651_frame *frame) 
                 free(values);
                 copy_text(device->last_error, sizeof(device->last_error),
                           "SL651 value exceeds telemetry encoding or is invalid");
-                log_report_result(device, EDGE_LOCAL_REPORT_INVALID, 0U);
+                edge_acq_log_report_result(device, EDGE_LOCAL_REPORT_INVALID, 0U);
                 return false;
             }
             copy_text(value->element_id, sizeof(value->element_id), element->element_id);
@@ -266,16 +268,16 @@ bool sl651_report(void *context, uint64_t token, const edge_sl651_frame *frame) 
             ++count;
         }
         /* Multipart reports become decodable on the final received frame. */
-        const size_t raw_count = edge_sl651_report_frame_count(device->sl651);
-        const uint8_t *parsed_packet = raw_count ? edge_sl651_report_packet_id(device->sl651, raw_count - 1) : frame->packet_id;
+        const size_t raw_count = edge_sl651_report_frame_count(sl->session);
+        const uint8_t *parsed_packet = raw_count ? edge_sl651_report_packet_id(sl->session, raw_count - 1) : frame->packet_id;
         if (parsed_packet) for (size_t index = 0; index < count; ++index)
-            publish_debug_value(device, parsed_packet, &values[index]);
+            edge_acq_publish_debug_value(device, parsed_packet, &values[index]);
         for (size_t index = 0; index < count; ++index) values[index].sample_time_ms = sl651_observed(device, frame->body);
         for (size_t index = 0; index < count; ++index)
-            publish_gateway_value(device, &values[index], values[index].sample_time_ms);
+            edge_acq_publish_gateway_value(device, &values[index], values[index].sample_time_ms);
         const bool derived_enabled = !raw_report || device->owner->gateway_enabled;
         if (derived_enabled)
-            (void)update_derived(device, values, count, current_ms());
+            (void)edge_acq_update_derived(device, values, count, current_ms());
         if (raw_report) {
             for (size_t index = 0; index < count; ++index) free(values[index].encoded_value);
             memset(values, 0, count * sizeof(*values));
@@ -292,7 +294,7 @@ bool sl651_report(void *context, uint64_t token, const edge_sl651_frame *frame) 
             for (size_t j = 0; j < count; ++j)
                 free(values[j].encoded_value);
             free(values);
-            log_report_result(device, EDGE_LOCAL_REPORT_FRAME_LIMIT, 0U);
+            edge_acq_log_report_result(device, EDGE_LOCAL_REPORT_FRAME_LIMIT, 0U);
             return false;
         }
         starts[parts++] = index;
@@ -308,7 +310,7 @@ bool sl651_report(void *context, uint64_t token, const edge_sl651_frame *frame) 
         starts[parts] = index;
     }
     const size_t value_parts = parts;
-    const size_t frame_count = edge_sl651_report_frame_count(device->sl651);
+    const size_t frame_count = edge_sl651_report_frame_count(sl->session);
     pb_bytes_array_t **raw_frames = calloc(frame_count, sizeof(*raw_frames));
     pb_bytes_array_t **raw_ids = calloc(frame_count, sizeof(*raw_ids));
     pb_bytes_array_t **raw_requests = raw_report
@@ -324,12 +326,12 @@ bool sl651_report(void *context, uint64_t token, const edge_sl651_frame *frame) 
     for (size_t index = 0; index < frame_count; ++index) {
         const uint8_t *bytes;
         size_t size;
-        if (!edge_sl651_report_frame(device->sl651, index, &bytes, &size)) {
+        if (!edge_sl651_report_frame(sl->session, index, &bytes, &size)) {
             result = EDGE_LOCAL_REPORT_INVALID;
             goto report_cleanup;
         }
-        const size_t request_size = raw_report && index == 0 && device->sl651_query_active
-            ? device->sl651_request_size : 0;
+        const size_t request_size = raw_report && index == 0 && sl->query_active
+            ? sl->request_size : 0;
         if (raw_bytes && raw_bytes + size + request_size + 32 > 12000) {
             raw_starts[++raw_parts] = index;
             raw_bytes = 0;
@@ -344,37 +346,37 @@ bool sl651_report(void *context, uint64_t token, const edge_sl651_frame *frame) 
         raw_ids[index] = malloc(PB_BYTES_ARRAY_T_ALLOCSIZE(16));
         if (raw_ids[index] == NULL) goto report_cleanup;
         raw_ids[index]->size = 16;
-        memcpy(raw_ids[index]->bytes, edge_sl651_report_packet_id(device->sl651, index), 16);
+        memcpy(raw_ids[index]->bytes, edge_sl651_report_packet_id(sl->session, index), 16);
         raw_frames[index]->size = (pb_size_t)size;
         memcpy(raw_frames[index]->bytes, bytes, size);
         if (raw_report) {
             raw_requests[index] = malloc(PB_BYTES_ARRAY_T_ALLOCSIZE(request_size));
             if (!raw_requests[index]) goto report_cleanup;
             raw_requests[index]->size = (pb_size_t)request_size;
-            if (request_size) memcpy(raw_requests[index]->bytes, device->sl651_request, request_size);
+            if (request_size) memcpy(raw_requests[index]->bytes, sl->request, request_size);
         }
         raw_bytes += size + request_size + 32;
     }
     raw_starts[++raw_parts] = frame_count;
     parts = value_parts + raw_parts;
-    if (device->sl651_token != token) {
-        device->sl651_token = token;
-        device->sl651_parts = (uint32_t)parts;
-        memset(device->sl651_committed, 0, sizeof(device->sl651_committed));
+    if (sl->token != token) {
+        sl->token = token;
+        sl->parts = (uint32_t)parts;
+        memset(sl->committed, 0, sizeof(sl->committed));
         for (size_t i = 0; i < parts; ++i)
-            record_id((uint64_t)current_ms(), device->sl651_record_ids[i]);
+            record_id((uint64_t)current_ms(), sl->record_ids[i]);
     }
-    device->sl651_report_encoded = true;
+    sl->report_encoded = true;
     queued = true;
     result = EDGE_LOCAL_REPORT_QUEUED;
     device->observed_at_ms = sl651_observed(device, frame->body);
     device->last_activity_at_ms = current_ms();
     for (size_t part = 0; part < parts; ++part) {
-        if (device->sl651_committed[part])
+        if (sl->committed[part])
             continue;
         iot_edge_v1_TelemetryRecord record = iot_edge_v1_TelemetryRecord_init_zero;
         edge_protocol_set_bytes(&record.record_id, sizeof(record.record_id.bytes),
-                                device->sl651_record_ids[part], 16);
+                                sl->record_ids[part], 16);
         edge_protocol_set_bytes(&record.report_id, sizeof(record.report_id.bytes),
                                 frame->acquisition_id, 16);
         record.part_index = (uint32_t)part;
@@ -419,28 +421,29 @@ report_cleanup:
     free(values);
     if (queued) {
         memcpy(device->acquisition_id, frame->acquisition_id, 16);
-        finish_debug_acquisition(device, EDGE_IO_OK);
+        edge_acq_finish_debug_acquisition(device, EDGE_IO_OK);
     }
-    log_report_result(device, result, frame_count);
+    edge_acq_log_report_result(device, result, frame_count);
     return queued;
 }
 
-void sl651_command_result(void *context, const uint8_t id[16], bool success,
+void edge_acq_sl651_command_result(void *context, const uint8_t id[16], bool success,
                           const char *reason) {
     edge_acquisition_device *device = context;
-    device->sl651_result = (iot_edge_v1_CommandResult)iot_edge_v1_CommandResult_init_zero;
-    edge_protocol_set_bytes(&device->sl651_result.command_id,
-                            sizeof(device->sl651_result.command_id.bytes), id, 16);
-    edge_protocol_set_bytes(&device->sl651_result.device_id,
-                            sizeof(device->sl651_result.device_id.bytes),
+    edge_acquisition_sl651_state *sl = device->sl651;
+    sl->result = (iot_edge_v1_CommandResult)iot_edge_v1_CommandResult_init_zero;
+    edge_protocol_set_bytes(&sl->result.command_id,
+                            sizeof(sl->result.command_id.bytes), id, 16);
+    edge_protocol_set_bytes(&sl->result.device_id,
+                            sizeof(sl->result.device_id.bytes),
                             device->config->device_id.bytes, 16);
-    device->sl651_result.state = success ? iot_edge_v1_CommandState_COMMAND_STATE_SUCCEEDED
-                                         : iot_edge_v1_CommandState_COMMAND_STATE_FAILED;
+    sl->result.state = success ? iot_edge_v1_CommandState_COMMAND_STATE_SUCCEEDED
+                               : iot_edge_v1_CommandState_COMMAND_STATE_FAILED;
     device->runtime.write_ack_received = success;
-    device->sl651_result.write_ack_missing =
+    sl->result.write_ack_missing =
         device->runtime.southbound_write_started && !device->runtime.write_ack_received;
-    device->sl651_result.completed_at_ms = current_ms();
-    copy_text(device->sl651_result.message, sizeof(device->sl651_result.message), reason);
+    sl->result.completed_at_ms = current_ms();
+    copy_text(sl->result.message, sizeof(sl->result.message), reason);
     if (!success)
         edge_log_local_fault(device->platform_id, device->config->device_id.bytes,
                              (unsigned)device->config->protocol,
@@ -451,21 +454,22 @@ void sl651_command_result(void *context, const uint8_t id[16], bool success,
         for (size_t i = 0; i < device->owner->device_count; ++i) {
             edge_acquisition_device *other = &device->owner->devices[i];
             if (other->sl651 && other->link == device->link &&
-                !memcmp(other->sl651_station, device->sl651_station, 5))
-                edge_sl651_quarantine(other->sl651);
+                !memcmp(other->sl651->station, sl->station, 5))
+                edge_sl651_quarantine(other->sl651->session);
         }
-    device->sl651_result_pending = true;
+    sl->result_pending = true;
     (void)device->owner->command(device->owner->callback_context, device->platform_id,
-                                 &device->sl651_result);
+                                 &sl->result);
 }
 
-void sl651_poll(edge_acquisition_device *device, uint64_t now) {
+void edge_acq_sl651_poll(edge_acquisition_device *device, uint64_t now) {
+    edge_acquisition_sl651_state *sl = device->sl651;
     uint8_t time[6];
-    sl651_time(device, time);
-    edge_sl651_tick(device->sl651, now, time);
-    if (device->sl651_result_pending)
+    edge_acq_sl651_time(device, time);
+    edge_sl651_tick(sl->session, now, time);
+    if (sl->result_pending)
         (void)device->owner->command(device->owner->callback_context, device->platform_id,
-                                     &device->sl651_result);
+                                     &sl->result);
     /* A shared physical stream is read once and broadcast to its configured station sessions. */
     for (size_t i = 0; i < device->owner->device_count; ++i) {
         edge_acquisition_device *other = &device->owner->devices[i];
@@ -476,9 +480,9 @@ void sl651_poll(edge_acquisition_device *device, uint64_t now) {
     }
     for (size_t i = 0; i < device->owner->device_count; ++i)
         if (device->owner->devices[i].link == device->link && device->owner->devices[i].sl651 &&
-            !edge_sl651_ready(device->owner->devices[i].sl651))
+            !edge_sl651_ready(device->owner->devices[i].sl651->session))
             return;
-    if (device_connect(device) != EDGE_IO_OK)
+    if (edge_acq_device_connect(device) != EDGE_IO_OK)
         return;
     struct pollfd descriptor = {.fd = device->link->fd, .events = POLLIN};
     if (poll(&descriptor, 1, 0) <= 0)
@@ -486,7 +490,7 @@ void sl651_poll(edge_acquisition_device *device, uint64_t now) {
     uint8_t bytes[4096];
     ssize_t n = read(device->link->fd, bytes, sizeof(bytes));
     if (n > 0 && device->endpoint->transport == iot_edge_v1_Transport_TRANSPORT_SERIAL)
-        serial_observe(device->owner, device->endpoint->serial.channel,
+        edge_acq_serial_observe(device->owner, device->endpoint->serial.channel,
             &device->endpoint->serial, "RX", bytes, (size_t)n);
     if (n <= 0) {
         edge_log_local_fault(device->platform_id, device->config->device_id.bytes,
@@ -495,7 +499,7 @@ void sl651_poll(edge_acquisition_device *device, uint64_t now) {
         close_fd(&device->link->fd);
         for (size_t i = 0; i < device->owner->device_count; ++i)
             if (device->owner->devices[i].sl651 && device->owner->devices[i].link == device->link)
-                edge_sl651_reset(device->owner->devices[i].sl651);
+                edge_sl651_reset(device->owner->devices[i].sl651->session);
         return;
     }
     for (size_t i = 0; i < device->owner->device_count; ++i) {
@@ -514,12 +518,12 @@ void sl651_poll(edge_acquisition_device *device, uint64_t now) {
             const edge_acquisition_device *candidate = &device->owner->devices[j];
             if (candidate->sl651 && candidate->link == other->link &&
                 !memcmp(candidate->platform_id, other->platform_id, 16) &&
-                !memcmp(candidate->sl651_station, bytes + 3, 5)) identified = true;
+                !memcmp(candidate->sl651->station, bytes + 3, 5)) identified = true;
         }
         if (first && other->endpoint->debug_enabled && !identified)
-            debug_packet(other, "RX", bytes, (size_t)n, false, false);
-        sl651_time(other, time);
-        edge_sl651_receive(other->sl651, bytes, (size_t)n, now, time);
+            edge_acq_debug_packet(other, "RX", bytes, (size_t)n, false, false);
+        edge_acq_sl651_time(other, time);
+        edge_sl651_receive(other->sl651->session, bytes, (size_t)n, now, time);
     }
 }
 
@@ -579,13 +583,14 @@ static bool sl651_encode(const iot_edge_v1_Sl651ElementConfig *element, const ch
     return true;
 }
 
-bool sl651_query_request(edge_acquisition_device *device,
+bool edge_acq_sl651_query_request(edge_acquisition_device *device,
                          const iot_edge_v1_CommandRequest *request,
                          uint64_t start_before_monotonic_ms,
                          uint64_t mapping_valid_until_monotonic_ms,
                          uint32_t command_clock_generation,
                          char *error, size_t error_size) {
-    if (device->sl651_command_pending || device->sl651_query_active) {
+    edge_acquisition_sl651_state *sl = device->sl651;
+    if (sl->command_pending || sl->query_active) {
         set_error(error, error_size, "SL651 station already has a pending command");
         return false;
     }
@@ -661,35 +666,35 @@ bool sl651_query_request(edge_acquisition_device *device,
         return false;
     for (size_t i = 0; i < device->owner->device_count; ++i) {
         edge_acquisition_device *other = &device->owner->devices[i];
-        if (other->link == device->link &&
-            !memcmp(other->sl651_station, device->sl651_station, 5) && other->sl651_query_active) {
+        if (other->sl651 && other->link == device->link &&
+            !memcmp(other->sl651->station, sl->station, 5) && other->sl651->query_active) {
             set_error(error, error_size, "SL651 physical station command is busy");
             return false;
         }
     }
-    bool previous = device->sl651_transmitter;
-    device->sl651_transmitter = true;
+    bool previous = sl->transmitter;
+    sl->transmitter = true;
     uint8_t time[6];
-    sl651_time(device, time);
+    edge_acq_sl651_time(device, time);
     device->command_start_before_monotonic_ms = start_before_monotonic_ms;
     device->mapping_valid_until_monotonic_ms = mapping_valid_until_monotonic_ms;
     device->command_clock_generation = command_clock_generation;
     device->command_start_expired = false;
     device->runtime.southbound_write_started = false;
     device->runtime.write_ack_received = false;
-    device->sl651_command_pending = true;
-    memcpy(device->sl651_command_id, request->command_id.bytes, 16U);
+    sl->command_pending = true;
+    memcpy(sl->command_id, request->command_id.bytes, 16U);
     if (monotonic_milliseconds() == 0U ||
         monotonic_milliseconds() >= start_before_monotonic_ms ||
-        !edge_sl651_query(device->sl651, request->command_id.bytes, (uint8_t)code, body, size,
+        !edge_sl651_query(sl->session, request->command_id.bytes, (uint8_t)code, body, size,
                           monotonic_milliseconds(), request->timeout_ms, time)) {
-        device->sl651_transmitter = previous;
+        sl->transmitter = previous;
         if (device->runtime.southbound_write_started) {
-            edge_sl651_quarantine(device->sl651);
+            edge_sl651_quarantine(sl->session);
             set_error(error, error_size,
                       "SL651 write may have started; result is uncertain and will not be resent");
         } else {
-            device->sl651_command_pending = false;
+            sl->command_pending = false;
             set_error(error, error_size,
                       device->command_start_expired ||
                               monotonic_milliseconds() >= start_before_monotonic_ms
@@ -701,10 +706,10 @@ bool sl651_query_request(edge_acquisition_device *device,
     }
     for (size_t i = 0; i < device->owner->device_count; ++i) {
         edge_acquisition_device *other = &device->owner->devices[i];
-        if (other != device && other->link == device->link &&
-            !memcmp(other->sl651_station, device->sl651_station, 5))
-            other->sl651_transmitter = false;
+        if (other != device && other->sl651 && other->link == device->link &&
+            !memcmp(other->sl651->station, sl->station, 5))
+            other->sl651->transmitter = false;
     }
-    device->sl651_query_active = true;
+    sl->query_active = true;
     return true;
 }

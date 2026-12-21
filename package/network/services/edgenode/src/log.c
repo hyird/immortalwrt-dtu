@@ -14,15 +14,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "edge_paths.h"
 #include "edge_protocol.h"
 #include "edge_util.h"
 
-#ifndef EDGE_LOG_ROOT
-#define EDGE_LOG_ROOT "/tmp/edgenode"
-#endif
-#ifndef EDGE_LOG_SPACE_PATH
-#define EDGE_LOG_SPACE_PATH "/tmp"
-#endif
 #define EDGE_LOG_DIR EDGE_LOG_ROOT "/logs"
 #define EDGE_LOG_PATH EDGE_LOG_DIR "/current.log"
 #define EDGE_LOG_LOCK_PATH EDGE_LOG_DIR "/current.lock"

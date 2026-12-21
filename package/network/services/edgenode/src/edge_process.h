@@ -1,5 +1,8 @@
 #pragma once
 
+#include <stdbool.h>
+#include <sys/types.h>
+
 /* Publish main-loop progress for the independent service watchdog. */
 void edge_process_report_progress(void);
 
@@ -17,3 +20,10 @@ int edge_process_detach(void);
 
 /* Closes every descriptor >= 3 except keep_fd in a forked worker. */
 void edge_process_close_inherited_fds(int keep_fd);
+
+/* Shared helpers for forked workers: reset inherited signal state, bind
+ * child lifetime to its parent, reap without blocking, and signal a pgrp. */
+void edge_process_reset_signals(void);
+bool edge_process_bind_parent(pid_t parent, int pdeathsig, const char *comm_name);
+bool edge_process_reap_nonblock(pid_t *pid);
+void edge_process_kill_group(pid_t pid, int signal_number);
