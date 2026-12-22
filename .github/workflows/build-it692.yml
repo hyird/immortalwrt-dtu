@@ -88,6 +88,8 @@ jobs:
               raise SystemExit('image metadata not found')
           metadata = json.loads(match.group())
           version = metadata['version']
+          if version['version'] != '25.12.2':
+              raise SystemExit(f"unexpected firmware release: {version['version']}")
           if version['revision'] != revision:
               raise SystemExit(f"embedded revision {version['revision']} != {revision}")
           print(f"embedded revision: {version['revision']}")

@@ -2,10 +2,10 @@
 
 # ImmortalWrt DTU firmware
 
-This device tree follows the official **ImmortalWrt openwrt-25.12** stable branch,
-currently synchronized to `8801380bef723c416a802c27d1d7fd09a87167bf`
-with Linux 6.12.121. The official packages and LuCI feeds are pinned to reviewed
-`openwrt-25.12` commits in `feeds.conf.default`. Do not update this tree from master.
+This device tree is based on the official **ImmortalWrt v25.12.2** release
+(`4fc16f2985a358bd43bb522e43f05395fcbd6ed5`), using Linux 6.12.103.
+The packages and LuCI feeds are pinned to the revisions shipped with that
+release. The firmware revision identifies the DTU build on `main`.
 
 This repository maintains three devices:
 

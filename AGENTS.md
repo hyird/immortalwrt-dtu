@@ -8,18 +8,16 @@
   unrelated board targets, bootloaders or device-specific packages.
 - Maintain EdgeNode directly under `package/network/services/edgenode` and its
   LuCI application under `package/luci-app-edgenode`.
-- Base firmware on the official ImmortalWrt `openwrt-25.12` stable branch
-  (Linux 6.12). The current synchronized upstream commit is
-  `8801380bef723c416a802c27d1d7fd09a87167bf`. Review each stable-branch
-  update and preserve the device pruning and local customizations. Keep
-  `packages` and `luci` pinned in `feeds.conf.default` to reviewed commits from
-  their official `openwrt-25.12` branches; do not track master, add private
-  feed forks, or duplicate EdgeNode packages in a feed.
+- Base firmware on official ImmortalWrt `v25.12.2` (Linux 6.12.103),
+  commit `4fc16f2985a358bd43bb522e43f05395fcbd6ed5`. Keep `packages` and
+  `luci` pinned in `feeds.conf.default` to the revisions shipped with that
+  tag. Preserve device pruning and local customizations; do not add private
+  feed forks or duplicate EdgeNode packages in a feed.
 - Use `main` as the default and sole maintained branch. Commit and push
   directly to `origin/main`; do not create feature or task branches.
-  Do not merge upstream master. Synchronize only the official
-  `openwrt-25.12` stable branch; changing release series requires explicit
-  user approval.
+  Review updates against an explicitly selected official `openwrt-25.12`
+  release tag, not a branch snapshot or master. Changing release series
+  requires explicit user approval.
 - Every EdgeNode change must remain backward compatible with deployed firmware,
   including protocol messages, platform APIs, configuration, tasks, and upgrade
   transport. Do not remove an old path until a tested migration and compatibility

@@ -53,8 +53,8 @@ try:
     old_config = (checkout / '.config').read_text() if (checkout / '.config').exists() else ''
     run(['./scripts/feeds', 'update', '-a'], 'feeds-update', 1800)
     run(['./scripts/install-tas-feeds.sh'], 'feeds-install', 1800)
-    for feed, revision in (('packages', '8d87bed9f6714dfdafe807aedf63f0a35e36b8cc'),
-                           ('luci', 'f3a8385c9ed93ded6a6ed61ee481a08d6864dc99')):
+    for feed, revision in (('packages', '84bd86384928955b568988ca0e09e2c78c75173d'),
+                           ('luci', 'd6167ea0645cbd1327708d85f94824f42d0eb872')):
         assert git('-C', 'feeds/' + feed, 'rev-parse', 'HEAD') == revision
     shutil.copy2(checkout / seed, checkout / '.config')
     run(['make', 'defconfig'], 'defconfig', 1200)

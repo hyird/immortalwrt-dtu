@@ -19,8 +19,12 @@ device = sys.argv[3] if len(sys.argv) > 3 else 'tas'
 assert device in ('tas', 'ecm30')
 ecm30 = device == 'ecm30'
 prefix = 'immortalwrt-sunxi-cortexa7' if ecm30 else 'immortalwrt-ramips-mt76x8'
+release = '25.12.2'
+profiles = json.loads((output / 'profiles.json').read_text())
+assert profiles['version_number'] == release, profiles['version_number']
 manifest = (output / (prefix + ('-ebyte_ecm30' if ecm30 else '') + '.manifest')).read_text()
 packages = dict(line.split(' - ', 1) for line in manifest.splitlines() if ' - ' in line)
+assert packages['kernel'].split('~', 1)[0] == '6.12.103', packages['kernel']
 package_source = (checkout / 'package/network/services/edgenode/Makefile').read_text()
 package_version = re.search(r'(?m)^PKG_VERSION:=(\S+)$', package_source)[1]
 package_release = re.search(r'(?m)^PKG_RELEASE:=(\S+)$', package_source)[1]
@@ -63,6 +67,8 @@ for profile in (('ebyte_ecm30',) if ecm30 else ('tastek_it692', 'tastek_it694'))
     assert not root.exists(), 'verification destination already exists'
     subprocess.run([str(checkout / 'staging_dir/host/bin/unsquashfs4'), '-no-progress',
                     '-d', str(root), str(squashfs)], check=True, stdout=subprocess.DEVNULL)
+    release_info = (root / 'etc/openwrt_release').read_text().splitlines()
+    assert f"DISTRIB_RELEASE='{release}'" in release_info, release_info
     binary = root / 'usr/sbin/edgenode'
     assert package_version.encode() in binary.read_bytes()
     for tool in ('mwan3', 'mwan3track', 'mwan3rtmon', 'ipset', 'xtables-nft-multi'):
@@ -142,7 +148,7 @@ for profile in (('ebyte_ecm30',) if ecm30 else ('tastek_it692', 'tastek_it694'))
     monitor = monitor_init.split('procd_open_instance monitor', 1)[1].split('procd_close_instance', 1)[0]
     assert 'procd_set_param respawn 3600 5 -1' in monitor
     result = dict(image=image.name, size=image_size, sha256=digest, rootfs_bytes=used,
-                  edgenode=packages['edgenode'], elf_count=elf_count, missing_dependencies=missing,
+                  release=release, edgenode=packages['edgenode'], elf_count=elf_count, missing_dependencies=missing,
                   private_key_metadata=keys, firewall=policies,
                   edgenode_sha256=hashlib.sha256(binary.read_bytes()).hexdigest())
     results.append(result)
