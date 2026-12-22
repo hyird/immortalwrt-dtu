@@ -1,0 +1,40 @@
+--- a/libs/libwebsockets/Makefile
++++ b/libs/libwebsockets/Makefile
+@@ -10,5 +10,6 @@
+ PKG_NAME:=libwebsockets
+ PKG_VERSION:=4.4.1
+-PKG_RELEASE:=2
++PKG_RELEASE:=3
++PKG_BUILD_FLAGS:=gc-sections lto
+ 
+ PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
+@@ -33,6 +34,9 @@
+ CMAKE_OPTIONS += -DCMAKE_BUILD_TYPE=Release
++ifneq ($(BUILD_VARIANT),mbedtls)
+ CMAKE_OPTIONS += -DLWS_WITH_EXTERNAL_POLL=ON
+ CMAKE_OPTIONS += -DLWS_WITH_ULOOP=ON
++endif
++
+ CMAKE_OPTIONS += -DLWS_WITHOUT_EXTENSIONS=OFF
+ CMAKE_OPTIONS += -DLWS_WITH_ZLIB=ON
+ CMAKE_OPTIONS += -DLWS_WITH_LIBEV=ON
+@@ -87,4 +91,19 @@
+ ifeq ($(BUILD_VARIANT),mbedtls)
+     CMAKE_OPTIONS += -DLWS_WITH_MBEDTLS=1
++    # EdgeNode uses HTTP/1.1 Upgrade with libev. LHP implies Secure Streams.
++    CMAKE_OPTIONS += -DLWS_WITHOUT_SERVER=ON \
++        -DLWS_WITH_HTTP2=OFF \
++        -DLWS_WITH_LHP=OFF \
++        -DLWS_WITH_SECURE_STREAMS=OFF \
++        -DLWS_WITH_JSONRPC=OFF \
++        -DLWS_WITH_DLO=OFF \
++        -DLWS_WITH_JPEG=OFF \
++        -DLWS_WITH_UPNG=OFF \
++        -DLWS_WITH_GZINFLATE=OFF \
++        -DLWS_WITH_CACHE_NSCOOKIEJAR=OFF \
++        -DLWS_WITH_WOL=OFF \
++        -DLWS_WITH_CONMON=OFF \
++        -DLWS_WITH_ULOOP=OFF \
++        -DLWS_WITH_EXTERNAL_POLL=OFF
+ endif
+ 

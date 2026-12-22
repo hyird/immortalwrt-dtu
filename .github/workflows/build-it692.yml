@@ -12,6 +12,8 @@ on:
       - 'package/**'
       - 'target/**'
       - 'scripts/install-tas-feeds.sh'
+      - 'scripts/libwebsockets-*.patch'
+      - 'scripts/openssh-size.patch'
       - 'scripts/mwan3-dtu-last-resort.patch'
       - 'include/**'
       - 'Makefile'

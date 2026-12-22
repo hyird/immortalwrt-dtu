@@ -1,0 +1,16 @@
+OpenWrt stages target libraries in usr/lib regardless of the build host.
+
+--- a/configure
++++ b/configure
+@@ -293,10 +293,5 @@ check_libbpf()
+-    if [ $(uname -m) = x86_64 ]; then
+-        local LIBBPF_LIBDIR="${LIBBPF_DIR}/usr/lib64"
+-    else
+-        local LIBBPF_LIBDIR="${LIBBPF_DIR}/usr/lib"
+-    fi
+-
+     if [ -n "$LIBBPF_DIR" ]; then
++        local LIBBPF_LIBDIR="${LIBBPF_DIR}/usr/lib"
+         LIBBPF_CFLAGS="-I${LIBBPF_DIR}/usr/include"
+         LIBBPF_LDLIBS="${LIBBPF_LIBDIR}/libbpf.a -lz -lelf"
+         LIBBPF_VERSION=$(PKG_CONFIG_LIBDIR=${LIBBPF_LIBDIR}/pkgconfig ${PKG_CONFIG} libbpf --modversion)

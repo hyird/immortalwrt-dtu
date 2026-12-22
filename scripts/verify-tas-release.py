@@ -31,7 +31,9 @@ package_release = re.search(r'(?m)^PKG_RELEASE:=(\S+)$', package_source)[1]
 assert packages['edgenode'] == f'{package_version}-r{package_release}'
 for package in ('tcpdump-mini', 'luci-base', 'luci-app-edgenode', 'firewall4', 'busybox',
                 'mwan3', 'luci-app-mwan3', 'iptables-nft', 'ip6tables-nft', 'ipset',
-                'kmod-nft-compat', 'kmod-ipt-ipset',
+                'ip-full', 'kmod-veth', 'kmod-wireguard', 'wireguard-tools', 'libwebsockets-mbedtls',
+                'openssh-sftp-client', 'openssh-sftp-server', 'ppp', 'ppp-mod-pppoe',
+                'luci-proto-ppp', 'luci-proto-wireguard', 'kmod-nft-compat', 'kmod-ipt-ipset',
                 'kmod-ipt-conntrack-extra', 'kmod-ipt-ipopt'):
     assert package in packages, package
 checksums = dict((line.split()[-1].lstrip('*'), line.split()[0])
@@ -74,6 +76,17 @@ for profile in (('ebyte_ecm30',) if ecm30 else ('tastek_it692', 'tastek_it694'))
     for tool in ('mwan3', 'mwan3track', 'mwan3rtmon', 'ipset', 'xtables-nft-multi'):
         assert (root / 'usr/sbin' / tool).stat().st_mode & 0o111, tool
     assert (root / 'bin/ping').readlink().name == 'busybox', 'BusyBox ping is missing'
+    assert (root / 'sbin/ip').readlink().name == 'ip-full'
+    for tool in ('usr/libexec/ip-full', 'usr/bin/wg', 'usr/bin/sftp', 'usr/lib/sftp-server', 'usr/sbin/pppd'):
+        assert (root / tool).stat().st_mode & 0o111, tool
+    assert any((root / 'usr/lib/pppd').glob('*/pppoe.so'))
+    modules = root / 'lib/modules' / packages['kernel'].split('~', 1)[0]
+    for kind in ('bitmap_ip', 'bitmap_ipmac', 'bitmap_port', 'hash_ip', 'hash_ipmac', 'hash_ipmark',
+                 'hash_ipport', 'hash_ipportip', 'hash_ipportnet', 'hash_mac', 'hash_net', 'hash_netnet',
+                 'hash_netport', 'hash_netportnet', 'hash_netiface', 'list_set'):
+        assert (modules / f'ip_set_{kind}.ko').is_file(), kind
+    for module in ('ip_set', 'xt_set', 'veth', 'wireguard'):
+        assert (modules / f'{module}.ko').is_file(), module
     assert (root / 'lib/mwan3/libwrap_mwan3_sockopt.so.1.0').stat().st_mode & 0o111
     for tool in ('iptables', 'ip6tables', 'iptables-restore', 'ip6tables-restore'):
         assert (root / 'usr/sbin' / tool).readlink().name == 'xtables-nft-multi', tool

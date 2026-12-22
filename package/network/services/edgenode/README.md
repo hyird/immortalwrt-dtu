@@ -190,12 +190,9 @@ Linux 主机测试在 CMake 配置时增加 `-DEDGENODE_GATEWAY_NETWORK_TESTS=ON
   CA 包中的 P-521 根证书；该历史版本未关闭证书或主机名校验，当前策略见下文。`0.3.58` 存在 CA 包加载失败问题，
   不应继续用于升级。主机验证中，原配置解析 120 张、失败 1 张；开启后 121 张全部成功。
 
-- 使用官方 feeds 的 `libwebsockets-mbedtls`，通过 `scripts/libwebsockets-edgenode.patch`
-  开启 zlib、permessage-deflate 和内置 libev；不继续扩展 libuwsc。
-- `scripts/libwebsockets-pmd-final.patch` 回移上游 `f41c8e66b0989c60c22af68d294cea9509b7f9fa`
-  的 11 行库修复，解决 [#3660](https://github.com/warmcat/libwebsockets/issues/3660)
-  中解压未完成却提前报告消息结束的问题；由 feeds 安装脚本接入标准 OpenWrt 补丁阶段。
-  libwebsockets 包版本为 `4.5.8-r2`。未经修复的 `0.3.57-r2` 固件不应升级使用。
+- 固件使用官方 feeds 的 `libwebsockets-mbedtls` 4.4.1，仅为 EdgeNode 构建 HTTP/1.1
+  WebSocket 客户端，保留 WS、WSS、zlib、permessage-deflate 和内置 libev。
+  LuCI 仍由 uhttpd 提供服务。4.4.1 已在回调前更新解压状态，不应用旧版 4.5.8 的回移补丁。
 - 通过 `LWS_SERVER_OPTION_LIBEV` 与 `foreign_loops` 复用 EdgeNode 已有事件循环；
   不另建线程或事件循环，不维护 external poll 桥接，也不增加定时调用 `lws_service` 的驱动。
   库负责自身 socket、TLS、压缩及超时调度，应用保持采集、ACK、重连等原有职责。

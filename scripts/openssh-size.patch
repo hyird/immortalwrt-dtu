@@ -1,0 +1,12 @@
+--- a/net/openssh/Makefile
++++ b/net/openssh/Makefile
+@@ -10,7 +10,8 @@
+ PKG_NAME:=openssh
+ PKG_REALVERSION:=10.3p1
+ PKG_VERSION:=10.3_p1
+-PKG_RELEASE:=1
++PKG_RELEASE:=2
++PKG_BUILD_FLAGS:=gc-sections lto
+ 
+ PKG_SOURCE:=$(PKG_NAME)-$(PKG_REALVERSION).tar.gz
+ PKG_SOURCE_URL:=https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/ \

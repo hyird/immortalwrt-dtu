@@ -4,14 +4,22 @@ set -eu
 
 cd "$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 
-# 官方 feeds 默认关闭 WebSocket 扩展。调整构建开关并回移有来源的上游修复，不复制依赖包。
-patch_file="$PWD/scripts/libwebsockets-edgenode.patch"
-if patch --dry-run --forward -p1 -d feeds/packages < "$patch_file" >/dev/null 2>&1; then
-    patch --forward -p1 -d feeds/packages < "$patch_file"
-elif ! patch --dry-run --reverse -p1 -d feeds/packages < "$patch_file" >/dev/null 2>&1; then
-    echo "libwebsockets feed recipe changed; review EdgeNode compression build options" >&2
-    exit 1
+apply_recipe() {
+    patch_file="$PWD/scripts/$1.patch"
+    if patch --dry-run --forward --fuzz=0 -p1 -d feeds/packages < "$patch_file" >/dev/null 2>&1; then
+        patch --forward --fuzz=0 -p1 -d feeds/packages < "$patch_file"
+    elif ! patch --dry-run --force --reverse --fuzz=0 -p1 -d feeds/packages < "$patch_file" >/dev/null 2>&1; then
+        echo "Unexpected feed recipe for $1; review before updating" >&2
+        exit 1
+    fi
+}
+
+# Pinned feeds survive updates. Accept pristine, compression-only and current recipes.
+if ! patch --dry-run --force --reverse --fuzz=0 -p1 -d feeds/packages < scripts/libwebsockets-client.patch >/dev/null 2>&1; then
+    apply_recipe libwebsockets-edgenode
+    apply_recipe libwebsockets-client
 fi
+apply_recipe openssh-size
 
 # 固定的官方稳定分支 4.4.1 解析器已在用户回调前更新 inflater draining 状态。
 # 旧 4.5.8 回移修复针对重构后的函数，不应重复应用到发布版。
