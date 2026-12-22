@@ -15,9 +15,11 @@
   feed forks or duplicate EdgeNode packages in a feed.
 - Use `main` as the default and sole maintained branch. Commit and push
   directly to `origin/main`; do not create feature or task branches.
-  Review updates against an explicitly selected official `openwrt-25.12`
-  release tag, not a branch snapshot or master. Changing release series
-  requires explicit user approval.
+  Synchronize upstream only to published final ImmortalWrt `v25.12.N` tags
+  (numeric patch level), including the exact packages and LuCI revisions
+  shipped with that release. Never use branch tips, snapshots, RCs or other
+  prereleases. If no newer final release exists, keep the current baseline.
+  Changing release series requires explicit user approval.
 - Every EdgeNode change must remain backward compatible with deployed firmware,
   including protocol messages, platform APIs, configuration, tasks, and upgrade
   transport. Do not remove an old path until a tested migration and compatibility
