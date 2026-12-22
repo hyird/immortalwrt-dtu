@@ -25,9 +25,7 @@ void edge_ws_handle_log_level_request(edge_session *session,
     edge_log_write("info", "log", "log level request received", request->level);
     iot_edge_v1_LogLevelResult *result = &output->payload.log_level_result;
     if (request->request_id.size == 16U)
-        edge_protocol_set_bytes(&result->request_id,
-                                sizeof(result->request_id.bytes),
-                                request->request_id.bytes, 16U);
+        edge_protocol_set_id(&result->request_id, request->request_id.bytes);
     result->success = edge_log_set_level(request->level);
     edge_copy_text(result->level, sizeof(result->level), edge_log_level());
     edge_copy_text(result->message, sizeof(result->message),

@@ -127,18 +127,29 @@ static inline bool edge_parse_uuid_bytes(const char *text, uint8_t output[16]) {
 
 #ifndef _WIN32
 /* Blocking descriptors only; nonblocking paths own their deadlines. */
-static inline bool edge_write_all(int fd, const void *data, size_t size) {
+static inline bool edge_write_full(int fd, const void *data, size_t size,
+                                   const off_t *position) {
     const uint8_t *bytes = data;
-    while (size) {
-        const ssize_t written = write(fd, bytes, size);
+    size_t done = 0U;
+    while (done < size) {
+        const ssize_t written = position
+            ? pwrite(fd, bytes + done, size - done, *position + (off_t)done)
+            : write(fd, bytes + done, size - done);
         if (written < 0 && errno == EINTR)
             continue;
         if (written <= 0)
             return false;
-        bytes += written;
-        size -= (size_t)written;
+        done += (size_t)written;
     }
     return true;
+}
+
+static inline bool edge_write_all(int fd, const void *data, size_t size) {
+    return edge_write_full(fd, data, size, NULL);
+}
+
+static inline bool edge_pwrite_all(int fd, const void *data, size_t size, off_t offset) {
+    return edge_write_full(fd, data, size, &offset);
 }
 
 static inline bool edge_random_bytes(uint8_t *output, size_t size) {

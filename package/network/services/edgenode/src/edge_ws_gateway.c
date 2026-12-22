@@ -24,8 +24,7 @@ void edge_ws_handle_gateway_request(edge_session *session,
         return;
     iot_edge_v1_ModbusGatewayResult *result =
         &output->payload.modbus_gateway_result;
-    edge_protocol_set_bytes(&result->request_id, sizeof(result->request_id.bytes),
-                            request->request_id.bytes, 16U);
+    edge_protocol_set_id(&result->request_id, request->request_id.bytes);
     result->success = success;
     result->order_applied = success && request->has_order;
     result->order_supported = true;

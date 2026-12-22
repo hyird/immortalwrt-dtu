@@ -223,8 +223,7 @@ static bool write_marker(const char *path, const edge_network_marker *marker) {
     const int output = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (output < 0)
         return false;
-    const bool written = write(output, marker, sizeof(*marker)) ==
-                         (ssize_t)sizeof(*marker);
+    const bool written = edge_write_all(output, marker, sizeof(*marker));
     close(output);
     return written;
 }
@@ -248,9 +247,8 @@ static bool pending_lock(int fd, int operation) {
 }
 
 static bool set_deadline(int fd, uint64_t deadline) {
-    return pwrite(fd, &deadline, sizeof(deadline),
-                  offsetof(edge_network_transaction, deadline_ms)) ==
-           (ssize_t)sizeof(deadline);
+    return edge_pwrite_all(fd, &deadline, sizeof(deadline),
+                           offsetof(edge_network_transaction, deadline_ms));
 }
 
 /* The detached worker keeps the pending inode across daemon reloads/stops.
@@ -292,8 +290,7 @@ static int reserve_transaction(const edge_network_transaction *transaction) {
     const int fd = open(EDGE_NETWORK_PENDING_PATH, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0)
         return -1;
-    if (!pending_lock(fd, LOCK_EX) ||
-        write(fd, transaction, sizeof(*transaction)) != (ssize_t)sizeof(*transaction)) {
+    if (!pending_lock(fd, LOCK_EX) || !edge_write_all(fd, transaction, sizeof(*transaction))) {
         unlink(EDGE_NETWORK_PENDING_PATH);
         close(fd);
         errno = EIO;

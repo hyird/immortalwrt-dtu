@@ -1,6 +1,7 @@
 #pragma once
 
 #include "edge_app.h"
+#include "edge_async_job.h"
 #include "edge_device_runtime.h"
 #include "edge_dtu.h"
 #include "edge_platform.h"
@@ -28,18 +29,14 @@ typedef struct {
 } edge_ws_terminal_state;
 
 typedef struct {
-    struct ev_timer timer;
-    struct ev_io io;
+    edge_async_job job;
     struct ev_child child;
-    pid_t worker_pid;
-    int worker_fd;
     uint8_t result_request_id[16];
     iot_edge_v1_ModemControlAction result_action;
     iot_edge_v1_ModemControlState result_state;
     char result_message[257];
     char result_apn[101];
     bool result_pending;
-    bool result_received;
 } edge_ws_modem_state;
 
 typedef struct {
@@ -67,47 +64,51 @@ typedef enum {
     EDGE_CAPABILITY_BLOCKED,
 } edge_capability_state;
 
+typedef struct {
+    uint8_t node_id[16];
+    uint64_t epoch;
+    bool enrolled;
+    bool raw_telemetry, external_io, node_io;
+} edge_ws_identity;
+
+typedef struct {
+    ev_timer timer;
+    edge_command_clock clock;
+    uint64_t last_report_ms, last_inbound_ms, hello_sent_monotonic_ms;
+    uint16_t interval_sec;
+    bool initial_pending;
+} edge_ws_heartbeat;
+
+typedef struct {
+    edge_report_snapshot capability_snapshot, device_snapshot;
+    iot_edge_v1_VpnCapabilities vpn_capability;
+    edge_capability_state state;
+    bool vpn_capability_ready, config_retry_done, force;
+} edge_ws_reporting;
+
+typedef struct {
+    ev_timer timer;
+    uint8_t request_id[16];
+    uint64_t total_bytes;
+    bool operation_active;
+    uint8_t traffic_reports_left;
+} edge_ws_firmware;
+
 struct edge_session {
-    /* Core connection, identity, and transport state */
     edge_app *app;
     edge_platform platform;
     edge_ws_transport transport;
-    struct ev_timer reconnect_timer;
-    struct ev_timer liveness_timer;
-    struct ev_timer status_report_timer;
-    struct ev_timer firmware_timer;
+    ev_timer reconnect_timer, liveness_timer;
     edge_retry retry;
-    edge_command_clock command_clock;
     char transport_url[EDGE_URL_MAX + 32U];
-    uint8_t node_id[16];
-    uint64_t session_epoch;
     uint64_t sequence;
-    uint64_t last_report_ms;
-    uint64_t last_inbound_ms;
-    uint64_t hello_sent_monotonic_ms;
-    uint16_t report_interval_sec;
     bool websocket_open;
-    bool enrolled;
-    bool initial_report_pending;
-    bool raw_telemetry;
-    bool external_io;
-    bool node_io;
 
-    /* VPN, capability, and firmware state */
+    edge_ws_identity identity;
+    edge_ws_heartbeat heartbeat;
+    edge_ws_reporting reporting;
+    edge_ws_firmware firmware;
     edge_vpn_session vpn;
-    iot_edge_v1_VpnCapabilities vpn_capability;
-    bool vpn_capability_ready;
-    edge_report_snapshot capability_snapshot;
-    edge_report_snapshot device_snapshot;
-    bool capability_config_retry_done;
-    edge_capability_state capability_state;
-    bool capability_force;
-    uint8_t firmware_request_id[16];
-    uint64_t firmware_total_bytes;
-    bool firmware_operation_active;
-    uint8_t firmware_traffic_reports_left;
-
-    /* Grouped per-session subsystems */
     edge_ws_terminal_state terminal;
     edge_ws_modem_state modem;
     edge_ws_serial_debug_state serial_debug;

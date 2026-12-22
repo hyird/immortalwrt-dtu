@@ -230,9 +230,7 @@ void edge_log_query(const iot_edge_v1_LogRequest *request,
     return;
   *result = (iot_edge_v1_LogResult)iot_edge_v1_LogResult_init_zero;
   if (request->request_id.size == 16U)
-    edge_protocol_set_bytes(&result->request_id,
-                            sizeof(result->request_id.bytes),
-                            request->request_id.bytes, 16U);
+    edge_protocol_set_id(&result->request_id, request->request_id.bytes);
   result->success = true;
   edge_copy_text(result->message, sizeof(result->message), "ok");
   if (!edge_log_store_prepare(&edge_log_current)) {

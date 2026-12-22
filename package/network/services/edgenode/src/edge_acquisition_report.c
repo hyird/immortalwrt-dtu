@@ -20,7 +20,7 @@ bool edge_acq_gateway_enabled(const edge_acquisition *acquisition) {
 void edge_acq_report_command(edge_acquisition_device *device,
                              const iot_edge_v1_CommandResult *result) {
     edge_acquisition *owner = device->owner;
-    (void)owner->command(owner->callback_context, device->platform_id, result);
+    (void)owner->callbacks.command(owner->callback_context, device->platform_id, result);
 }
 
 void record_id(uint64_t now_ms, uint8_t output[16]) {
@@ -46,10 +46,8 @@ void record_id(uint64_t now_ms, uint8_t output[16]) {
 
 /* Both callers supply a zero-initialized protobuf field. */
 static void fill_device_status(const edge_acquisition_device *device, iot_edge_v1_DeviceStatus *status) {
-    edge_protocol_set_bytes(&status->device_id, sizeof(status->device_id.bytes),
-                            device->config->device_id.bytes, 16U);
-    const bool connected = device->config->protocol == iot_edge_v1_Protocol_PROTOCOL_EXTERNAL_IO
-        ? device->owner->io_connected : device->link->fd >= 0;
+    edge_protocol_set_id(&status->device_id, device->config->device_id.bytes);
+    const bool connected = device->driver->connected(device);
     const bool ethernet = device->endpoint->transport == iot_edge_v1_Transport_TRANSPORT_ETHERNET;
     if (connected) {
         edge_copy_text(status->state, sizeof(status->state), "connected");
@@ -129,14 +127,14 @@ void edge_acq_publish_gateway_value(edge_acquisition_device *device,
                                     const iot_edge_v1_TelemetryValue *value,
                                     int64_t observed_at_ms) {
     edge_acquisition *owner = device->owner;
-    if (!owner->sample_callback || !owner->gateway_enabled) return;
+    if (!owner->callbacks.sample || !owner->gateway_enabled) return;
     edge_acquisition_sample sample = {0};
     memcpy(sample.device_id, device->config->device_id.bytes, 16);
     snprintf(sample.element_id, sizeof(sample.element_id), "%s", value->element_id);
     sample.value = value->value;
     sample.valid = value->has_value && (!value->quality[0] || !strcmp(value->quality, "good"));
     sample.observed_at_ms = observed_at_ms;
-    owner->sample_callback(owner->callback_context, device->platform_id, &sample);
+    owner->callbacks.sample(owner->callback_context, device->platform_id, &sample);
 }
 
 bool edge_acq_update_derived(edge_acquisition_device *device,
@@ -167,7 +165,7 @@ static bool publish_acquisition_cycle(edge_acquisition_device *device,
     if (!pb_get_encoded_size(&encoded, iot_edge_v1_TelemetryRecord_fields, record))
         return false;
     if (encoded <= 14000)
-        return device->owner->telemetry(device->owner->callback_context, platform_id, record);
+        return device->owner->callbacks.telemetry(device->owner->callback_context, platform_id, record);
     /* Preflight the complete report before enqueuing any fragment. Use actual
      * encoded sizes, not fixed point/frame counts that waste an envelope and
      * acknowledgement on each nearly empty fragment. */
@@ -188,11 +186,11 @@ static bool publish_acquisition_cycle(edge_acquisition_device *device,
         values += part.values_count;
         raw += part.raw_payloads_count;
         uint8_t id[16]; record_id((uint64_t)edge_realtime_ms(), id);
-        edge_protocol_set_bytes(&part.record_id, sizeof(part.record_id.bytes), id, 16);
+        edge_protocol_set_id(&part.record_id, id);
         part.part_index = (uint32_t)index;
         part.part_count = (uint32_t)parts;
         if (!pb_get_encoded_size(&encoded, iot_edge_v1_TelemetryRecord_fields, &part) || encoded > 14000 ||
-            !device->owner->telemetry(device->owner->callback_context, platform_id, &part)) return false;
+            !device->owner->callbacks.telemetry(device->owner->callback_context, platform_id, &part)) return false;
     }
     return true;
 }
@@ -214,10 +212,10 @@ bool edge_acq_publish_derived_expiry(edge_acquisition_device *device) {
         const bool changed = edge_acq_update_derived(device, NULL, 0, now);
         if (!changed) { free(record->values); free(record); return true; }
         edge_derived_values(device->derived, record->values);
-        record->record_id.size = record->device_id.size = record->endpoint_id.size = 16;
+        record->record_id.size = 16U;
         record_id((uint64_t)now, record->record_id.bytes);
-        memcpy(record->device_id.bytes, device->config->device_id.bytes, 16);
-        memcpy(record->endpoint_id.bytes, device->config->endpoint_id.bytes, 16);
+        edge_protocol_set_id(&record->device_id, device->config->device_id.bytes);
+        edge_protocol_set_id(&record->endpoint_id, device->config->endpoint_id.bytes);
         record->protocol = device->config->protocol; record->observed_at_ms = now; record->derived_update = true;
         edge_copy_text(record->direction, sizeof(record->direction), "UP");
         edge_copy_text(record->function_code, sizeof(record->function_code), "DERIVED");
@@ -325,9 +323,9 @@ static bool device_report(void *context, const uint8_t platform_id[16],
     if ((!device->raw_telemetry && !record.values_count) || !record.raw_payloads_count) goto cleanup;
     record.observed_at_ms = responses[0]->observed_at_ms;
     device->observed_at_ms = responses[record.raw_payloads_count-1]->observed_at_ms;
-    edge_protocol_set_bytes(&record.record_id, sizeof(record.record_id.bytes), device->acquisition_id, 16);
-    edge_protocol_set_bytes(&record.device_id, sizeof(record.device_id.bytes), device->config->device_id.bytes, 16);
-    edge_protocol_set_bytes(&record.endpoint_id, sizeof(record.endpoint_id.bytes), device->config->endpoint_id.bytes, 16);
+    edge_protocol_set_id(&record.record_id, device->acquisition_id);
+    edge_protocol_set_id(&record.device_id, device->config->device_id.bytes);
+    edge_protocol_set_id(&record.endpoint_id, device->config->endpoint_id.bytes);
     record.protocol = device->config->protocol;
     edge_copy_text(record.function_code, sizeof(record.function_code), "POLL");
     edge_copy_text(record.function_name, sizeof(record.function_name), "定时采集");
@@ -356,22 +354,18 @@ cleanup:
     return queued;
 }
 
-static iot_edge_v1_CommandState command_state(edge_command_result result) {
-    switch (result) {
-    case EDGE_COMMAND_SUCCEEDED:
-        return iot_edge_v1_CommandState_COMMAND_STATE_SUCCEEDED;
-    case EDGE_COMMAND_READBACK_MISMATCH:
-        return iot_edge_v1_CommandState_COMMAND_STATE_READBACK_MISMATCH;
-    case EDGE_COMMAND_DEVICE_OFFLINE:
-        return iot_edge_v1_CommandState_COMMAND_STATE_DEVICE_OFFLINE;
-    case EDGE_COMMAND_TIMED_OUT:
-        return iot_edge_v1_CommandState_COMMAND_STATE_TIMED_OUT;
-    case EDGE_COMMAND_REJECTED_START_EXPIRED:
-        return iot_edge_v1_CommandState_COMMAND_STATE_REJECTED;
-    default:
-        return iot_edge_v1_CommandState_COMMAND_STATE_FAILED;
-    }
-}
+static const struct {
+    iot_edge_v1_CommandState state;
+    const char *message;
+} command_results[] = {
+    [EDGE_COMMAND_SUCCEEDED] = {iot_edge_v1_CommandState_COMMAND_STATE_SUCCEEDED, "write and readback succeeded"},
+    [EDGE_COMMAND_READBACK_MISMATCH] = {iot_edge_v1_CommandState_COMMAND_STATE_READBACK_MISMATCH, "write readback mismatch"},
+    [EDGE_COMMAND_DEVICE_OFFLINE] = {iot_edge_v1_CommandState_COMMAND_STATE_DEVICE_OFFLINE, "device offline"},
+    [EDGE_COMMAND_TIMED_OUT] = {iot_edge_v1_CommandState_COMMAND_STATE_TIMED_OUT, "device response timed out"},
+    [EDGE_COMMAND_FAILED] = {iot_edge_v1_CommandState_COMMAND_STATE_FAILED, "device command failed"},
+    [EDGE_COMMAND_REJECTED_START_EXPIRED] = {iot_edge_v1_CommandState_COMMAND_STATE_REJECTED,
+                                             "command start deadline expired before southbound write"},
+};
 
 static void device_command_complete(void *context, const uint8_t platform_id[16],
                                     const uint8_t device_id[16],
@@ -380,23 +374,15 @@ static void device_command_complete(void *context, const uint8_t platform_id[16]
                                     const edge_device_sample *actual) {
     edge_acquisition_device *device = context;
     (void)platform_id;
-    (void)device_id;
     iot_edge_v1_CommandResult output = iot_edge_v1_CommandResult_init_zero;
-    edge_protocol_set_bytes(&output.command_id, sizeof(output.command_id.bytes),
-                            command_id, 16U);
-    edge_protocol_set_bytes(&output.device_id, sizeof(output.device_id.bytes),
-                            device->config->device_id.bytes,
-                            device->config->device_id.size);
-    output.state = command_state(result);
+    edge_protocol_set_id(&output.command_id, command_id);
+    edge_protocol_set_id(&output.device_id, device_id);
+    output.state = command_results[result].state;
     output.completed_at_ms = edge_realtime_ms();
-    edge_copy_text(output.message, sizeof(output.message),
-              result == EDGE_COMMAND_SUCCEEDED ? "write and readback succeeded"
-              : result == EDGE_COMMAND_READBACK_MISMATCH ? "write readback mismatch"
-              : result == EDGE_COMMAND_DEVICE_OFFLINE ? "device offline"
-              : result == EDGE_COMMAND_TIMED_OUT ? "device response timed out"
-              : result == EDGE_COMMAND_REJECTED_START_EXPIRED
-                    ? "command start deadline expired before southbound write"
-                    : "device command failed");
+    const bool readback_failed = device->runtime.write_ack_received &&
+        result != EDGE_COMMAND_SUCCEEDED && result != EDGE_COMMAND_READBACK_MISMATCH;
+    edge_copy_text(output.message, sizeof(output.message), readback_failed
+                   ? "write acknowledged; readback failed or unavailable" : command_results[result].message);
     output.write_ack_missing = device->runtime.southbound_write_started &&
                                !device->runtime.write_ack_received;
     if (result != EDGE_COMMAND_SUCCEEDED)
@@ -406,10 +392,6 @@ static void device_command_complete(void *context, const uint8_t platform_id[16]
                              ((unsigned)result << 2U) |
                              (device->runtime.southbound_write_started ? 2U : 0U) |
                              (device->runtime.write_ack_received ? 1U : 0U));
-    if (device->runtime.write_ack_received &&
-        result != EDGE_COMMAND_SUCCEEDED && result != EDGE_COMMAND_READBACK_MISMATCH)
-        edge_copy_text(output.message, sizeof(output.message),
-                  "write acknowledged; readback failed or unavailable");
     const edge_write_command *command = &device->runtime.writes[device->runtime.write_head];
     edge_acquisition_point *point = edge_acq_find_point(device, command->element_id);
     if (point != NULL && actual != NULL && actual->size != 0U) {

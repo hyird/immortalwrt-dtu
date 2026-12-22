@@ -9,47 +9,145 @@
 
 #include <pb_decode.h>
 
-#include "edge_protocol.h"
+#include "edge_point.h"
 #include "edge_protocol_catalog.h"
 #include "edge_serial.h"
 #include "edge_util.h"
 
-static const uint8_t *id_bytes(const void *field) {
-    return (const uint8_t *)field + sizeof(pb_size_t);
+/* Three stable ID-sorted spans: endpoints, devices, then their owned items.
+ * Only the snapshot offsets move; equal IDs retain first-match semantics. */
+struct edge_config_index {
+    uint32_t end;
+    uint16_t order[];
+};
+
+static const uint8_t *owner_id(const iot_edge_v1_ConfigItem *item) {
+    if (item->which_item == iot_edge_v1_ConfigItem_sl651_function_tag)
+        return item->item.sl651_function.device_id.size == 16 ?
+            item->item.sl651_function.device_id.bytes : NULL;
+    if (item->which_item == iot_edge_v1_ConfigItem_sl651_dictionary_tag)
+        return item->item.sl651_dictionary.device_id.size == 16 ?
+            item->item.sl651_dictionary.device_id.bytes : NULL;
+    return edge_point_device_id(item);
+}
+
+static const uint8_t *item_key(const iot_edge_v1_ConfigItem *item) {
+    if (item->which_item == iot_edge_v1_ConfigItem_endpoint_tag)
+        return item->item.endpoint.endpoint_id.size == 16 ? item->item.endpoint.endpoint_id.bytes : NULL;
+    if (item->which_item == iot_edge_v1_ConfigItem_device_tag)
+        return item->item.device.device_id.size == 16 ? item->item.device.device_id.bytes : NULL;
+    return owner_id(item);
+}
+
+static uint32_t bound(const edge_runtime_config *config, uint32_t first, uint32_t end,
+                      const uint8_t id[16], bool upper) {
+    while (first < end) {
+        const uint32_t mid = first + (end - first) / 2;
+        const iot_edge_v1_ConfigItem *item = &config->items[config->index->order[mid]];
+        const int comparison = memcmp(item_key(item), id, 16);
+        if (comparison < 0 || (upper && comparison == 0))
+            first = mid + 1;
+        else
+            end = mid;
+    }
+    return first;
+}
+
+static bool build_index(edge_runtime_config *config) {
+    struct edge_config_index *index = config->index;
+    uint32_t endpoints = 0, devices = config->endpoint_count;
+    index->end = config->endpoint_count + config->device_count;
+    for (uint32_t i = 0; i < config->item_count; ++i) {
+        const iot_edge_v1_ConfigItem *item = &config->items[i];
+        if (item->which_item == iot_edge_v1_ConfigItem_dtu_tag) continue;
+        const uint8_t *id = item_key(item);
+        if (!id) return false;
+        uint32_t first, end;
+        if (item->which_item == iot_edge_v1_ConfigItem_endpoint_tag) {
+            first = 0;
+            end = endpoints++;
+        } else if (item->which_item == iot_edge_v1_ConfigItem_device_tag) {
+            first = config->endpoint_count;
+            end = devices++;
+        } else {
+            first = config->endpoint_count + config->device_count;
+            end = index->end++;
+        }
+        const uint32_t pos = bound(config, first, end, id, true);
+        if (pos != end)
+            memmove(index->order + pos + 1, index->order + pos, (end - pos) * sizeof(*index->order));
+        index->order[pos] = (uint16_t)i;
+    }
+    return true;
+}
+
+static const iot_edge_v1_ConfigItem *lookup(const edge_runtime_config *config,
+                                            const uint8_t id[16], pb_size_t tag) {
+    if (!config || !id) return NULL;
+    if (!config->index) {
+        for (uint32_t i = 0; i < config->item_count; ++i) {
+            const iot_edge_v1_ConfigItem *item = &config->items[i];
+            if (item->which_item != tag) continue;
+            const uint8_t *key = item_key(item);
+            if (key && !memcmp(key, id, 16)) return item;
+        }
+        return NULL;
+    }
+    const bool device = tag == iot_edge_v1_ConfigItem_device_tag;
+    const uint32_t first = device ? config->endpoint_count : 0;
+    const uint32_t end = first + (device ? config->device_count : config->endpoint_count);
+    const uint32_t pos = bound(config, first, end, id, false);
+    if (pos == end) return NULL;
+    const iot_edge_v1_ConfigItem *item = &config->items[config->index->order[pos]];
+    return !memcmp(item_key(item), id, 16) ? item : NULL;
+}
+
+edge_device_items edge_runtime_config_device_items(const edge_runtime_config *config,
+                                                   const uint8_t id[16]) {
+    if (!config || !id) return (edge_device_items){0};
+    edge_device_items items = {.config = config, .id = id, .end = config->item_count};
+    if (config->index) {
+        const uint32_t first = config->endpoint_count + config->device_count;
+        items.next = bound(config, first, config->index->end, id, false);
+        items.end = bound(config, items.next, config->index->end, id, true);
+    }
+    return items;
+}
+
+const iot_edge_v1_ConfigItem *edge_device_items_next(edge_device_items *items) {
+    const edge_runtime_config *config = items->config;
+    while (items->next < items->end) {
+        const uint32_t pos = items->next++;
+        if (config->index) return &config->items[config->index->order[pos]];
+        const iot_edge_v1_ConfigItem *item = &config->items[pos];
+        const uint8_t *id = owner_id(item);
+        if (id && !memcmp(id, items->id, 16)) return item;
+    }
+    return NULL;
 }
 
 void edge_runtime_config_free(edge_runtime_config *config) {
     if (config == NULL)
         return;
-    for (uint32_t i = 0; i < config->item_count; ++i) pb_release(iot_edge_v1_ConfigItem_fields, &config->items[i]);
-    free(config->items);
+    if (config->index) {
+        for (uint32_t i = 0; i < config->item_count; ++i)
+            pb_release(iot_edge_v1_ConfigItem_fields, &config->items[i]);
+        free(config->items);
+        free(config->index);
+    }
     memset(config, 0, sizeof(*config));
 }
 
 const iot_edge_v1_EndpointConfig *
 edge_runtime_config_endpoint(const edge_runtime_config *config, const uint8_t id[16]) {
-    if (config == NULL || id == NULL)
-        return NULL;
-    for (uint32_t index = 0; index < config->item_count; ++index) {
-        const iot_edge_v1_ConfigItem *item = &config->items[index];
-        if (item->which_item == iot_edge_v1_ConfigItem_endpoint_tag &&
-            edge_protocol_same_id(&item->item.endpoint.endpoint_id, id))
-            return &item->item.endpoint;
-    }
-    return NULL;
+    const iot_edge_v1_ConfigItem *item = lookup(config, id, iot_edge_v1_ConfigItem_endpoint_tag);
+    return item ? &item->item.endpoint : NULL;
 }
 
 const iot_edge_v1_DeviceConfig *
 edge_runtime_config_device(const edge_runtime_config *config, const uint8_t id[16]) {
-    if (config == NULL || id == NULL)
-        return NULL;
-    for (uint32_t index = 0; index < config->item_count; ++index) {
-        const iot_edge_v1_ConfigItem *item = &config->items[index];
-        if (item->which_item == iot_edge_v1_ConfigItem_device_tag &&
-            edge_protocol_same_id(&item->item.device.device_id, id))
-            return &item->item.device;
-    }
-    return NULL;
+    const iot_edge_v1_ConfigItem *item = lookup(config, id, iot_edge_v1_ConfigItem_device_tag);
+    return item ? &item->item.device : NULL;
 }
 
 static bool valid_endpoint(const iot_edge_v1_EndpointConfig *value) {
@@ -146,8 +244,8 @@ static bool valid_sl651_element(const iot_edge_v1_Sl651ElementConfig *point) {
 
 static bool valid_point(const edge_runtime_config *config,
                         const iot_edge_v1_ConfigItem *item) {
-    const void *device_id = NULL;
-    iot_edge_v1_Protocol expected = iot_edge_v1_Protocol_PROTOCOL_UNSPECIFIED;
+    const iot_edge_v1_DeviceConfig *device = edge_runtime_config_device(config, owner_id(item));
+    if (!device) return false;
     switch (item->which_item) {
     case iot_edge_v1_ConfigItem_modbus_register_tag: {
         const iot_edge_v1_ModbusRegisterConfig *point = &item->item.modbus_register;
@@ -166,54 +264,31 @@ static bool valid_point(const edge_runtime_config *config,
             (point->writable && strcmp(point->register_type, "DISCRETE_INPUT") == 0) ||
             (point->writable && strcmp(point->register_type, "INPUT_REGISTER") == 0))
             return false;
-        device_id = &item->item.modbus_register.device_id;
-        expected = iot_edge_v1_Protocol_PROTOCOL_MODBUS;
-        break;
+        return device->protocol == iot_edge_v1_Protocol_PROTOCOL_MODBUS;
     }
-    case iot_edge_v1_ConfigItem_industrial_point_tag: {
-        const iot_edge_v1_IndustrialPointConfig *point = &item->item.industrial_point;
-        if (point->device_id.size != 16) return false;
-        const iot_edge_v1_DeviceConfig *device = edge_runtime_config_device(config, point->device_id.bytes);
-        return device != NULL && edge_industrial_protocol(device->protocol) &&
-               edge_industrial_valid_point(device, point);
-    }
+    case iot_edge_v1_ConfigItem_industrial_point_tag:
+        return edge_industrial_protocol(device->protocol) &&
+               edge_industrial_valid_point(device, &item->item.industrial_point);
     case iot_edge_v1_ConfigItem_s7_area_tag: {
         const iot_edge_v1_S7AreaConfig *point = &item->item.s7_area;
-        if (point->element_id[0] == '\0' || point->size == 0U || point->size > 512U ||
-            point->start > 0x1fffffU || point->start_bit > 7U)
-            return false;
-        device_id = &item->item.s7_area.device_id;
-        expected = iot_edge_v1_Protocol_PROTOCOL_S7;
-        break;
+        return device->protocol == iot_edge_v1_Protocol_PROTOCOL_S7 && point->element_id[0] &&
+               point->size && point->size <= 512U && point->start <= 0x1fffffU && point->start_bit <= 7U;
     }
     case iot_edge_v1_ConfigItem_sl651_function_tag:
-        if (!valid_sl651_function(item->item.sl651_function.function_code)) return false;
-        device_id = &item->item.sl651_function.device_id;
-        expected = iot_edge_v1_Protocol_PROTOCOL_SL651;
-        break;
+        return device->protocol == iot_edge_v1_Protocol_PROTOCOL_SL651 &&
+               valid_sl651_function(item->item.sl651_function.function_code);
     case iot_edge_v1_ConfigItem_sl651_element_tag:
-        if (!valid_sl651_element(&item->item.sl651_element)) return false;
-        device_id = &item->item.sl651_element.device_id;
-        expected = iot_edge_v1_Protocol_PROTOCOL_SL651;
-        break;
+        return device->protocol == iot_edge_v1_Protocol_PROTOCOL_SL651 &&
+               valid_sl651_element(&item->item.sl651_element);
     case iot_edge_v1_ConfigItem_sl651_dictionary_tag:
-        device_id = &item->item.sl651_dictionary.device_id;
-        expected = iot_edge_v1_Protocol_PROTOCOL_SL651;
-        break;
+        return device->protocol == iot_edge_v1_Protocol_PROTOCOL_SL651;
     default:
         return false;
     }
-    pb_size_t size = 0U;
-    memcpy(&size, device_id, sizeof(size));
-    if (size != 16U)
-        return false;
-    const iot_edge_v1_DeviceConfig *device =
-        edge_runtime_config_device(config, id_bytes(device_id));
-    return device != NULL && device->protocol == expected;
 }
 
-static bool valid_external_io(const edge_runtime_config *config, uint32_t index) {
-    const iot_edge_v1_ConfigItem *item = &config->items[index];
+static bool valid_external_io(const edge_runtime_config *config, const iot_edge_v1_ConfigItem *item,
+                              uint8_t *outputs) {
     const iot_edge_v1_ExternalIoPointConfig *point = &item->item.external_io;
     if (item->kind != iot_edge_v1_ConfigItemKind_CONFIG_ITEM_EXTERNAL_IO ||
         point->device_id.size != 16U || point->model_id.size != 16U ||
@@ -234,6 +309,10 @@ static bool valid_external_io(const edge_runtime_config *config, uint32_t index)
     } else if (point->kind == iot_edge_v1_ExternalIoKind_EXTERNAL_IO_DO) {
         if (strlen(point->channel) != 3U || strncmp(point->channel, "do", 2U) ||
             point->channel[2] < '0' || point->channel[2] > '6' || point->unit[0]) return false;
+        /* Outputs are exclusive across devices; input channels are not. */
+        const uint8_t bit = (uint8_t)(1U << (point->channel[2] - '0'));
+        if (*outputs & bit) return false;
+        *outputs |= bit;
     } else if (point->kind == iot_edge_v1_ExternalIoKind_EXTERNAL_IO_AI) {
         if (strlen(point->channel) != 3U || strncmp(point->channel, "AI", 2U) ||
             point->channel[2] < '0' || point->channel[2] > '3' ||
@@ -241,13 +320,13 @@ static bool valid_external_io(const edge_runtime_config *config, uint32_t index)
     } else {
         return false;
     }
-    for (uint32_t other_index = 0U; other_index < index; ++other_index) {
-        const iot_edge_v1_ConfigItem *other = &config->items[other_index];
+    edge_device_items items = edge_runtime_config_device_items(config, point->device_id.bytes);
+    const iot_edge_v1_ConfigItem *other;
+    while ((other = edge_device_items_next(&items)) && other != item) {
         if (other->which_item != iot_edge_v1_ConfigItem_external_io_tag) continue;
         const iot_edge_v1_ExternalIoPointConfig *previous = &other->item.external_io;
-        if (edge_protocol_same_id(&previous->device_id, point->device_id.bytes) &&
-            (!strcmp(previous->point_id, point->point_id) || !strcmp(previous->channel, point->channel))) return false;
-        if (point->kind == iot_edge_v1_ExternalIoKind_EXTERNAL_IO_DO && !strcmp(previous->channel, point->channel)) return false;
+        if (!strcmp(previous->point_id, point->point_id) ||
+            !strcmp(previous->channel, point->channel)) return false;
     }
     return true;
 }
@@ -256,7 +335,7 @@ bool edge_runtime_config_load(edge_runtime_config *output,
                               const edge_memory_config_set *snapshot,
                               char *error, size_t error_size) {
     if (output == NULL || snapshot == NULL || snapshot->revision == 0U ||
-        snapshot->received_count != snapshot->item_count) {
+        snapshot->received_count != snapshot->item_count || snapshot->item_count > UINT16_MAX) {
         edge_set_error(error, error_size, "configuration snapshot is incomplete");
         return false;
     }
@@ -266,7 +345,11 @@ bool edge_runtime_config_load(edge_runtime_config *output,
     candidate.item_count = snapshot->item_count;
     if (candidate.item_count != 0U) {
         candidate.items = calloc(candidate.item_count, sizeof(*candidate.items));
-        if (candidate.items == NULL) {
+        candidate.index = malloc(sizeof(*candidate.index) +
+                                 candidate.item_count * sizeof(*candidate.index->order));
+        if (!candidate.items || !candidate.index) {
+            free(candidate.items);
+            free(candidate.index);
             edge_set_error(error, error_size, "configuration memory allocation failed");
             return false;
         }
@@ -287,6 +370,12 @@ bool edge_runtime_config_load(edge_runtime_config *output,
         else if (item->which_item == iot_edge_v1_ConfigItem_device_tag)
             ++candidate.device_count;
     }
+    if (candidate.index && !build_index(&candidate)) {
+        edge_runtime_config_free(&candidate);
+        edge_set_error(error, error_size, "configuration reference or value is invalid");
+        return false;
+    }
+    uint8_t outputs = 0;
     for (uint32_t index = 0; index < candidate.item_count; ++index) {
         const iot_edge_v1_ConfigItem *item = &candidate.items[index];
         bool valid = true;
@@ -301,7 +390,7 @@ bool edge_runtime_config_load(edge_runtime_config *output,
         else if (item->which_item == iot_edge_v1_ConfigItem_dtu_tag)
             valid = item->kind == iot_edge_v1_ConfigItemKind_CONFIG_ITEM_DTU && valid_dtu(&item->item.dtu);
         else if (item->which_item == iot_edge_v1_ConfigItem_external_io_tag)
-            valid = valid_external_io(&candidate, index);
+            valid = valid_external_io(&candidate, item, &outputs);
         else
             valid = valid_point(&candidate, item);
         if (!valid) {

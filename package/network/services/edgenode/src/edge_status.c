@@ -1,4 +1,5 @@
 #include "edge_status.h"
+#include "edge_file.h"
 #include "edge_util.h"
 
 #include <errno.h>
@@ -8,11 +9,6 @@
 
 #ifdef _WIN32
 #include <direct.h>
-#include <io.h>
-#define edge_unlink _unlink
-#else
-#include <unistd.h>
-#define edge_unlink unlink
 #endif
 
 static int make_directory(const char *path) {
@@ -472,20 +468,10 @@ bool edge_status_write(const edge_status_snapshot *snapshot) {
     if (output == NULL)
         return false;
     const bool rendered = edge_status_render(output, snapshot);
-    const bool flushed = rendered && fflush(output) == 0;
-#ifdef _WIN32
-    const bool synced = flushed && _commit(_fileno(output)) == 0;
-#else
-    const bool synced = flushed && fsync(fileno(output)) == 0;
-#endif
-    const bool closed = fclose(output) == 0 && synced;
-    const bool renamed = closed && rename(temporary, EDGE_STATUS_PATH) == 0;
-    if (!renamed)
-        edge_unlink(temporary);
-    return renamed;
+    return edge_file_finish_stream(EDGE_STATUS_PATH, temporary, output, rendered, true);
 }
 
 void edge_status_remove(void) {
-    edge_unlink(EDGE_STATUS_PATH ".new");
-    edge_unlink(EDGE_STATUS_PATH);
+    edge_file_unlink(EDGE_STATUS_PATH ".new");
+    edge_file_unlink(EDGE_STATUS_PATH);
 }

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "edge_acquisition_device.h"
+#include "edge_driver.h"
 #include "log.h"
 
 #include <unistd.h>
@@ -111,7 +111,7 @@ edge_io_result edge_acq_device_read(void *context, edge_device_sample *sample);
 edge_io_result edge_acq_device_write_readback(void *context,
                                               const edge_write_command *command,
                                               edge_device_sample *actual);
-bool edge_acq_build_write_command(edge_acquisition_device *device,
+bool edge_acq_build_write_command(edge_acquisition *acquisition, edge_acquisition_device *device,
                                   const edge_acq_command *input,
                                   edge_write_command *output_command,
                                   char *error, size_t error_size);
@@ -123,19 +123,3 @@ void edge_acq_serial_observe(edge_acquisition *acquisition, const char *path,
 
 int edge_acq_open_link_monitor(void);
 void edge_acq_drain_link_events(edge_acquisition_device *devices, size_t count, int link_fd);
-
-bool configure_sl651_device(edge_acquisition_device *devices, size_t output,
-                            char *error, size_t error_size);
-void edge_acq_sl651_destroy(edge_acquisition_sl651_state *sl);
-bool edge_acq_sl651_pending(const edge_acquisition_sl651_state *sl);
-bool edge_acq_sl651_busy(const edge_acquisition_sl651_state *sl);
-void edge_acq_sl651_reset(edge_acquisition_sl651_state *sl);
-void edge_acq_sl651_commit_report(edge_acquisition_device *device, uint64_t token, uint32_t part);
-void edge_acq_sl651_commit_command(edge_acquisition_device *device, const uint8_t id[16]);
-void edge_acq_sl651_poll(edge_acquisition_device *device, uint64_t now);
-bool edge_acq_sl651_query_request(edge_acquisition_device *device,
-                                  const iot_edge_v1_CommandRequest *request,
-                                  uint64_t start_before_monotonic_ms,
-                                  uint64_t mapping_valid_until_monotonic_ms,
-                                  uint32_t command_clock_generation,
-                                  char *error, size_t error_size);

@@ -9,44 +9,48 @@
 #include "edge_external_io.h"
 
 typedef struct edge_acquisition edge_acquisition;
+/* A NULL sample invalidates this platform cache after a worker exit. */
 typedef void (*edge_acquisition_sample_callback)(void *context,
     const uint8_t platform_id[16], const edge_acquisition_sample *sample);
-/* NULL sample invalidates that platform's cache when the worker exits. */
-bool edge_acquisition_set_gateway_enabled(edge_acquisition *acquisition, bool enabled);
-void edge_acquisition_set_sample_callback(edge_acquisition *acquisition,
-    edge_acquisition_sample_callback callback);
 typedef void (*edge_acquisition_dtu_callback)(void *context, const uint8_t platform_id[16],
     const iot_edge_v1_DtuStatus *status);
-void edge_acquisition_set_dtu_callback(edge_acquisition *acquisition, edge_acquisition_dtu_callback callback);
 typedef void (*edge_acquisition_io_callback)(void *context, const edge_external_io_snapshot *snapshot);
-void edge_acquisition_set_io_callback(edge_acquisition *acquisition, edge_acquisition_io_callback callback);
-const edge_external_io_snapshot *edge_acquisition_io_capability(const edge_acquisition *acquisition);
 
 typedef bool (*edge_acquisition_telemetry_callback)(
     void *context, const uint8_t platform_id[16],
     const iot_edge_v1_TelemetryRecord *record);
 typedef void (*edge_acquisition_debug_callback)(void *context, const uint8_t platform_id[16],
     const iot_edge_v1_RawPacket *packet);
-void edge_acquisition_set_debug_callback(edge_acquisition *acquisition, edge_acquisition_debug_callback callback);
 
 typedef void (*edge_acquisition_serial_callback)(void *context, const uint8_t platform_id[16],
     const iot_edge_v1_SerialDebugEvent *event);
-void edge_acquisition_enable_serial_debug(edge_acquisition *acquisition, const char *path,
-    bool rs485, edge_acquisition_serial_callback callback);
-bool edge_acquisition_serial_request(edge_acquisition *acquisition, const uint8_t platform_id[16],
-    const iot_edge_v1_SerialDebugRequest *request);
 
 typedef bool (*edge_acquisition_command_callback)(
     void *context, const uint8_t platform_id[16],
     const iot_edge_v1_CommandResult *result);
 
-edge_acquisition *edge_acquisition_create(
-    edge_acquisition_telemetry_callback telemetry,
-    edge_acquisition_command_callback command, void *callback_context);
+typedef struct {
+    edge_acquisition_telemetry_callback telemetry;
+    edge_acquisition_command_callback command;
+    edge_acquisition_sample_callback sample;
+    edge_acquisition_debug_callback debug;
+    edge_acquisition_dtu_callback dtu;
+    edge_acquisition_io_callback io;
+    edge_acquisition_serial_callback serial;
+} edge_acquisition_callbacks;
+
+typedef struct {
+    edge_acquisition_callbacks callbacks;
+    void *context;
+    const char *serial_path;
+    bool serial_rs485;
+} edge_acquisition_options;
+
+/* Copies options; only the callback context is borrowed. */
+edge_acquisition *edge_acquisition_create(const edge_acquisition_options *options);
 
 /*
  * Builds a replacement runtime without opening device connections.
- * Accepts Modbus RTU/TCP, S7 TCP Client and passive SL651 serial/TCP sessions.
  */
 bool edge_acquisition_apply(edge_acquisition *acquisition,
                             const edge_runtime_config *config,
@@ -69,6 +73,10 @@ bool edge_acquisition_start(edge_acquisition *acquisition,
 bool edge_acquisition_prepare_io_swap(edge_acquisition *acquisition);
 void edge_acquisition_stop(edge_acquisition *acquisition);
 int edge_acquisition_event_fd(const edge_acquisition *acquisition);
+bool edge_acquisition_set_gateway_enabled(edge_acquisition *acquisition, bool enabled);
+const edge_external_io_snapshot *edge_acquisition_io_capability(const edge_acquisition *acquisition);
+bool edge_acquisition_serial_request(edge_acquisition *acquisition, const uint8_t platform_id[16],
+                                     const iot_edge_v1_SerialDebugRequest *request);
 bool edge_acquisition_set_raw_telemetry(edge_acquisition *acquisition,
                                        const uint8_t platform_id[16], bool enabled);
 bool edge_acquisition_set_external_io(edge_acquisition *acquisition,

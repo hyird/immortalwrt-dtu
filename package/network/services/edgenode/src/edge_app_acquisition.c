@@ -14,8 +14,8 @@ size_t edge_app_sources(
         sources[index].platform_id = session->platform.config->id;
         sources[index].priority = session->platform.config->priority;
         sources[index].bootstrap = session->platform.config->bootstrap;
-        sources[index].raw_telemetry = session->raw_telemetry;
-        sources[index].external_io = session->external_io;
+        sources[index].raw_telemetry = session->identity.raw_telemetry;
+        sources[index].external_io = session->identity.external_io;
         sources[index].config = session == replacement_session
                                     ? replacement_config
                                     : &session->platform.runtime_config;
@@ -69,15 +69,28 @@ typedef struct {
     edge_modbus_gateway *map;
 } acquisition_plan;
 
+static bool route_result(void *context, const uint8_t platform_id[16],
+                         const iot_edge_v1_CommandResult *result) {
+    return edge_gateway_consume_result(context, platform_id, result) ||
+           edge_ws_acquisition_callbacks.command(context, platform_id, result);
+}
+
 static edge_apply_result prepare(edge_app *app, edge_session *replacement,
                                  acquisition_plan *plan, char *error, size_t error_size) {
     edge_acquisition_source sources[EDGE_MAX_PLATFORMS];
     const size_t count = edge_app_sources(app, replacement, &plan->config, sources);
-    plan->acquisition = edge_ws_create_acquisition(app);
+    edge_acquisition_options options = {
+        .callbacks = edge_ws_acquisition_callbacks, .context = app,
+        .serial_path = app->config.serial_port, .serial_rs485 = app->config.serial_rs485,
+    };
+    options.callbacks.sample = edge_gateway_sample;
+    options.callbacks.command = route_result;
+    plan->acquisition = edge_acquisition_create(&options);
     if (!plan->acquisition) {
         edge_set_error(error, error_size, "cannot allocate acquisition runtime");
         return EDGE_APPLY_RUNTIME;
     }
+    (void)edge_acquisition_set_gateway_enabled(plan->acquisition, app->config.gateway.enabled);
     if (!edge_acquisition_apply_multi(plan->acquisition, sources, count,
                                       edge_monotonic_ms(), error, error_size))
         return EDGE_APPLY_RUNTIME;

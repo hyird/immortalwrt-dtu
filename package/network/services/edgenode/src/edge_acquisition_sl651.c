@@ -420,12 +420,9 @@ static void sl651_report_enqueue(sl651_report *report, uint64_t token) {
     sl->report_encoded = true;
     device->observed_at_ms = record->observed_at_ms;
     device->last_activity_at_ms = edge_realtime_ms();
-    edge_protocol_set_bytes(&record->report_id, sizeof(record->report_id.bytes),
-                            report->frame->acquisition_id, 16);
-    edge_protocol_set_bytes(&record->device_id, sizeof(record->device_id.bytes),
-                            device->config->device_id.bytes, 16);
-    edge_protocol_set_bytes(&record->endpoint_id, sizeof(record->endpoint_id.bytes),
-                            device->config->endpoint_id.bytes, 16);
+    edge_protocol_set_id(&record->report_id, report->frame->acquisition_id);
+    edge_protocol_set_id(&record->device_id, device->config->device_id.bytes);
+    edge_protocol_set_id(&record->endpoint_id, device->config->endpoint_id.bytes);
     record->protocol = iot_edge_v1_Protocol_PROTOCOL_SL651;
     edge_copy_text(record->direction, sizeof(record->direction), "UP");
     report->result = EDGE_LOCAL_REPORT_QUEUED;
@@ -433,8 +430,7 @@ static void sl651_report_enqueue(sl651_report *report, uint64_t token) {
         if (sl->committed[part])
             continue;
         record->part_index = part;
-        edge_protocol_set_bytes(&record->record_id, sizeof(record->record_id.bytes),
-                                sl->record_ids[part], 16);
+        edge_protocol_set_id(&record->record_id, sl->record_ids[part]);
         const size_t first = !part || part == report->value_parts ? 0 : report->ends[part - 1];
         const size_t count = report->ends[part] - first;
         if (part < report->value_parts) {
@@ -476,11 +472,8 @@ static void edge_acq_sl651_command_result(void *context, const uint8_t id[16], b
     edge_acquisition_device *device = context;
     edge_acquisition_sl651_state *sl = device->sl651;
     sl->result = (iot_edge_v1_CommandResult)iot_edge_v1_CommandResult_init_zero;
-    edge_protocol_set_bytes(&sl->result.command_id,
-                            sizeof(sl->result.command_id.bytes), id, 16);
-    edge_protocol_set_bytes(&sl->result.device_id,
-                            sizeof(sl->result.device_id.bytes),
-                            device->config->device_id.bytes, 16);
+    edge_protocol_set_id(&sl->result.command_id, id);
+    edge_protocol_set_id(&sl->result.device_id, device->config->device_id.bytes);
     sl->result.state = success ? iot_edge_v1_CommandState_COMMAND_STATE_SUCCEEDED
                                : iot_edge_v1_CommandState_COMMAND_STATE_FAILED;
     device->runtime.write_ack_received = success;
@@ -508,7 +501,7 @@ static void edge_acq_sl651_command_result(void *context, const uint8_t id[16], b
     edge_acq_report_command(device, &sl->result);
 }
 
-void edge_acq_sl651_poll(edge_acquisition_device *device, uint64_t now) {
+static void edge_acq_sl651_poll(edge_acquisition_device *device, uint64_t now) {
     edge_acquisition_sl651_state *sl = device->sl651;
     uint8_t time[6];
     edge_acq_sl651_time(device, time);
@@ -630,19 +623,33 @@ static bool sl651_encode(const iot_edge_v1_Sl651ElementConfig *element, const ch
     return true;
 }
 
-bool edge_acq_sl651_query_request(edge_acquisition_device *device,
-                         const iot_edge_v1_CommandRequest *request,
-                         uint64_t start_before_monotonic_ms,
-                         uint64_t mapping_valid_until_monotonic_ms,
-                         uint32_t command_clock_generation,
-                         char *error, size_t error_size) {
+static bool passive_prepare(edge_acquisition *acquisition, edge_acquisition_device *device,
+                            const edge_acq_command *input, edge_write_command *write,
+                            char *error, size_t capacity) {
+    (void)acquisition;
+    (void)device;
+    (void)write;
+    const iot_edge_v1_CommandRequest *request = input->request;
+    if (request->command_id.size != 16U || !request->values_count ||
+        request->values_count > sizeof(request->values) / sizeof(request->values[0])) {
+        edge_set_error(error, capacity, "SL651 command requires configured values");
+        return false;
+    }
+    return true;
+}
+
+static bool passive_submit(edge_acquisition *acquisition, edge_acquisition_device *device,
+                           const edge_acq_command *input, char *error, size_t error_size) {
+    (void)acquisition;
+    const iot_edge_v1_CommandRequest *request = input->request;
+    if (!edge_device_runtime_claim_command_id(&device->runtime, request->command_id.bytes))
+        return true;
+    const uint64_t start_before_monotonic_ms = input->start_before_monotonic_ms;
+    const uint64_t mapping_valid_until_monotonic_ms = input->mapping_valid_until_monotonic_ms;
+    const uint32_t command_clock_generation = input->command_clock_generation;
     edge_acquisition_sl651_state *sl = device->sl651;
     if (sl->command_pending || sl->query_active) {
         edge_set_error(error, error_size, "SL651 station already has a pending command");
-        return false;
-    }
-    if (request->command_id.size != 16 || !request->values_count || request->values_count > 8) {
-        edge_set_error(error, error_size, "SL651 command requires configured values");
         return false;
     }
     uint8_t body[4087] = {0};
@@ -761,8 +768,9 @@ bool edge_acq_sl651_query_request(edge_acquisition_device *device,
     return true;
 }
 
-bool configure_sl651_device(edge_acquisition_device *devices, size_t output,
-                                   char *error, size_t error_size) {
+static bool passive_init(edge_acquisition_device *devices, size_t output, uint64_t now,
+                         char *error, size_t error_size) {
+    (void)now;
     edge_acquisition_device *runtime = &devices[output];
     const iot_edge_v1_DeviceConfig *device = runtime->config;
     const iot_edge_v1_EndpointConfig *endpoint = runtime->endpoint;
@@ -827,25 +835,24 @@ bool configure_sl651_device(edge_acquisition_device *devices, size_t output,
     return true;
 }
 
-void edge_acq_sl651_destroy(edge_acquisition_sl651_state *sl) {
+static void passive_destroy(edge_acquisition_device *device) {
+    edge_acquisition_sl651_state *sl = device->sl651;
+    if (!sl) return;
     edge_sl651_destroy(sl->session);
     free(sl->request);
     free(sl);
 }
 
-bool edge_acq_sl651_pending(const edge_acquisition_sl651_state *sl) {
-    return sl->query_active || sl->result_pending;
+static bool passive_pending(const edge_acquisition_device *device, bool taking_port) {
+    const edge_acquisition_sl651_state *sl = device->sl651;
+    return sl->query_active || sl->result_pending || (taking_port && !edge_sl651_ready(sl->session));
 }
 
-bool edge_acq_sl651_busy(const edge_acquisition_sl651_state *sl) {
-    return !edge_sl651_ready(sl->session) || edge_acq_sl651_pending(sl);
+static void passive_reset(edge_acquisition_device *device) {
+    edge_sl651_reset(device->sl651->session);
 }
 
-void edge_acq_sl651_reset(edge_acquisition_sl651_state *sl) {
-    edge_sl651_reset(sl->session);
-}
-
-void edge_acq_sl651_commit_command(edge_acquisition_device *device, const uint8_t id[16]) {
+static void edge_acq_sl651_commit_command(edge_acquisition_device *device, const uint8_t id[16]) {
     if (!device || !device->sl651)
         return;
     edge_acquisition_sl651_state *sl = device->sl651;
@@ -864,7 +871,7 @@ static bool same_station(const edge_acquisition_device *left, const edge_acquisi
            !memcmp(left->sl651->station, right->sl651->station, 5U);
 }
 
-void edge_acq_sl651_commit_report(edge_acquisition_device *device, uint64_t token, uint32_t part) {
+static void edge_acq_sl651_commit_report(edge_acquisition_device *device, uint64_t token, uint32_t part) {
     if (!device || !device->sl651)
         return;
     edge_acquisition_sl651_state *sl = device->sl651;
@@ -893,3 +900,25 @@ void edge_acq_sl651_commit_report(edge_acquisition_device *device, uint64_t toke
         edge_sl651_commit(other->sl651->session, other->sl651->token, edge_monotonic_ms(), time);
     }
 }
+
+static void passive_commit(edge_acquisition *acquisition, const uint8_t platform[16],
+                           edge_acquisition_device *device, const edge_driver_receipt *receipt) {
+    (void)acquisition;
+    (void)platform;
+    if (receipt->command)
+        edge_acq_sl651_commit_command(device, receipt->id);
+    else
+        edge_acq_sl651_commit_report(device, receipt->token, receipt->part);
+}
+
+static edge_io_result passive_tick(edge_acquisition_device *device, uint64_t now) {
+    edge_acq_sl651_poll(device, now);
+    return device->last_io_result;
+}
+
+const edge_driver_ops edge_passive_driver = {
+    .init = passive_init, .destroy = passive_destroy, .reset = passive_reset,
+    .connected = edge_driver_stream_connected, .pending = passive_pending,
+    .tick = passive_tick, .prepare = passive_prepare, .submit = passive_submit,
+    .commit = passive_commit,
+};

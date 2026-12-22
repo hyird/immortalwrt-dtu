@@ -1,23 +1,13 @@
 #include "edge_protocol_catalog.h"
 
-/* Order is visible on the wire. Passive SL651 and external IO use their
- * own schedulers, not the request/response device driver. */
+/* Order is visible on the wire. */
+#define DESCRIBE(id, name, log, point, model, exchange, capabilities) \
+    {iot_edge_v1_Protocol_PROTOCOL_##id, EDGE_DEVICE_##id, name, log, \
+     iot_edge_v1_ConfigItem_##point##_tag, EDGE_MODEL_##model | (capabilities)},
 static const edge_acq_protocol_descriptor protocols[] = {
-    {iot_edge_v1_Protocol_PROTOCOL_MODBUS, EDGE_DEVICE_MODBUS, "Modbus", "modbus",
-     iot_edge_v1_ConfigItem_modbus_register_tag},
-    {iot_edge_v1_Protocol_PROTOCOL_S7, EDGE_DEVICE_S7, "S7", "s7",
-     iot_edge_v1_ConfigItem_s7_area_tag},
-    {iot_edge_v1_Protocol_PROTOCOL_SL651, EDGE_DEVICE_MODBUS, "SL651", "sl651",
-     iot_edge_v1_ConfigItem_sl651_element_tag},
-    {iot_edge_v1_Protocol_PROTOCOL_MC, EDGE_DEVICE_MC, "MC", "mc",
-     iot_edge_v1_ConfigItem_industrial_point_tag},
-    {iot_edge_v1_Protocol_PROTOCOL_FINS, EDGE_DEVICE_FINS, "FINS", "fins",
-     iot_edge_v1_ConfigItem_industrial_point_tag},
-    {iot_edge_v1_Protocol_PROTOCOL_DLT645, EDGE_DEVICE_DLT645, "DLT645", "dlt645",
-     iot_edge_v1_ConfigItem_industrial_point_tag},
-    {iot_edge_v1_Protocol_PROTOCOL_EXTERNAL_IO, EDGE_DEVICE_MODBUS, "ExternalIO", "external-io",
-     iot_edge_v1_ConfigItem_external_io_tag},
+    EDGE_PROTOCOLS(DESCRIBE)
 };
+#undef DESCRIBE
 
 enum { PROTOCOL_COUNT = sizeof(protocols) / sizeof(protocols[0]) };
 

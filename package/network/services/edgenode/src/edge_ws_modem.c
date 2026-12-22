@@ -1,28 +1,28 @@
 #include "edge_ws_internal.h"
 #include "edge_ws_handlers.h"
+#include "edge_async_job.h"
 #include "edge_modem.h"
 #include "edge_process.h"
 #include "edge_util.h"
 #include "log.h"
-#include <errno.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <unistd.h>
 
-static const char *modem_state_name(iot_edge_v1_ModemControlState state) {
+static edge_task_state modem_task_state(iot_edge_v1_ModemControlState state) {
     switch (state) {
     case iot_edge_v1_ModemControlState_MODEM_CONTROL_ACCEPTED:
-        return "accepted";
+        return EDGE_TASK_ACCEPTED;
     case iot_edge_v1_ModemControlState_MODEM_CONTROL_RUNNING:
-        return "running";
+        return EDGE_TASK_RUNNING;
     case iot_edge_v1_ModemControlState_MODEM_CONTROL_SUCCEEDED:
-        return "succeeded";
+        return EDGE_TASK_SUCCEEDED;
     case iot_edge_v1_ModemControlState_MODEM_CONTROL_FAILED:
-        return "failed";
+        return EDGE_TASK_FAILED;
     default:
-        return "unknown";
+        return EDGE_TASK_UNKNOWN;
     }
 }
 
@@ -34,9 +34,7 @@ static bool send_modem_result(edge_session *session, const uint8_t request_id[16
         iot_edge_v1_Envelope_modem_control_result_tag);
     if (!output)
         return false;
-    edge_protocol_set_bytes(&output->payload.modem_control_result.request_id,
-                            sizeof(output->payload.modem_control_result.request_id.bytes),
-                            request_id, 16U);
+    edge_protocol_set_id(&output->payload.modem_control_result.request_id, request_id);
     output->payload.modem_control_result.action = action;
     output->payload.modem_control_result.state = state;
     edge_copy_text(output->payload.modem_control_result.message,
@@ -54,7 +52,7 @@ static bool send_modem_result(edge_session *session, const uint8_t request_id[16
     snprintf(summary, sizeof(summary), "action=%d message=%s",
              (int)action, message != NULL ? message : "");
     edge_ws_log_uuid_task(session, "modem-control", request_id,
-                          modem_state_name(state), summary);
+                          modem_task_state(state), summary);
     return sent;
 }
 
@@ -78,15 +76,7 @@ static void modem_worker(edge_session *session, pid_t parent, int worker_fd,
     edge_copy_text(result.apn, sizeof(result.apn), request->apn);
     result.success = edge_modem_control(edge_ws_node_config(session)->modem_at_port, request,
                                         result.message, sizeof(result.message));
-    for (;;) {
-        const ssize_t sent = send(worker_fd, &result, sizeof(result), MSG_NOSIGNAL);
-        if (sent == (ssize_t)sizeof(result))
-            break;
-        if (sent < 0 && errno == EINTR)
-            continue;
-        break;
-    }
-    close(worker_fd);
+    (void)edge_job_send_reply(worker_fd, &result, sizeof(result));
     _exit(result.success ? EXIT_SUCCESS : EXIT_FAILURE);
 }
 
@@ -107,38 +97,25 @@ void edge_ws_handle_modem_control(edge_session *session,
                                 message, request->apn);
         return;
     }
-    if (session->modem.worker_pid > 0 || session->modem.result_pending) {
+    edge_async_job *job = &session->modem.job;
+    if (job->pid > 0 || session->modem.result_pending) {
         (void)send_modem_result(session, request_id, request->action,
                                 iot_edge_v1_ModemControlState_MODEM_CONTROL_FAILED,
                                 "another modem operation is still pending", request->apn);
         return;
     }
-    int sockets[2];
-    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK,
-                   0, sockets) != 0) {
-        (void)send_modem_result(session, request_id, request->action,
-                                iot_edge_v1_ModemControlState_MODEM_CONTROL_FAILED,
-                                "cannot start modem worker", request->apn);
-        return;
-    }
+    struct ev_loop *loop = edge_ws_loop(session);
     const pid_t parent = getpid();
-    const pid_t child = fork();
+    int worker_fd;
+    const pid_t child = edge_job_fork(loop, job, &worker_fd);
     if (child < 0) {
-        close(sockets[0]);
-        close(sockets[1]);
         (void)send_modem_result(session, request_id, request->action,
                                 iot_edge_v1_ModemControlState_MODEM_CONTROL_FAILED,
                                 "cannot start modem worker", request->apn);
         return;
     }
-    if (child == 0) {
-        close(sockets[0]);
-        modem_worker(session, parent, sockets[1], request);
-    }
-    close(sockets[1]);
-    session->modem.worker_pid = child;
-    session->modem.worker_fd = sockets[0];
-    session->modem.result_received = false;
+    if (child == 0)
+        modem_worker(session, parent, worker_fd, request);
     memcpy(session->modem.result_request_id, request_id,
            sizeof(session->modem.result_request_id));
     session->modem.result_action = request->action;
@@ -152,108 +129,69 @@ void edge_ws_handle_modem_control(edge_session *session,
     (void)send_modem_result(session, request_id, request->action,
                             iot_edge_v1_ModemControlState_MODEM_CONTROL_ACCEPTED,
                             "modem control accepted", request->apn);
-    ev_io_stop(edge_ws_loop(session), &session->modem.io);
-    ev_io_set(&session->modem.io, session->modem.worker_fd, EV_READ);
-    ev_io_start(edge_ws_loop(session), &session->modem.io);
-    ev_child_stop(edge_ws_loop(session), &session->modem.child);
     ev_child_set(&session->modem.child, child, 0);
-    ev_child_start(edge_ws_loop(session), &session->modem.child);
-    ev_timer_stop(edge_ws_loop(session), &session->modem.timer);
-    ev_timer_set(&session->modem.timer, 60.0, 0.0);
-    ev_timer_start(edge_ws_loop(session), &session->modem.timer);
+    ev_child_start(loop, &session->modem.child);
+    edge_timer_once(loop, &job->timer, 60.0);
 }
 
 void edge_ws_send_pending_modem_result(edge_session *session) {
-    if (session->modem.result_pending && session->websocket_open && session->enrolled &&
+    if (session->modem.result_pending && session->websocket_open && session->identity.enrolled &&
         send_modem_result(session, session->modem.result_request_id,
                           session->modem.result_action, session->modem.result_state,
                           session->modem.result_message, session->modem.result_apn))
         session->modem.result_pending = false;
 }
 
-static void close_modem_io(edge_session *session) {
-    if (session->modem.worker_fd < 0)
-        return;
-    ev_io_stop(edge_ws_loop(session), &session->modem.io);
-    close(session->modem.worker_fd);
-    session->modem.worker_fd = -1;
-}
-
-static void read_modem_worker_result(edge_session *session) {
-    if (session->modem.worker_fd >= 0) {
-        edge_modem_worker_result result;
-        const ssize_t size = recv(session->modem.worker_fd, &result, sizeof(result), 0);
-        if (size == (ssize_t)sizeof(result)) {
-            memcpy(session->modem.result_request_id, result.request_id,
-                   sizeof(session->modem.result_request_id));
-            session->modem.result_action = result.action;
-            session->modem.result_state =
-                result.success
-                    ? iot_edge_v1_ModemControlState_MODEM_CONTROL_SUCCEEDED
-                    : iot_edge_v1_ModemControlState_MODEM_CONTROL_FAILED;
-            edge_copy_text(session->modem.result_message,
-                      sizeof(session->modem.result_message), result.message);
-            edge_copy_text(session->modem.result_apn, sizeof(session->modem.result_apn),
-                      result.apn);
-            session->modem.result_received = true;
-            session->modem.result_pending = true;
-            close_modem_io(session);
-        } else if (size == 0 ||
-                   (size < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
-                    errno != EINTR)) {
-            close_modem_io(session);
-        }
+static void read_modem_worker_result(struct ev_loop *loop, edge_session *session, bool reaped) {
+    edge_ws_modem_state *modem = &session->modem;
+    edge_modem_worker_result result;
+    if (edge_job_receive(loop, &modem->job, &result, sizeof(result), reaped)) {
+        memcpy(modem->result_request_id, result.request_id, sizeof(modem->result_request_id));
+        modem->result_action = result.action;
+        modem->result_state = result.success
+            ? iot_edge_v1_ModemControlState_MODEM_CONTROL_SUCCEEDED
+            : iot_edge_v1_ModemControlState_MODEM_CONTROL_FAILED;
+        edge_copy_text(modem->result_message, sizeof(modem->result_message), result.message);
+        edge_copy_text(modem->result_apn, sizeof(modem->result_apn), result.apn);
+        modem->result_pending = true;
+    } else if (reaped && !modem->job.received) {
+        modem->result_pending = true;
     }
+    edge_ws_send_pending_modem_result(session);
 }
 
 static void edge_ws_modem_io(struct ev_loop *loop, struct ev_io *watcher, int events) {
-    (void)loop;
     (void)events;
-    edge_session *session = watcher->data;
-    read_modem_worker_result(session);
-    edge_ws_send_pending_modem_result(session);
+    read_modem_worker_result(loop, watcher->data, false);
 }
 
 static void edge_ws_modem_child(struct ev_loop *loop, struct ev_child *watcher, int events) {
-    (void)loop;
     (void)events;
-    edge_session *session = watcher->data;
-    ev_child_stop(edge_ws_loop(session), &session->modem.child);
-    ev_timer_stop(edge_ws_loop(session), &session->modem.timer);
-    read_modem_worker_result(session);
-    session->modem.worker_pid = 0;
-    close_modem_io(session);
-    if (!session->modem.result_received)
-        session->modem.result_pending = true;
-    edge_ws_send_pending_modem_result(session);
+    ev_child_stop(loop, watcher);
+    read_modem_worker_result(loop, watcher->data, true);
 }
 
 static void edge_ws_modem_timer(struct ev_loop *loop, struct ev_timer *timer, int events) {
     (void)loop;
     (void)events;
     edge_session *session = timer->data;
-    ev_timer_stop(edge_ws_loop(session), &session->modem.timer);
-    if (session->modem.worker_pid > 0) {
+    if (session->modem.job.pid > 0) {
         edge_copy_text(session->modem.result_message,
                   sizeof(session->modem.result_message),
                   "modem operation timed out");
-        (void)kill(session->modem.worker_pid, SIGKILL);
+        (void)kill(session->modem.job.pid, SIGKILL);
     }
 }
 
 void edge_ws_modem_init(edge_session *session) {
-    session->modem.worker_fd = -1;
-    ev_timer_init(&session->modem.timer, edge_ws_modem_timer, 0.0, 0.0);
-    session->modem.timer.data = session;
-    ev_io_init(&session->modem.io, edge_ws_modem_io, 0, EV_READ);
-    session->modem.io.data = session;
+    edge_job_init(&session->modem.job, session, edge_ws_modem_io, edge_ws_modem_timer);
     ev_child_init(&session->modem.child, edge_ws_modem_child, 0, 0);
     session->modem.child.data = session;
 }
 
 void edge_ws_modem_stop(edge_session *session) {
-    ev_timer_stop(edge_ws_loop(session), &session->modem.timer);
-    ev_child_stop(edge_ws_loop(session), &session->modem.child);
-    edge_process_stop_child(&session->modem.worker_pid, 0U, 25U);
-    close_modem_io(session);
+    struct ev_loop *loop = edge_ws_loop(session);
+    ev_child_stop(loop, &session->modem.child);
+    edge_process_stop_child(&session->modem.job.pid, 0U, 25U);
+    edge_job_stop_watchers(loop, &session->modem.job);
 }

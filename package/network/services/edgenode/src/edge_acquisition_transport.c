@@ -171,22 +171,48 @@ static bool receive_s7(edge_acq_stream *stream, uint8_t *frame,
     return length >= 7U && finish_frame(stream, frame, capacity, 4U, length, size);
 }
 
-static bool receive_industrial(edge_acq_stream *stream, uint8_t *frame,
-                               size_t capacity, size_t *size) {
+edge_io_result edge_acq_receive_s7(edge_acq_stream *stream, uint8_t *frame,
+                                   size_t capacity, size_t *size) {
+    if (receive_s7(stream, frame, capacity, size))
+        return EDGE_IO_OK;
+    edge_acq_link_close(stream->device->link);
+    /* Only a fully sent read may retry on a new TCP session. Guarded
+     * writes convert a closed-link timeout to OFFLINE before returning. */
+    return stream->timed_out &&
+           stream->device->endpoint->transport == iot_edge_v1_Transport_TRANSPORT_ETHERNET
+               ? EDGE_IO_NO_RESPONSE : EDGE_IO_OFFLINE;
+}
+
+static edge_io_result receive_industrial(edge_acq_stream *stream, uint8_t *frame,
+                                         size_t capacity, size_t *size, unsigned wake_limit) {
     const iot_edge_v1_DeviceConfig *config = stream->device->config;
     const size_t header = edge_industrial_header_size(config);
-    if (header == 0U || capacity < header || !edge_acq_stream_read_exact(stream, frame, 1U))
-        return false;
-    if (config->protocol == iot_edge_v1_Protocol_PROTOCOL_DLT645) {
-        for (unsigned wake = 0U; frame[0] == 0xfeU && wake < 4U; ++wake) {
-            if (!edge_acq_stream_read_exact(stream, frame, 1U))
-                return false;
-        }
+    if (header == 0U || capacity < header)
+        goto failed;
+    for (unsigned wake = 0U;; ++wake) {
+        if (!edge_acq_stream_read_exact(stream, frame, 1U))
+            goto failed;
+        if (wake == wake_limit || frame[0] != 0xfeU)
+            break;
     }
-    if (!edge_acq_stream_read_exact(stream, frame + 1U, header - 1U))
-        return false;
-    return finish_frame(stream, frame, capacity, header,
-                        edge_industrial_frame_size(config, frame, header), size);
+    if (edge_acq_stream_read_exact(stream, frame + 1U, header - 1U) &&
+        finish_frame(stream, frame, capacity, header,
+                     edge_industrial_frame_size(config, frame, header), size))
+        return EDGE_IO_OK;
+
+failed:
+    edge_acq_link_close(stream->device->link);
+    return EDGE_IO_OFFLINE;
+}
+
+edge_io_result edge_acq_receive_industrial(edge_acq_stream *stream, uint8_t *frame,
+                                           size_t capacity, size_t *size) {
+    return receive_industrial(stream, frame, capacity, size, 0U);
+}
+
+edge_io_result edge_acq_receive_dlt645(edge_acq_stream *stream, uint8_t *frame,
+                                       size_t capacity, size_t *size) {
+    return receive_industrial(stream, frame, capacity, size, 4U);
 }
 
 static bool modbus_tcp_response_matches_request(const uint8_t *request,
@@ -209,31 +235,26 @@ static void log_packet(const edge_acquisition_device *device, const char *direct
         edge_log_packet(log_source(device), direction, device_label(device), data, size);
 }
 
-static bool receive_response(edge_acq_stream *stream, const uint8_t *request, size_t request_size,
-                             uint8_t *response, size_t capacity, size_t *response_size) {
-    edge_acquisition_device *device = stream->device;
-    if (device->config->protocol == iot_edge_v1_Protocol_PROTOCOL_S7)
-        return receive_s7(stream, response, capacity, response_size);
-    if (edge_industrial_protocol(device->config->protocol))
-        return receive_industrial(stream, response, capacity, response_size);
-    if (strcmp(device->config->modbus_mode, "RTU") == 0)
-        return receive_modbus_rtu(stream, response, capacity, response_size);
+edge_io_result edge_acq_receive_modbus(edge_acq_stream *stream, uint8_t *frame,
+                                       size_t capacity, size_t *size) {
+    if (edge_acq_modbus_transport(stream->device) == EDGE_MODBUS_RTU)
+        return receive_modbus_rtu(stream, frame, capacity, size) ? EDGE_IO_OK : EDGE_IO_NO_RESPONSE;
     for (unsigned dropped = 0U; dropped < EDGE_MODBUS_TCP_MAX_DROPPED_FRAMES; ++dropped) {
-        if (!receive_modbus_tcp(stream, response, capacity, response_size))
-            return false;
-        if (modbus_tcp_response_matches_request(request, request_size, response, *response_size))
-            return true;
-        log_packet(device, "drop", response, *response_size);
+        if (!receive_modbus_tcp(stream, frame, capacity, size))
+            break;
+        if (modbus_tcp_response_matches_request(stream->request, stream->request_size, frame, *size))
+            return EDGE_IO_OK;
+        log_packet(stream->device, "drop", frame, *size);
     }
-    return false;
+    return EDGE_IO_NO_RESPONSE;
 }
 
-static const uint8_t *debug_bytes(iot_edge_v1_Protocol protocol, const uint8_t *bytes,
+static const uint8_t *debug_bytes(const edge_acquisition_device *device, const uint8_t *bytes,
                                   size_t size, uint8_t *sanitized) {
-    if (protocol != iot_edge_v1_Protocol_PROTOCOL_DLT645)
+    if (!device->exchange->redact)
         return bytes;
     memcpy(sanitized, bytes, size);
-    edge_industrial_redact(protocol, sanitized, size);
+    device->exchange->redact(device->config->protocol, sanitized, size);
     return sanitized;
 }
 
@@ -242,24 +263,23 @@ edge_io_result edge_acq_exchange(edge_acquisition_device *device,
                                  uint8_t *response, size_t capacity, size_t *response_size) {
     /* Every exchange is real progress, even during a scan longer than the watchdog window. */
     edge_acq_worker_progress(device->owner);
-    edge_acq_stream stream = {.device = device};
+    edge_acq_stream stream = {.device = device, .request = request, .request_size = request_size};
     const edge_io_result ready = edge_acq_stream_prepare(&stream);
     if (ready != EDGE_IO_OK)
         return ready;
 
-    const iot_edge_v1_Protocol protocol = device->config->protocol;
-    const bool s7 = protocol == iot_edge_v1_Protocol_PROTOCOL_S7;
-    const bool ethernet = device->endpoint->transport == iot_edge_v1_Transport_TRANSPORT_ETHERNET;
+    const edge_exchange_ops *ops = device->exchange;
     uint8_t sanitized[EDGE_INDUSTRIAL_MAX_FRAME];
-    if (protocol == iot_edge_v1_Protocol_PROTOCOL_DLT645 && request_size > sizeof(sanitized))
+    if (ops->redact && request_size > sizeof(sanitized))
         return EDGE_IO_PROTOCOL_ERROR;
-    const uint8_t *logged = debug_bytes(protocol, request, request_size, sanitized);
+    const uint8_t *logged = debug_bytes(device, request, request_size, sanitized);
     edge_acq_debug_request_begin(device, logged, request_size);
     if (!edge_acq_stream_write_all(&stream, request, request_size)) {
         edge_acq_debug_request_status(device, "failed", "socket_write_failed", true);
         if (device->command_start_check && device->command_start_expired)
             return EDGE_IO_COMMAND_START_EXPIRED;
-        if (ethernet || s7) {
+        if (device->endpoint->transport == iot_edge_v1_Transport_TRANSPORT_ETHERNET ||
+            ops->close_on_write_failure) {
             edge_acq_link_close(device->link);
             edge_copy_text(device->last_error, sizeof(device->last_error), "TCP write failed");
         }
@@ -269,16 +289,12 @@ edge_io_result edge_acq_exchange(edge_acquisition_device *device,
     log_packet(device, "tx", logged, request_size);
     edge_acq_debug_request_status(device, "waiting", "", false);
 
-    if (!receive_response(&stream, request, request_size, response, capacity, response_size)) {
-        if (s7 || edge_industrial_protocol(protocol))
-            edge_acq_link_close(device->link);
+    const edge_io_result received = ops->receive(&stream, response, capacity, response_size);
+    if (received != EDGE_IO_OK) {
         edge_acq_debug_request_status(device, "failed", "response_timeout_or_connection_closed", true);
-        /* S7 may retry a fully sent read on a new session, but never a write. */
-        if (s7 && stream.timed_out && ethernet)
-            return EDGE_IO_NO_RESPONSE;
-        return edge_acq_link_is_open(device->link) ? EDGE_IO_NO_RESPONSE : EDGE_IO_OFFLINE;
+        return received;
     }
-    logged = debug_bytes(protocol, response, *response_size, sanitized);
+    logged = debug_bytes(device, response, *response_size, sanitized);
     record_id((uint64_t)edge_realtime_ms(), device->received_packet_id);
     device->received_packet_time = edge_realtime_ms();
     edge_acq_debug_packet(device, device->received_packet_id, "RX", logged, *response_size,
@@ -315,7 +331,7 @@ static bool parse_hex16(const char *text, uint16_t *value) {
     return true;
 }
 
-static edge_io_result handshake_fins(edge_acquisition_device *device) {
+edge_io_result edge_acq_handshake_fins(edge_acquisition_device *device) {
     edge_acquisition_link *link = device->link;
     device->industrial = device->config->industrial;
     if (link->fins_ready) {
@@ -371,7 +387,7 @@ static edge_io_result s7_invalid_response(edge_acquisition_device *device, const
     return EDGE_IO_PROTOCOL_ERROR;
 }
 
-static edge_io_result handshake_s7(edge_acquisition_device *device) {
+edge_io_result edge_acq_handshake_s7(edge_acquisition_device *device) {
     uint16_t local = 0x0100U;
     uint16_t remote = 0U;
     if (strcmp(device->config->s7_connection_mode, "TSAP") == 0) {
@@ -419,15 +435,17 @@ static edge_io_result handshake_s7(edge_acquisition_device *device) {
 
 edge_io_result edge_acq_device_handshake(void *context) {
     edge_acquisition_device *device = context;
+    const edge_exchange_ops *ops = device->exchange;
+    if (!ops->handshake)
+        return EDGE_IO_OK;
     const bool standalone = !device->acquisition_active;
     if (standalone) {
         record_id((uint64_t)edge_realtime_ms(), device->acquisition_id);
         device->acquisition_active = true;
         edge_acq_debug_acquisition_state(device, "running");
     }
-    const bool fins = device->config->protocol == iot_edge_v1_Protocol_PROTOCOL_FINS;
-    const edge_io_result result = fins ? handshake_fins(device) : handshake_s7(device);
-    if (fins)
+    const edge_io_result result = ops->handshake(device);
+    if (!ops->log_handshake_stages)
         edge_acq_log_io_result(device, result, "handshake");
     if (standalone) {
         edge_acq_finish_debug_acquisition(device, result);

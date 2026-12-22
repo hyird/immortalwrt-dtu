@@ -99,7 +99,7 @@ bool edge_acq_stream_write_all(edge_acq_stream *stream, const uint8_t *data, siz
             }
         }
         observe_serial(device, "TX", data + offset, (size_t)count);
-        if (!device->debug_request && device->config->protocol != iot_edge_v1_Protocol_PROTOCOL_DLT645)
+        if (!device->debug_request && !device->exchange->redact)
             edge_acq_debug_packet(device, NULL, "TX", data + offset, (size_t)count, true, false);
         offset += (size_t)count;
     }
@@ -303,7 +303,8 @@ edge_io_result edge_acq_device_connect(void *context) {
     }
     device->link->fins_ready = false;
     ++device->link->generation;
-    if (device->config->protocol != iot_edge_v1_Protocol_PROTOCOL_S7)
+    /* Passive devices also share this connection path, without an exchange table. */
+    if (!device->exchange || !device->exchange->log_handshake_stages)
         edge_acq_log_io_result(device, EDGE_IO_OK, "connect");
     return EDGE_IO_OK;
 }
@@ -311,9 +312,8 @@ edge_io_result edge_acq_device_connect(void *context) {
 void edge_acq_device_disconnect(void *context) {
     edge_acquisition_device *device = context;
     edge_acq_link_close(device->link);
-    device->s7_pdu_length = 0U;
-    device->s7_handshake_logged = false;
-    device->industrial = device->config->industrial;
+    if (device->exchange && device->exchange->reset)
+        device->exchange->reset(device);
 }
 
 static bool tcp_socket_is_broken(int fd) {

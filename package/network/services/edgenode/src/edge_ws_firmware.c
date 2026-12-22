@@ -9,20 +9,20 @@
 #include <stdio.h>
 #include <string.h>
 
-static const char *firmware_state_name(iot_edge_v1_FirmwareUpdateState state) {
+static edge_task_state firmware_task_state(iot_edge_v1_FirmwareUpdateState state) {
     switch (state) {
     case iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_ACCEPTED:
-        return "accepted";
+        return EDGE_TASK_ACCEPTED;
     case iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_DOWNLOADING:
-        return "receiving";
+        return EDGE_TASK_RECEIVING;
     case iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_VERIFYING:
-        return "verifying";
+        return EDGE_TASK_VERIFYING;
     case iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FLASHING:
-        return "flashing";
+        return EDGE_TASK_FLASHING;
     case iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED:
-        return "failed";
+        return EDGE_TASK_FAILED;
     default:
-        return "unknown";
+        return EDGE_TASK_UNKNOWN;
     }
 }
 
@@ -37,9 +37,7 @@ static bool send_firmware_result(edge_session *session, const uint8_t request_id
                              EDGE_LOCAL_FAULT_FIRMWARE, 2U);
         return false;
     }
-    edge_protocol_set_bytes(&output->payload.firmware_update_result.request_id,
-                            sizeof(output->payload.firmware_update_result.request_id.bytes),
-                            request_id, 16U);
+    edge_protocol_set_id(&output->payload.firmware_update_result.request_id, request_id);
     output->payload.firmware_update_result.state = state;
     edge_copy_text(output->payload.firmware_update_result.message,
               sizeof(output->payload.firmware_update_result.message), message);
@@ -71,10 +69,10 @@ static bool send_firmware_chunk_request(edge_session *session, bool force) {
 }
 
 static void start_firmware_timer(edge_session *session) {
-    session->firmware_operation_active = true;
-    ev_timer_stop(edge_ws_loop(session), &session->firmware_timer);
-    ev_timer_set(&session->firmware_timer, 0.25, 0.5);
-    ev_timer_start(edge_ws_loop(session), &session->firmware_timer);
+    session->firmware.operation_active = true;
+    ev_timer_stop(edge_ws_loop(session), &session->firmware.timer);
+    ev_timer_set(&session->firmware.timer, 0.25, 0.5);
+    ev_timer_start(edge_ws_loop(session), &session->firmware.timer);
 }
 
 void edge_ws_handle_firmware_update(edge_session *session,
@@ -98,20 +96,20 @@ void edge_ws_handle_firmware_update(edge_session *session,
     snprintf(summary, sizeof(summary), "bytes=%" PRIu64 " %.120s",
              total_bytes, accepted ? "transport=ws" : message);
     edge_ws_log_uuid_task(session, "firmware-update", request_id,
-                          accepted ? "accepted" : "rejected", summary);
+                          accepted ? EDGE_TASK_ACCEPTED : EDGE_TASK_REJECTED, summary);
     if (accepted) {
-        memcpy(session->firmware_request_id, request_id,
-               sizeof(session->firmware_request_id));
-        session->firmware_total_bytes = total_bytes;
+        memcpy(session->firmware.request_id, request_id,
+               sizeof(session->firmware.request_id));
+        session->firmware.total_bytes = total_bytes;
         start_firmware_timer(session);
         (void)send_firmware_chunk_request(session, true);
     }
 }
 
 static void flush_firmware_traffic(edge_session *session) {
-    if (session->firmware_traffic_reports_left && edge_ws_send_status_report(session))
+    if (session->firmware.traffic_reports_left && edge_ws_send_status_report(session))
         return;
-    session->firmware_traffic_reports_left = 0U;
+    session->firmware.traffic_reports_left = 0U;
     edge_firmware_mark_traffic_flushed();
 }
 
@@ -124,14 +122,14 @@ void edge_ws_handle_firmware_chunk(edge_session *session,
         (void)send_firmware_chunk_request(session, result == EDGE_FIRMWARE_CHUNK_NEXT);
     if (result == EDGE_FIRMWARE_CHUNK_COMPLETE) {
         /* ACK any outstanding sample first, then report the transfer's final bytes. */
-        session->firmware_traffic_reports_left = 2U;
+        session->firmware.traffic_reports_left = 2U;
         flush_firmware_traffic(session);
     }
 }
 
 void edge_ws_firmware_traffic_ack(edge_session *session) {
-    if (session->firmware_traffic_reports_left) {
-        --session->firmware_traffic_reports_left;
+    if (session->firmware.traffic_reports_left) {
+        --session->firmware.traffic_reports_left;
         flush_firmware_traffic(session);
     }
 }
@@ -141,34 +139,34 @@ static void firmware_timer(struct ev_loop *loop, struct ev_timer *timer, int eve
     (void)events;
     edge_session *session = timer->data;
     const bool receiving = edge_firmware_receiving(session->platform.config->id);
-    if (!session->enrolled)
+    if (!session->identity.enrolled)
         return;
     if (receiving)
         (void)send_firmware_chunk_request(session, false);
     iot_edge_v1_FirmwareUpdateResult result = iot_edge_v1_FirmwareUpdateResult_init_zero;
     if (!edge_firmware_read_status(session->platform.config->id, &result)) {
-        if (session->firmware_operation_active && !edge_firmware_active()) {
+        if (session->firmware.operation_active && !edge_firmware_active()) {
             if (!send_firmware_result(
-                    session, session->firmware_request_id,
+                    session, session->firmware.request_id,
                     iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED,
                     "firmware worker exited unexpectedly", 0U,
-                    session->firmware_total_bytes, 0U))
+                    session->firmware.total_bytes, 0U))
                 return;
             edge_ws_log_uuid_task(session, "firmware-update",
-                                  session->firmware_request_id, "failed",
+                                  session->firmware.request_id, EDGE_TASK_FAILED,
                                   "firmware worker exited unexpectedly");
-            session->firmware_operation_active = false;
-            ev_timer_stop(edge_ws_loop(session), &session->firmware_timer);
+            session->firmware.operation_active = false;
+            ev_timer_stop(edge_ws_loop(session), &session->firmware.timer);
         }
         return;
     }
     uint8_t request_id[16] = {0};
     if (result.request_id.size == 16U)
         memcpy(request_id, result.request_id.bytes, sizeof(request_id));
-    memcpy(session->firmware_request_id, request_id,
-           sizeof(session->firmware_request_id));
-    session->firmware_total_bytes = result.total_bytes;
-    session->firmware_operation_active = true;
+    memcpy(session->firmware.request_id, request_id,
+           sizeof(session->firmware.request_id));
+    session->firmware.total_bytes = result.total_bytes;
+    session->firmware.operation_active = true;
     const iot_edge_v1_FirmwareUpdateState state = result.state;
     const char *message = result.message;
     if (!send_firmware_result(session, request_id, state, message,
@@ -181,16 +179,16 @@ static void firmware_timer(struct ev_loop *loop, struct ev_timer *timer, int eve
              " message=%.80s", result.progress_percent, result.downloaded_bytes,
              result.total_bytes, message);
     edge_ws_log_uuid_task(session, "firmware-update", request_id,
-                          firmware_state_name(state), summary);
+                          firmware_task_state(state), summary);
     if (state == iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED) {
-        session->firmware_operation_active = false;
-        ev_timer_stop(edge_ws_loop(session), &session->firmware_timer);
+        session->firmware.operation_active = false;
+        ev_timer_stop(edge_ws_loop(session), &session->firmware.timer);
     }
 }
 
 void edge_ws_firmware_init(edge_session *session) {
-    ev_timer_init(&session->firmware_timer, firmware_timer, 0., 0.);
-    session->firmware_timer.data = session;
+    ev_timer_init(&session->firmware.timer, firmware_timer, 0., 0.);
+    session->firmware.timer.data = session;
 }
 
 void edge_ws_firmware_resume(edge_session *session) {

@@ -17,15 +17,15 @@ static void check_report(edge_session *session, uint64_t epoch) {
     assert(edge_protocol_decode(packet->bytes, packet->size, &incoming, NULL));
     assert(incoming.which_payload == iot_edge_v1_Envelope_heartbeat_tag);
     assert(incoming.session_epoch == epoch && incoming.node_id.size == 16U);
-    assert(!memcmp(incoming.node_id.bytes, session->node_id, 16U));
+    assert(!memcmp(incoming.node_id.bytes, session->identity.node_id, 16U));
     const iot_edge_v1_Heartbeat *report = &incoming.payload.heartbeat;
     assert(report->has_nonce && report->nonce != 0U);
-    assert(session->command_clock.pending && session->command_clock.pending_nonce == report->nonce);
+    assert(session->heartbeat.clock.pending && session->heartbeat.clock.pending_nonce == report->nonce);
     assert(report->has_tcp_traffic && report->tcp_traffic.upload_bytes == 37U);
     assert(report->has_vpn_traffic && report->vpn_traffic.download_bytes == 19U);
     assert(report->tcp_traffic.sample_id == 1U && report->vpn_traffic.sample_id == 1U);
-    assert(report->active_config_version == 42U && session->last_report_ms != 0U);
-    assert(ev_timer_remaining(session->app->loop, &session->status_report_timer) == 900.0);
+    assert(report->active_config_version == 42U && session->heartbeat.last_report_ms != 0U);
+    assert(ev_timer_remaining(session->app->loop, &session->heartbeat.timer) == 900.0);
     edge_protocol_release(&incoming);
     free(packet);
     bridge->queue = (edge_ws_queue){0};
@@ -51,37 +51,37 @@ int main(void) {
                              .limit = EDGE_WS_IPC_MESSAGE_LIMIT};
     session->transport.worker = &bridge;
     edge_ws_start_status_reports(session, 300U, false);
-    assert(!bridge.queue.head && ev_timer_remaining(app->loop, &session->status_report_timer) == 300.0);
+    assert(!bridge.queue.head && ev_timer_remaining(app->loop, &session->heartbeat.timer) == 300.0);
 
-    session->enrolled = true;
-    session->node_id[0] = 2U;
-    session->session_epoch = 7U;
+    session->identity.enrolled = true;
+    session->identity.node_id[0] = 2U;
+    session->identity.epoch = 7U;
     edge_ws_queue_capability_report(session, true);
     edge_ws_start_status_reports(session, 900U, true);
     edge_ws_report_transport_writable(session);
     check_report(session, 7U);
-    assert(session->capability_state == EDGE_CAPABILITY_PENDING &&
-           session->capability_force && ev_is_active(&app->capability_timer));
+    assert(session->reporting.state == EDGE_CAPABILITY_PENDING &&
+           session->reporting.force && ev_is_active(&app->capabilities.timer));
 
     /* Reconnect with an unacknowledged sample and all worker credit in use. */
-    session->session_epoch = 8U;
-    session->last_report_ms = 0U;
-    edge_command_clock_reset(&session->command_clock);
-    assert(edge_command_clock_accept_hello(&session->command_clock, 1700000000000LL, 1U, 2U));
+    session->identity.epoch = 8U;
+    session->heartbeat.last_report_ms = 0U;
+    edge_command_clock_reset(&session->heartbeat.clock);
+    assert(edge_command_clock_accept_hello(&session->heartbeat.clock, 1700000000000LL, 1U, 2U));
     bridge.queue.bytes = EDGE_WS_QUEUE_LIMIT;
     edge_ws_start_status_reports(session, 900U, true);
-    assert(!bridge.queue.head && session->last_report_ms == 0U);
-    assert(session->command_clock.valid && !session->command_clock.pending);
-    assert(ev_is_active(&session->status_report_timer));
+    assert(!bridge.queue.head && session->heartbeat.last_report_ms == 0U);
+    assert(session->heartbeat.clock.valid && !session->heartbeat.clock.pending);
+    assert(ev_is_active(&session->heartbeat.timer));
     /* Move the fallback deadline close to expiry before returning credit. */
-    ev_timer_stop(app->loop, &session->status_report_timer);
-    ev_timer_set(&session->status_report_timer, 1.0, 900.0);
-    ev_timer_start(app->loop, &session->status_report_timer);
+    ev_timer_stop(app->loop, &session->heartbeat.timer);
+    ev_timer_set(&session->heartbeat.timer, 1.0, 900.0);
+    ev_timer_start(app->loop, &session->heartbeat.timer);
     bridge.queue.bytes = 0U;
     edge_ws_report_transport_writable(session);
     edge_ws_report_transport_writable(session);
     check_report(session, 8U);
-    assert(session->command_clock.valid);
+    assert(session->heartbeat.clock.valid);
     ev_loop_destroy(app->loop);
     free(app);
 }

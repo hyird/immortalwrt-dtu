@@ -27,6 +27,14 @@ void edge_process_report_progress(void) {
         (void)rename(EDGE_LOOP_HEALTH_TMP_PATH, EDGE_LOOP_HEALTH_PATH);
 }
 
+static bool reap_child(pid_t child, int *status) {
+    pid_t waited;
+    do {
+        waited = waitpid(child, status, 0);
+    } while (waited < 0 && errno == EINTR);
+    return waited == child;
+}
+
 int edge_process_run_timeout(const char *const argv[], int stdin_fd, int stdout_fd,
                              unsigned timeout_ms) {
     if (argv == NULL || argv[0] == NULL)
@@ -65,8 +73,7 @@ int edge_process_run_timeout(const char *const argv[], int stdin_fd, int stdout_
         while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {
         }
     }
-    (void)kill(-child, SIGTERM);
-    (void)kill(child, SIGTERM);
+    edge_process_kill_group(child, SIGTERM);
     const uint64_t kill_deadline = edge_monotonic_ms() + 1000U;
     while (edge_monotonic_ms() < kill_deadline) {
         const pid_t waited = waitpid(child, &status, WNOHANG);
@@ -76,10 +83,8 @@ int edge_process_run_timeout(const char *const argv[], int stdin_fd, int stdout_
         while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {
         }
     }
-    (void)kill(-child, SIGKILL);
-    (void)kill(child, SIGKILL);
-    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
-    }
+    edge_process_kill_group(child, SIGKILL);
+    (void)reap_child(child, NULL);
     return -1;
 }
 
@@ -102,11 +107,7 @@ int edge_process_detach(void) {
         return 0;
     }
     int status = 0;
-    pid_t waited;
-    do {
-        waited = waitpid(intermediate, &status, 0);
-    } while (waited < 0 && errno == EINTR);
-    return waited == intermediate && WIFEXITED(status) && WEXITSTATUS(status) == 0
+    return reap_child(intermediate, &status) && WIFEXITED(status) && WEXITSTATUS(status) == 0
                ? 1
                : -1;
 }
@@ -191,7 +192,7 @@ void edge_process_stop_child(pid_t *pid, unsigned drain_ms, unsigned term_ms) {
             return;
     }
     (void)kill(*pid, SIGKILL);
-    while (waitpid(*pid, NULL, 0) < 0 && errno == EINTR) {}
+    (void)reap_child(*pid, NULL);
     *pid = 0;
 }
 

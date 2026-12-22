@@ -4,7 +4,7 @@
 #include "edge_acquisition.h"
 
 /* Acquisition bridge and per-platform outbox */
-edge_acquisition *edge_ws_create_acquisition(edge_app *app);
+extern const edge_acquisition_callbacks edge_ws_acquisition_callbacks;
 void edge_ws_close_serial_debug(edge_session *session, const char *reason);
 void edge_ws_send_outbox_window(edge_session *session);
 void edge_ws_handle_device_command(edge_session *session, const iot_edge_v1_CommandRequest *request);

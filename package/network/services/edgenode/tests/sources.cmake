@@ -27,6 +27,15 @@ if(NOT sources STREQUAL EDGENODE_SRCS)
     message(FATAL_ERROR "sources.mk must include each src/*.c exactly once")
 endif()
 
+# The wire adapter uses application ports, not the daemon's private layout.
+foreach(source IN LISTS EDGENODE_WS_SRCS)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source}")
+    file(STRINGS "${source}" forbidden REGEX "^[ \t]*#[ \t]*include[ \t]+[\"<]edge_app_internal[.]h")
+    if(forbidden)
+        message(FATAL_ERROR "${source}: use application services, not edge_app_internal.h")
+    endif()
+endforeach()
+
 # Core services must not acquire a dependency on the daemon or its WS adapter.
 file(GLOB headers CONFIGURE_DEPENDS "${EDGENODE_ROOT}/src/*.h")
 foreach(source IN LISTS sources headers)

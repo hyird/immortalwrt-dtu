@@ -2,6 +2,7 @@
 
 #include "edge_acquisition.h"
 #include "edge_protocol.h"
+#include "edge_device_runtime.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -31,6 +32,7 @@ typedef enum {
     EDGE_ACQUISITION_EVENT_COMMAND_RESULT = 2,
     EDGE_ACQUISITION_EVENT_STATUS = 3,
     EDGE_ACQUISITION_CONTROL_COMMAND = 4,
+    EDGE_ACQUISITION_CONTROL_WRITE = 25,
     EDGE_ACQUISITION_CONTROL_STOP = 5,
     EDGE_ACQUISITION_EVENT_SL651 = 6,
     EDGE_ACQUISITION_CONTROL_SL651_COMMIT = 7,
@@ -53,6 +55,7 @@ struct edge_acquisition_message {
         iot_edge_v1_CommandResult command_result;
         iot_edge_v1_DeviceStatusReport status;
         iot_edge_v1_CommandRequest command_request;
+        edge_write_command write;
         iot_edge_v1_SerialDebugRequest serial_request;
         iot_edge_v1_SerialDebugEvent serial_event;
         iot_edge_v1_DtuStatus dtu_status;

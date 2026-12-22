@@ -1,4 +1,5 @@
 #include "edge_device_runtime.h"
+#include "edge_driver_registry.h"
 
 #include <string.h>
 
@@ -213,8 +214,8 @@ bool edge_command_clock_deadline(const edge_command_clock *clock,
 }
 
 static uint64_t runtime_now(const edge_device_runtime *runtime, uint64_t fallback) {
-    return runtime->driver.monotonic_ms != NULL
-               ? runtime->driver.monotonic_ms(runtime->driver_context)
+    return runtime->driver->monotonic_ms != NULL
+               ? runtime->driver->monotonic_ms(runtime->driver_context)
                : fallback;
 }
 
@@ -249,8 +250,8 @@ static void configure_fast_reporting(edge_device_runtime *runtime,
 }
 
 static void close_connection(edge_device_runtime *runtime) {
-    if ((runtime->connected || runtime->handshaken) && runtime->driver.disconnect != NULL)
-        runtime->driver.disconnect(runtime->driver_context);
+    if ((runtime->connected || runtime->handshaken) && runtime->driver->disconnect != NULL)
+        runtime->driver->disconnect(runtime->driver_context);
     runtime->connected = false;
     runtime->handshaken = false;
 }
@@ -264,16 +265,24 @@ bool edge_device_runtime_init(edge_device_runtime *runtime,
                               uint64_t now_ms,
                               const edge_device_driver *driver,
                               void *driver_context) {
+    unsigned capabilities;
+    switch (protocol) {
+#define POLICY(id, name, log, point, model, exchange, caps) \
+    case EDGE_DEVICE_##id: capabilities = EDGE_MODEL_##model | (caps); break;
+        EDGE_PROTOCOLS(POLICY)
+#undef POLICY
+    default: return false;
+    }
     if (runtime == NULL || platform_id == NULL || device_id == NULL || driver == NULL ||
         driver->connect == NULL || driver->read == NULL || driver->report == NULL ||
         driver->command_complete == NULL || report_interval_sec == 0U ||
-        (protocol < EDGE_DEVICE_MODBUS || protocol > EDGE_DEVICE_DLT645) ||
+        !(capabilities & EDGE_CAP_POLL) ||
         (io_interval_ms != 0U && (io_interval_ms < 1000U || io_interval_ms > 3600000U)) ||
-        ((protocol == EDGE_DEVICE_S7 || protocol == EDGE_DEVICE_FINS) && driver->handshake == NULL))
+        ((capabilities & EDGE_CAP_HANDSHAKE) && driver->handshake == NULL))
         return false;
 
     memset(runtime, 0, sizeof(*runtime));
-    runtime->protocol = protocol;
+    runtime->capabilities = capabilities;
     memcpy(runtime->platform_id, platform_id, 16U);
     memcpy(runtime->device_id, device_id, 16U);
     runtime->report_interval_sec = report_interval_sec;
@@ -282,7 +291,7 @@ bool edge_device_runtime_init(edge_device_runtime *runtime,
     runtime->next_io_at_ms = now_ms;
     runtime->next_report_at_ms = deadline_after_seconds(now_ms, report_interval_sec);
     runtime->initial_report_pending = true;
-    runtime->driver = *driver;
+    runtime->driver = driver;
     runtime->driver_context = driver_context;
     return true;
 }
@@ -337,15 +346,15 @@ bool edge_device_runtime_enqueue_write(edge_device_runtime *runtime,
 
 static edge_io_result ensure_ready(edge_device_runtime *runtime) {
     if (!runtime->connected) {
-        const edge_io_result connected = runtime->driver.connect(runtime->driver_context);
+        const edge_io_result connected = runtime->driver->connect(runtime->driver_context);
         if (connected != EDGE_IO_OK)
             return connected;
         runtime->connected = true;
     }
-    if ((runtime->protocol == EDGE_DEVICE_S7 || runtime->protocol == EDGE_DEVICE_FINS) && !runtime->handshaken) {
-        const edge_io_result handshaken = runtime->driver.handshake(runtime->driver_context);
+    if ((runtime->capabilities & EDGE_CAP_HANDSHAKE) && !runtime->handshaken) {
+        const edge_io_result handshaken = runtime->driver->handshake(runtime->driver_context);
         if (handshaken != EDGE_IO_OK) {
-            if (runtime->protocol == EDGE_DEVICE_S7 && handshaken != EDGE_IO_DEFERRED)
+            if ((runtime->capabilities & EDGE_CAP_RETRY_READ) && handshaken != EDGE_IO_DEFERRED)
                 close_connection(runtime);
             return handshaken;
         }
@@ -357,7 +366,7 @@ static edge_io_result ensure_ready(edge_device_runtime *runtime) {
 static void complete_write(edge_device_runtime *runtime, edge_command_result result,
                            const edge_device_sample *actual) {
     const edge_write_command *command = &runtime->writes[runtime->write_head];
-    runtime->driver.command_complete(runtime->driver_context, runtime->platform_id,
+    runtime->driver->command_complete(runtime->driver_context, runtime->platform_id,
                                      runtime->device_id, command->command_id, result, actual);
     runtime->write_head = (uint8_t)((runtime->write_head + 1U) % EDGE_DEVICE_WRITE_QUEUE);
     --runtime->write_count;
@@ -377,7 +386,7 @@ static void handle_no_response(edge_device_runtime *runtime) {
      * timeout: some gateways send a banner or delayed response on the same
      * TCP stream and must not be forced through a reconnect loop.
      */
-    if (runtime->protocol != EDGE_DEVICE_MODBUS)
+    if (!(runtime->capabilities & EDGE_CAP_KEEP_TIMEOUT))
         close_connection(runtime);
 }
 
@@ -399,7 +408,7 @@ static bool reject_expired_write(edge_device_runtime *runtime, uint64_t now_ms) 
     if (runtime->write_count == 0U || runtime->write_readback_pending)
         return false;
     const edge_write_command *command = &runtime->writes[runtime->write_head];
-    const bool start_is_future = runtime->driver.monotonic_ms == NULL
+    const bool start_is_future = runtime->driver->monotonic_ms == NULL
         ? now_ms < command->start_before_monotonic_ms
         : now_ms != 0U && now_ms < command->start_before_monotonic_ms;
     const bool mapping_is_future = command->mapping_valid_until_monotonic_ms == 0U ||
@@ -466,8 +475,8 @@ edge_io_result edge_device_runtime_tick(edge_device_runtime *runtime, uint64_t s
                 runtime->write_ack_received = false;
             }
             if (result == EDGE_IO_OK)
-                result = runtime->driver.write_readback != NULL
-                    ? runtime->driver.write_readback(runtime->driver_context, command, &actual)
+                result = runtime->driver->write_readback != NULL
+                    ? runtime->driver->write_readback(runtime->driver_context, command, &actual)
                     : EDGE_IO_PROTOCOL_ERROR;
             if (result == EDGE_IO_DEFERRED) {
                 /* Acknowledged writes continue with readback only. Unsent
@@ -495,9 +504,9 @@ edge_io_result edge_device_runtime_tick(edge_device_runtime *runtime, uint64_t s
 
         if (result == EDGE_IO_OK && !command_cycle && io_due) {
             edge_device_sample sample = {0};
-            result = runtime->driver.read(runtime->driver_context, &sample);
+            result = runtime->driver->read(runtime->driver_context, &sample);
             if ((result == EDGE_IO_NO_RESPONSE || result == EDGE_IO_PROTOCOL_ERROR) &&
-                runtime->protocol == EDGE_DEVICE_S7) {
+                (runtime->capabilities & EDGE_CAP_RETRY_READ)) {
                 /* A timed-out or invalid S7 response poisons the negotiated session.
                  * Retry the read once on fresh TCP/COTP/S7 handshakes; never replay
                  * a write, and bound recovery so other devices can still run. */
@@ -505,7 +514,7 @@ edge_io_result edge_device_runtime_tick(edge_device_runtime *runtime, uint64_t s
                 result = ensure_ready(runtime);
                 if (result == EDGE_IO_OK) {
                     memset(&sample, 0, sizeof(sample));
-                    result = runtime->driver.read(runtime->driver_context, &sample);
+                    result = runtime->driver->read(runtime->driver_context, &sample);
                 } else if (result != EDGE_IO_DEFERRED) {
                     close_connection(runtime);
                 }
@@ -527,7 +536,7 @@ edge_io_result edge_device_runtime_tick(edge_device_runtime *runtime, uint64_t s
             handle_no_response(runtime);
         } else if (result == EDGE_IO_OFFLINE) {
             handle_offline(runtime);
-        } else if (result == EDGE_IO_PROTOCOL_ERROR && runtime->protocol == EDGE_DEVICE_S7) {
+        } else if (result == EDGE_IO_PROTOCOL_ERROR && (runtime->capabilities & EDGE_CAP_RETRY_READ)) {
             close_connection(runtime);
         }
 
@@ -535,7 +544,7 @@ edge_io_result edge_device_runtime_tick(edge_device_runtime *runtime, uint64_t s
     }
 
     if (report_due && sampled_this_cycle &&
-        runtime->driver.report(runtime->driver_context, runtime->platform_id,
+        runtime->driver->report(runtime->driver_context, runtime->platform_id,
                                runtime->device_id, &runtime->latest)) {
         const uint64_t reported_at_ms = runtime_now(runtime, schedule_ms);
         if (initial_report_due || (regular_report_due && !fast_window_active)) {

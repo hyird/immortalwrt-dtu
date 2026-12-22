@@ -2,6 +2,7 @@
 EDGENODE_APP_SRCS := \
 	main.c \
 	edge_app.c \
+	edge_app_services.c \
 	edge_app_acquisition.c \
 	edge_platform.c \
 	edge_gateway.c
@@ -32,6 +33,7 @@ EDGENODE_STORAGE_SRCS := \
 
 EDGENODE_MODEL_SRCS := \
 	edge_protocol_catalog.c \
+	edge_point.c \
 	edge_industrial.c \
 	edge_runtime_config.c \
 	edge_derived.c
@@ -78,6 +80,7 @@ EDGENODE_WS_SRCS := \
 EDGENODE_ACQ_SRCS := \
 	edge_dtu.c \
 	edge_acquisition.c \
+	edge_driver.c \
 	edge_acquisition_ipc.c \
 	edge_acquisition_scheduler.c \
 	edge_acquisition_config.c \

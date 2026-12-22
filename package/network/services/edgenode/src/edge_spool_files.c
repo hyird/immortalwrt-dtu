@@ -1,4 +1,5 @@
 #include "edge_spool_files.h"
+#include "edge_file.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -32,11 +33,8 @@ bool spool_sync_directory(const char *path) {
 }
 
 bool spool_file_open(spool_file *file, const char *directory, const char *name) {
-    if (!spool_path(file->path, sizeof(file->path), directory, name))
-        return false;
-    const int n = snprintf(file->temporary, sizeof(file->temporary), "%s.tmp.%ld",
-                           file->path, (long)getpid());
-    if (n <= 0 || (size_t)n >= sizeof(file->temporary))
+    if (!spool_path(file->path, sizeof(file->path), directory, name) ||
+        !edge_file_pid_path(file->temporary, sizeof(file->temporary), file->path))
         return false;
     file->directory = directory;
     file->fd = open(file->temporary, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
@@ -44,23 +42,13 @@ bool spool_file_open(spool_file *file, const char *directory, const char *name) 
 }
 
 bool spool_file_write(spool_file *file, const uint8_t *data, size_t size) {
-    while (size != 0U) {
-        const ssize_t count = write(file->fd, data, size);
-        if (count < 0 && errno == EINTR)
-            continue;
-        if (count <= 0)
-            return false;
-        data += count;
-        size -= (size_t)count;
-    }
-    return true;
+    return edge_write_all(file->fd, data, size);
 }
 
 bool spool_file_seal(spool_file *file) {
-    const bool synced = fsync(file->fd) == 0;
-    const bool closed = close(file->fd) == 0;
+    const bool sealed = edge_file_seal(file->fd, true);
     file->fd = -1;
-    return synced && closed;
+    return sealed;
 }
 
 void spool_file_discard(spool_file *file) {
@@ -82,10 +70,9 @@ bool spool_file_publish(const spool_file *file) {
         }
         replacing = true;
     }
-    if (rename(file->temporary, file->path) != 0) {
+    if (!edge_file_publish(file->path, file->temporary, true)) {
         if (replacing)
             unlink(previous);
-        unlink(file->temporary);
         return false;
     }
     if (!spool_sync_directory(file->directory)) {

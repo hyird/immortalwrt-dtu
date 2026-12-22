@@ -19,6 +19,8 @@ typedef enum {
     EDGE_DEVICE_MC = 3,
     EDGE_DEVICE_FINS = 4,
     EDGE_DEVICE_DLT645 = 5,
+    EDGE_DEVICE_SL651,
+    EDGE_DEVICE_EXTERNAL_IO,
 } edge_device_protocol;
 
 typedef enum {
@@ -117,7 +119,7 @@ typedef struct {
 } edge_device_driver;
 
 typedef struct {
-    edge_device_protocol protocol;
+    unsigned capabilities;
     uint8_t platform_id[16];
     uint8_t device_id[16];
     uint32_t report_interval_sec;
@@ -130,7 +132,6 @@ typedef struct {
     uint32_t fast_report_interval_sec;
     bool connected;
     bool handshaken;
-    bool s7_tcp_client;
     bool debug_read;
     bool silent_background_read;
     bool initial_report_pending;
@@ -146,7 +147,7 @@ typedef struct {
     bool southbound_write_started;
     bool write_ack_received;
     bool write_readback_pending;
-    edge_device_driver driver;
+    const edge_device_driver *driver; /* Borrowed for the lifetime of the runtime. */
     void *driver_context;
 } edge_device_runtime;
 

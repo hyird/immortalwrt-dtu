@@ -6,6 +6,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "edge_file.h"
 #include "edge_log_store.h"
 #include "edge_paths.h"
 #include "edge_util.h"
@@ -64,13 +65,9 @@ bool edge_log_set_level(const char *level) {
   FILE *output = fopen(EDGE_LOG_LEVEL_TEMP, "w");
   if (output == NULL)
     return false;
-  bool saved = fprintf(output, "%s %" PRId64 "\n", level, deadline) > 0;
-  if (fclose(output) != 0)
-    saved = false;
-  if (!saved || rename(EDGE_LOG_LEVEL_TEMP, EDGE_LOG_LEVEL_PATH) != 0) {
-    (void)unlink(EDGE_LOG_LEVEL_TEMP);
+  const bool written = fprintf(output, "%s %" PRId64 "\n", level, deadline) > 0;
+  if (!edge_file_finish_stream(EDGE_LOG_LEVEL_PATH, EDGE_LOG_LEVEL_TEMP, output, written, false))
     return false;
-  }
   set_lease(level, rank, deadline);
   lease.refresh_ms = now + 1000;
   lease.ready = true;

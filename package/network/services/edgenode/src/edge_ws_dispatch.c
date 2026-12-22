@@ -10,8 +10,34 @@
 
 static bool valid_origin(const edge_session *session, const iot_edge_v1_Envelope *envelope) {
     return edge_protocol_same_id(&envelope->platform_id, session->platform.config->id) &&
-           (!session->enrolled || (edge_protocol_same_id(&envelope->node_id, session->node_id) &&
-                                   envelope->session_epoch == session->session_epoch));
+           (!session->identity.enrolled || (edge_protocol_same_id(&envelope->node_id, session->identity.node_id) &&
+                                   envelope->session_epoch == session->identity.epoch));
+}
+
+/* Origin has already been checked. Pending connections still exchange
+ * heartbeats and legacy read-only gateway requests, never delivery ACKs. */
+bool edge_ws_admit(const edge_session *session, const iot_edge_v1_Envelope *envelope) {
+    switch (envelope->which_payload) {
+    case iot_edge_v1_Envelope_hello_ack_tag:
+    case iot_edge_v1_Envelope_enrollment_pending_tag:
+    case iot_edge_v1_Envelope_enrollment_rejected_tag:
+    case iot_edge_v1_Envelope_heartbeat_ack_tag:
+    case iot_edge_v1_Envelope_ping_tag:
+    case iot_edge_v1_Envelope_pong_tag:
+        return true;
+    case iot_edge_v1_Envelope_modbus_gateway_request_tag:
+        return session->identity.enrolled || (!envelope->payload.modbus_gateway_request.has_settings &&
+                                     !envelope->payload.modbus_gateway_request.has_order);
+    case iot_edge_v1_Envelope_modem_control_request_tag:
+        return session->identity.enrolled && session->platform.config->bootstrap;
+    case iot_edge_v1_Envelope_terminal_data_tag:
+    case iot_edge_v1_Envelope_terminal_data_ack_tag:
+    case iot_edge_v1_Envelope_terminal_resize_tag:
+    case iot_edge_v1_Envelope_terminal_close_tag:
+        return session->identity.enrolled && session->terminal.open;
+    default:
+        return session->identity.enrolled;
+    }
 }
 
 static void send_pong(edge_session *session, const iot_edge_v1_Envelope *input) {
@@ -29,7 +55,9 @@ static void dispatch_platform_message(edge_session *session,
         edge_ws_transport_close(&session->transport, 1002, "unexpected telemetry");
         return;
     }
-    session->last_inbound_ms = edge_monotonic_ms();
+    session->heartbeat.last_inbound_ms = edge_monotonic_ms();
+    if (!edge_ws_admit(session, envelope))
+        return;
 
     switch (envelope->which_payload) {
     case iot_edge_v1_Envelope_hello_ack_tag:
@@ -41,8 +69,7 @@ static void dispatch_platform_message(edge_session *session,
     case iot_edge_v1_Envelope_config_begin_tag:
     case iot_edge_v1_Envelope_config_item_tag:
     case iot_edge_v1_Envelope_config_commit_tag:
-        if (session->enrolled)
-            edge_ws_handle_config(session, envelope);
+        edge_ws_handle_config(session, envelope);
         break;
     case iot_edge_v1_Envelope_telemetry_ack_tag:
     case iot_edge_v1_Envelope_raw_packet_ack_tag:
@@ -50,8 +77,7 @@ static void dispatch_platform_message(edge_session *session,
         edge_ws_handle_outbox_ack(session, envelope);
         break;
     case iot_edge_v1_Envelope_command_request_tag:
-        if (session->enrolled)
-            edge_ws_handle_device_command(session, &envelope->payload.command_request);
+        edge_ws_handle_device_command(session, &envelope->payload.command_request);
         break;
     case iot_edge_v1_Envelope_ping_tag:
         send_pong(session, envelope);
@@ -60,42 +86,34 @@ static void dispatch_platform_message(edge_session *session,
         edge_ws_network_pong(session, envelope->payload.pong.nonce);
         break;
     case iot_edge_v1_Envelope_network_config_request_tag:
-        if (session->enrolled)
-            edge_ws_handle_network_config(session, &envelope->payload.network_config_request);
+        edge_ws_handle_network_config(session, &envelope->payload.network_config_request);
         break;
     case iot_edge_v1_Envelope_vpn_config_request_tag:
-        if (session->enrolled)
-            edge_ws_handle_vpn_config(session, &envelope->payload.vpn_config_request);
+        edge_ws_handle_vpn_config(session, &envelope->payload.vpn_config_request);
         break;
     case iot_edge_v1_Envelope_firmware_update_request_tag:
-        if (session->enrolled)
-            edge_ws_handle_firmware_update(session, &envelope->payload.firmware_update_request);
+        edge_ws_handle_firmware_update(session, &envelope->payload.firmware_update_request);
         break;
     case iot_edge_v1_Envelope_firmware_chunk_tag:
-        if (session->enrolled)
-            edge_ws_handle_firmware_chunk(session, &envelope->payload.firmware_chunk);
+        edge_ws_handle_firmware_chunk(session, &envelope->payload.firmware_chunk);
         break;
     case iot_edge_v1_Envelope_modem_control_request_tag:
-        if (session->enrolled && session->platform.config->bootstrap)
-            edge_ws_handle_modem_control(session, &envelope->payload.modem_control_request);
+        edge_ws_handle_modem_control(session, &envelope->payload.modem_control_request);
         break;
     case iot_edge_v1_Envelope_log_request_tag:
-        if (session->enrolled)
-            edge_ws_handle_log_request(session, envelope);
+        edge_ws_handle_log_request(session, envelope);
         break;
     case iot_edge_v1_Envelope_modbus_gateway_request_tag:
         edge_ws_handle_gateway_request(session, envelope);
         break;
     case iot_edge_v1_Envelope_log_level_request_tag:
-        if (session->enrolled)
-            edge_ws_handle_log_level_request(session, envelope);
+        edge_ws_handle_log_level_request(session, envelope);
         break;
     case iot_edge_v1_Envelope_serial_debug_request_tag:
-        if (session->enrolled)
-            edge_ws_handle_serial_debug(session, &envelope->payload.serial_debug_request);
+        edge_ws_handle_serial_debug(session, &envelope->payload.serial_debug_request);
         break;
     case iot_edge_v1_Envelope_terminal_open_tag:
-        if (session->enrolled && edge_capability_has_terminal())
+        if (edge_capability_has_terminal())
             edge_ws_handle_terminal_open(session, &envelope->payload.terminal_open);
         break;
     case iot_edge_v1_Envelope_terminal_data_tag:
@@ -133,10 +151,9 @@ void edge_ws_receive(void *user, void *data, size_t size, bool binary) {
     /* Decode into the dedicated heap-backed inbound envelope, never the
      * outbound scratch buffer and never a 13+ KiB stack frame. */
     iot_edge_v1_Envelope *incoming = &edge_ws_workspace(session)->inbound;
-    *incoming = (iot_edge_v1_Envelope)iot_edge_v1_Envelope_init_zero;
     const char *error = NULL;
-    if (!binary || !edge_protocol_decode(data, size, incoming, &error) ||
-        !valid_origin(session, incoming)) {
+    const bool decoded = binary && edge_protocol_decode(data, size, incoming, &error);
+    if (!decoded || !valid_origin(session, incoming)) {
         syslog(LOG_WARNING, "platform %s sent invalid nanopb envelope: %s",
                session->platform.config->name, error != NULL ? error : "wrong origin or frame type");
         edge_log_local_fault(session->platform.config->id, NULL, 0U,
@@ -145,5 +162,6 @@ void edge_ws_receive(void *user, void *data, size_t size, bool binary) {
     } else {
         dispatch_platform_message(session, incoming);
     }
-    edge_protocol_release(incoming);
+    if (decoded)
+        edge_protocol_release(incoming);
 }

@@ -33,6 +33,73 @@ static void set_id(void *field, size_t capacity, const uint8_t id[16]) {
     memcpy((uint8_t *)field + sizeof(size), id, 16U);
 }
 
+static void check_device_order(const edge_runtime_config *config, const uint8_t first[16],
+                               const uint8_t second[16]) {
+    const iot_edge_v1_ConfigItem *items = config->items;
+    require_true(edge_runtime_config_device(config, first) == &items[1].item.device &&
+                 edge_runtime_config_endpoint(config, first) == &items[2].item.endpoint,
+                 "duplicate IDs did not resolve to the first definition");
+    require_true(edge_runtime_config_endpoint(config, second) == &items[3].item.endpoint &&
+                 edge_runtime_config_device(config, second) == &items[4].item.device,
+                 "IDs differing only in the last byte were confused");
+    edge_device_items a = edge_runtime_config_device_items(config, first);
+    edge_device_items b = edge_runtime_config_device_items(config, second);
+    require_true(edge_device_items_next(&a) == &items[0] &&
+                 edge_device_items_next(&b) == &items[5] &&
+                 edge_device_items_next(&a) == &items[6] &&
+                 !edge_device_items_next(&a) && !edge_device_items_next(&b),
+                 "device points reordered, lost or mixed between devices");
+    const uint8_t missing[16] = {0};
+    edge_device_items none = edge_runtime_config_device_items(config, missing);
+    require_true(!edge_runtime_config_device(config, missing) &&
+                 !edge_runtime_config_endpoint(config, missing) && !edge_device_items_next(&none),
+                 "missing ID resolved to a neighbor");
+}
+
+static void test_device_order(const iot_edge_v1_ConfigItem base[3]) {
+    /* The first point precedes its owner. The last device/endpoint pair is
+     * a disabled duplicate of the first pair, not an override. */
+    iot_edge_v1_ConfigItem values[] = {
+        base[2], base[1], base[0], base[0], base[1], base[2], base[2], base[1], base[0]
+    };
+    values[0].item.modbus_register.device_id.bytes[15] = 1;
+    values[1].item.device.device_id.bytes[15] = values[1].item.device.endpoint_id.bytes[15] = 1;
+    values[2].item.endpoint.endpoint_id.bytes[15] = 1;
+    values[6] = values[0];
+    values[6].item.modbus_register.address = 20;
+    values[7] = values[1];
+    values[8] = values[2];
+    values[7].item.device.enabled = values[8].item.endpoint.enabled = false;
+    const uint8_t *first = values[1].item.device.device_id.bytes;
+    const uint8_t *second = values[4].item.device.device_id.bytes;
+    const edge_runtime_config borrowed = {.items = values, .item_count = 9};
+    check_device_order(&borrowed, first, second);
+
+    uint8_t payloads[9][512];
+    edge_memory_config_item items[9] = {0};
+    for (uint32_t i = 0; i < 9; ++i) {
+        values[i].index = i;
+        items[i].payload = payloads[i];
+        items[i].payload_size = encode_item(&values[i], payloads[i], sizeof(payloads[i]));
+        items[i].present = true;
+    }
+    edge_memory_config_set snapshot = {
+        .revision = base[0].revision, .item_count = 9, .received_count = 9, .items = items};
+    edge_runtime_config loaded = borrowed;
+    char error[128] = {0};
+    require_true(edge_runtime_config_load(&loaded, &snapshot, error, sizeof(error)), error);
+    check_device_order(&loaded, first, second);
+    values[0].item.modbus_register.device_id.size = 15;
+    items[0].payload_size = encode_item(&values[0], payloads[0], sizeof(payloads[0]));
+    require_true(!edge_runtime_config_load(&loaded, &snapshot, error, sizeof(error)),
+                 "short point owner ID was accepted");
+    check_device_order(&loaded, first, second);
+    edge_device_items changed = edge_runtime_config_device_items(&borrowed, first);
+    require_true(edge_device_items_next(&changed) == &values[6] && !edge_device_items_next(&changed),
+                 "borrowed items retained stale membership after an ID change");
+    edge_runtime_config_free(&loaded);
+}
+
 static void test_valid_snapshot(void) {
     const uint8_t id[16] = {1U, 2U, 3U};
     iot_edge_v1_ConfigItem values[3] = {
@@ -97,6 +164,7 @@ static void test_valid_snapshot(void) {
     values[2].item.modbus_register.scale = 1.0;
     values[2].item.modbus_register.decimals = 2;
     values[2].item.modbus_register.writable = true;
+    test_device_order(values);
 
     uint8_t payloads[3][EDGENODE_MAX_WS_MESSAGE];
     edge_memory_config_item items[3] = {0};
@@ -315,6 +383,25 @@ static void test_external_io_with_protocol(bool standalone) {
     strcpy(values[3].item.external_io.channel, "do7");
     items[3].payload_size = encode_item(&values[3], payloads[3], sizeof(payloads[3]));
     require_true(!edge_runtime_config_load(&runtime, &snapshot, error, sizeof(error)), "unknown output channel accepted");
+
+    values[4] = values[1];
+    values[4].index = 4;
+    values[4].item.device.device_id.bytes[15] = 1;
+    values[3].item.external_io.device_id.bytes[15] = 1;
+    strcpy(values[3].item.external_io.channel, "do0");
+    items[3].payload_size = encode_item(&values[3], payloads[3], sizeof(payloads[3]));
+    items[4].payload_size = encode_item(&values[4], payloads[4], sizeof(payloads[4]));
+    snapshot.item_count = snapshot.received_count = 5;
+    require_true(!edge_runtime_config_load(&runtime, &snapshot, error, sizeof(error)),
+                 "two devices claimed the same digital output");
+    for (size_t i = 2; i <= 3; ++i) {
+        values[i].item.external_io.kind = iot_edge_v1_ExternalIoKind_EXTERNAL_IO_DI;
+        strcpy(values[i].item.external_io.channel, "di0");
+        items[i].payload_size = encode_item(&values[i], payloads[i], sizeof(payloads[i]));
+    }
+    require_true(edge_runtime_config_load(&runtime, &snapshot, error, sizeof(error)),
+                 "two devices cannot share a digital input");
+    edge_runtime_config_free(&runtime);
 }
 
 int main(void) {

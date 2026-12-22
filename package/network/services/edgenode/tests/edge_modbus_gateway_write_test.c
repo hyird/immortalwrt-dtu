@@ -365,9 +365,10 @@ static void setup(fixture *test, bool short_period, bool external_io, bool deriv
     assert(test->app->gateway.server != NULL);
     edge_modbus_gateway_set_writer(test->app->gateway.server, edge_gateway_write, test->app);
     current_fixture = test;
-    test->app->acquisition = edge_acquisition_create(store_record, store_result, test->app);
+    test->app->acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = store_record, .command = store_result, .sample = store_sample}, .context = test->app,
+    });
     assert(test->app->acquisition != NULL);
-    edge_acquisition_set_sample_callback(test->app->acquisition, store_sample);
     char error[256] = {0};
     assert(edge_acquisition_apply_multi(test->app->acquisition, &source, 1U,
         edge_monotonic_ms(), error, sizeof(error)));

@@ -1117,7 +1117,6 @@ static void test_s7_tcp_client_scan_and_report_intervals(void) {
     require_true(edge_device_runtime_init(&runtime, EDGE_DEVICE_S7,
         platform_id, device_id, EDGE_ACQUISITION_TICK_MS, 300U, 0U, &driver, &fake),
         "S7 300-second report runtime init failed");
-    runtime.s7_tcp_client = true;
     fake.runtime = &runtime;
 
     edge_device_runtime_tick(&runtime, 0U, 0);
@@ -1151,7 +1150,6 @@ static void test_s7_tcp_client_scan_and_report_intervals(void) {
     require_true(edge_device_runtime_init(&runtime, EDGE_DEVICE_S7,
         platform_id, device_id, EDGE_ACQUISITION_TICK_MS, 300U, 0U, &driver, &explicit_command),
         "S7 command runtime init failed");
-    runtime.s7_tcp_client = true;
     explicit_command.runtime = &runtime;
     edge_device_runtime_tick(&runtime, 0U, 0);
     edge_device_runtime_tick(&runtime, 1000U, 1000);
@@ -1183,7 +1181,6 @@ static void test_s7_tcp_client_scan_and_report_intervals(void) {
     require_true(edge_device_runtime_init(&runtime, EDGE_DEVICE_S7,
         platform_id, device_id, 300000U, 300U, 0U, &driver, &explicit_interval),
         "explicit S7 300-second scan interval rejected");
-    runtime.s7_tcp_client = true;
     edge_device_runtime_tick(&runtime, 0U, 0);
     edge_device_runtime_tick(&runtime, 1000U, 1000);
     require_true(explicit_interval.reads == 1U && explicit_interval.reports == 1U,

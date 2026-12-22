@@ -13,89 +13,56 @@
 
 #define EDGE_WRITES_PER_TICK 4U
 
-static void worker_send_command_failure(edge_acquisition *acquisition,
-                                        const uint8_t platform_id[16],
-                                        const iot_edge_v1_CommandRequest *request,
-                                        const char *error) {
+static const edge_driver_ops *command_driver(const edge_acquisition_device *device,
+                                              const iot_edge_v1_CommandRequest *request) {
+    if (request && request->external_io)
+        return &edge_local_driver;
+    return device ? device->driver : NULL;
+}
+
+/* Admission validates immutable configuration once. The worker owns dedup,
+ * port arbitration and the final time checks, including after queueing. */
+void edge_acq_execute_command(edge_acquisition *acquisition, const edge_acq_command *input) {
+    const iot_edge_v1_CommandRequest *request = input->request;
+    const uint8_t *platform = input->platform_id;
+    const uint8_t *id = input->write ? input->write->command_id : request->command_id.bytes;
+    edge_acquisition_device *device = input->device_id
+        ? edge_acq_find_device(acquisition, platform, input->device_id) : NULL;
+    const bool local = request && request->external_io;
+    const edge_driver_ops *driver = command_driver(device, request);
+    char error[256] = {0};
+    if (!driver || (!local && (input->write != NULL) != (device->exchange != NULL))) {
+        edge_set_error(error, sizeof(error), "device command rejected");
+    } else if (!local && edge_device_runtime_command_id_seen(&device->runtime, id)) {
+        return;
+    } else if (!local) {
+        const uint64_t now = edge_monotonic_ms();
+        if (!now || now >= input->start_before_monotonic_ms || now >= input->mapping_valid_until_monotonic_ms ||
+            !command_clock_generation_is_current(acquisition, platform, input->command_clock_generation))
+            edge_set_error(error, sizeof(error),
+                           "command start deadline or database-time mapping expired or was invalidated");
+        else if (edge_acq_serial_paused(device))
+            edge_set_error(error, sizeof(error), "serial port is paused for manual debugging");
+    }
+    if (!error[0] && driver->submit(acquisition, device, input, error, sizeof(error)))
+        return;
+
     iot_edge_v1_CommandResult result = iot_edge_v1_CommandResult_init_zero;
-    if (request->command_id.size == 16U)
-        edge_protocol_set_bytes(&result.command_id, sizeof(result.command_id.bytes),
-                                request->command_id.bytes, 16U);
-    if (request->device_id.size == 16U)
-        edge_protocol_set_bytes(&result.device_id, sizeof(result.device_id.bytes),
-                                request->device_id.bytes, 16U);
-    edge_acquisition_device *device = request->device_id.size == 16U
-        ? edge_acq_find_device(acquisition, platform_id, request->device_id.bytes) : NULL;
-    const bool write_started = device != NULL && request->command_id.size == 16U &&
-        device->runtime.southbound_write_started && device->southbound_command_id_valid &&
-        memcmp(device->southbound_command_id, request->command_id.bytes, 16U) == 0;
-    edge_copy_text(result.node_io_channel, sizeof(result.node_io_channel), request->node_io_channel);
-    result.state = write_started ? iot_edge_v1_CommandState_COMMAND_STATE_FAILED
-                                 : iot_edge_v1_CommandState_COMMAND_STATE_REJECTED;
-    result.write_ack_missing = write_started && !device->runtime.write_ack_received;
+    edge_protocol_set_id(&result.command_id, id);
+    if (input->device_id)
+        edge_protocol_set_id(&result.device_id, input->device_id);
+    if (request)
+        edge_copy_text(result.node_io_channel, sizeof(result.node_io_channel), request->node_io_channel);
+    const bool started = device && device->runtime.southbound_write_started &&
+        device->southbound_command_id_valid && !memcmp(device->southbound_command_id, id, 16U);
+    result.state = started ? iot_edge_v1_CommandState_COMMAND_STATE_FAILED
+                           : iot_edge_v1_CommandState_COMMAND_STATE_REJECTED;
+    result.write_ack_missing = started && !device->runtime.write_ack_received;
     result.completed_at_ms = edge_realtime_ms();
     edge_copy_text(result.message, sizeof(result.message), error);
-    edge_log_local_fault(platform_id,
-                         request->device_id.size == 16U ? request->device_id.bytes : NULL,
-                         device != NULL ? (unsigned)device->config->protocol : 0U,
-                         EDGE_LOCAL_FAULT_COMMAND,
-                         write_started ? 2U : 0U);
-    (void)acquisition->command(acquisition->callback_context, platform_id, &result);
-}
-
-static bool acquisition_command_local(edge_acquisition *acquisition, const edge_acq_command *input,
-                                      char *error, size_t error_size) {
-    const iot_edge_v1_CommandRequest *request = input->request;
-    edge_acquisition_device *device = request->device_id.size == 16U
-        ? edge_acq_find_device(acquisition, input->platform_id, request->device_id.bytes) : NULL;
-    if (request->external_io) {
-        if (edge_acq_external_io_command(acquisition, device, input))
-            return true;
-        edge_set_error(error, error_size, "external IO command rejected");
-        return false;
-    }
-    if (device && request->command_id.size == 16U &&
-        edge_device_runtime_command_id_seen(&device->runtime, request->command_id.bytes))
-        return true;
-    const uint64_t now = edge_monotonic_ms();
-    if (!request->has_start_before_ms || now == 0U || now >= input->start_before_monotonic_ms ||
-        now >= input->mapping_valid_until_monotonic_ms ||
-        !command_clock_generation_is_current(acquisition, input->platform_id,
-                                             input->command_clock_generation)) {
-        edge_set_error(error, error_size,
-                       "command start deadline or database-time mapping expired or was invalidated");
-        return false;
-    }
-    if (device && edge_acq_serial_paused(device)) {
-        edge_set_error(error, error_size, "serial port is paused for manual debugging");
-        return false;
-    }
-    if (device && device->sl651) {
-        if (request->command_id.size != 16U) {
-            edge_set_error(error, error_size, "invalid SL651 command id");
-            return false;
-        }
-        if (!edge_device_runtime_claim_command_id(&device->runtime, request->command_id.bytes))
-            return true;
-        return edge_acq_sl651_query_request(device, request, input->start_before_monotonic_ms,
-                                            input->mapping_valid_until_monotonic_ms,
-                                            input->command_clock_generation, error, error_size);
-    }
-    edge_write_command command;
-    if (!edge_acq_build_write_command(device, input, &command, error, error_size))
-        return false;
-    if (!edge_device_runtime_enqueue_write(&device->runtime, &command)) {
-        edge_set_error(error, error_size, "device write queue is full");
-        return false;
-    }
-    return true;
-}
-
-void edge_acq_execute_command(edge_acquisition *acquisition, const edge_acq_command *input) {
-    char error[256] = {0};
-    if (!acquisition_command_local(acquisition, input, error, sizeof(error)))
-        worker_send_command_failure(acquisition, input->platform_id, input->request,
-                                    error[0] ? error : "device command rejected");
+    edge_log_local_fault(platform, input->device_id, device ? (unsigned)device->config->protocol : 0U,
+                         EDGE_LOCAL_FAULT_COMMAND, started ? 2U : 0U);
+    (void)acquisition->callbacks.command(acquisition->callback_context, platform, &result);
 }
 
 bool edge_acquisition_command_for_platform_until(
@@ -123,7 +90,7 @@ bool edge_acquisition_command_for_platform_until(
         edge_set_error(error, error_size, "platform database-time mapping is unavailable");
         return false;
     }
-    const edge_acq_command input = {
+    edge_acq_command input = {
         .platform_id = platform_id,
         .request = request,
         .start_before_monotonic_ms = start_before_monotonic_ms,
@@ -132,45 +99,26 @@ bool edge_acquisition_command_for_platform_until(
     };
     edge_acquisition_device *device = request->device_id.size == 16U
         ? edge_acq_find_device(acquisition, platform_id, request->device_id.bytes) : NULL;
-    if (request->external_io) {
-        if (!edge_acq_external_io_valid(acquisition, device, request)) {
-            edge_set_error(error, error_size, "external IO point is unavailable or not writable");
-            return false;
-        }
-    } else if (!device || !device->sl651) {
-        edge_write_command command;
-        if (!edge_acq_build_write_command(device, &input, &command, error, error_size))
-            return false;
-    } else if (request->command_id.size != 16U || !request->values_count ||
-               request->values_count > sizeof(request->values) / sizeof(request->values[0])) {
-        edge_set_error(error, error_size, "SL651 command requires configured values");
+    const edge_driver_ops *driver = command_driver(device, request);
+    if (!driver) {
+        edge_set_error(error, error_size, "edge device is not active in this platform config");
         return false;
     }
+    edge_write_command write;
+    if (!driver->prepare(acquisition, device, &input, &write, error, error_size))
+        return false;
+    if (!request->external_io && device->exchange) {
+        input.write = &write;
+        input.device_id = request->device_id.bytes;
+    }
     return edge_acq_ipc_command(acquisition, &input, error, error_size);
-}
-
-bool edge_acquisition_command_for_platform(
-    edge_acquisition *acquisition, const uint8_t platform_id[16],
-    const iot_edge_v1_CommandRequest *request,
-    char *error, size_t error_size) {
-    return edge_acquisition_command_for_platform_until(
-        acquisition, platform_id, request, 0U, 0U, error, error_size);
-}
-
-bool edge_acquisition_command(edge_acquisition *acquisition,
-                              const iot_edge_v1_CommandRequest *request,
-                              char *error, size_t error_size) {
-    const uint8_t platform_id[16] = {0};
-    return edge_acquisition_command_for_platform(acquisition, platform_id, request,
-                                                 error, error_size);
 }
 
 static size_t count_pending_writes(const edge_acquisition *acquisition) {
     size_t total = 0U;
     for (size_t i = 0U; i < acquisition->device_count; ++i) {
         const edge_acquisition_device *device = &acquisition->devices[i];
-        if (!device->sl651)
-            total += device->runtime.write_count;
+        total += device->runtime.write_count;
     }
     return total;
 }
@@ -184,9 +132,8 @@ static void finish_drain(edge_acquisition *acquisition) {
             return;
     for (size_t i = 0; i < acquisition->device_count; ++i) {
         const edge_acquisition_device *device = &acquisition->devices[i];
-        if (device->runtime.write_count ||
-            (device->sl651 && edge_acq_sl651_pending(device->sl651)) ||
-            (device->extio && edge_acq_extio_pending(device->extio)))
+        if (device->driver->pending(device, false) ||
+            (device->extio && device->driver != &edge_local_driver && edge_local_driver.pending(device, false)))
             return;
     }
     if (edge_acq_ipc_quiesced(acquisition))
@@ -194,6 +141,8 @@ static void finish_drain(edge_acquisition *acquisition) {
 }
 
 void edge_acq_run_scheduler(edge_acquisition *acquisition) {
+    static const edge_channel_ops *const channels[] = {&edge_dtu_channels, &edge_serial_channels};
+    const size_t channel_count = sizeof(channels) / sizeof(channels[0]);
     const int worker_fd = acquisition->worker_fd;
     int link_fd = edge_acq_open_link_monitor();
     if (link_fd < 0) {
@@ -241,9 +190,9 @@ void edge_acq_run_scheduler(edge_acquisition *acquisition) {
             break;
         const uint64_t schedule_ms = edge_monotonic_ms();
         edge_acq_worker_progress(acquisition);
-        edge_acq_supervise_dtu(acquisition, schedule_ms);
-        edge_acq_serial_tick(acquisition, schedule_ms);
-        edge_acq_external_io_tick(acquisition, schedule_ms);
+        for (size_t i = 0; i < channel_count; ++i)
+            channels[i]->tick(acquisition, schedule_ms);
+        edge_local_driver.tick_shared(acquisition, schedule_ms);
         finish_drain(acquisition);
         if (schedule_ms < next_tick)
             continue;
@@ -275,7 +224,7 @@ void edge_acq_run_scheduler(edge_acquisition *acquisition) {
                 /* A manual serial session suppresses device I/O, not command expiry. */
                 for (size_t candidate = 0U; candidate < acquisition->device_count; ++candidate) {
                     edge_acquisition_device *device = &acquisition->devices[candidate];
-                    if (!device->sl651 && device->runtime.write_count != 0U &&
+                    if (device->runtime.write_count != 0U &&
                         edge_acq_serial_paused(device)) {
                         const edge_write_command *command =
                             &device->runtime.writes[device->runtime.write_head];
@@ -299,7 +248,7 @@ void edge_acq_run_scheduler(edge_acquisition *acquisition) {
                         if (deferred)
                             continue;
                         edge_acquisition_device *device = &acquisition->devices[candidate];
-                        if (!device->sl651 && device->runtime.write_count != 0U &&
+                        if (device->runtime.write_count != 0U &&
                             !edge_acq_serial_paused(device)) {
                             write_index = candidate;
                             break;
@@ -309,8 +258,7 @@ void edge_acq_run_scheduler(edge_acquisition *acquisition) {
                 if (write_index < acquisition->device_count) {
                     edge_acquisition_device *write_device = &acquisition->devices[write_index];
                     if (edge_acq_publish_derived_expiry(write_device)) {
-                        if (edge_device_runtime_tick(&write_device->runtime, schedule_ms,
-                                                     edge_realtime_ms()) == EDGE_IO_DEFERRED)
+                        if (write_device->driver->tick(write_device, schedule_ms) == EDGE_IO_DEFERRED)
                             deferred_writes |= 1U << written_count;
                         --write_budget;
                         written_indices[written_count++] = write_index;
@@ -324,15 +272,12 @@ void edge_acq_run_scheduler(edge_acquisition *acquisition) {
                 wrote_current_device = wrote_current_device || written_indices[written] == index;
             edge_acquisition_device *device = &acquisition->devices[index];
             if (!edge_acq_publish_derived_expiry(device)) continue;
-            if (device->config->protocol == iot_edge_v1_Protocol_PROTOCOL_EXTERNAL_IO) continue;
-            if (edge_acq_serial_paused(device)) {
-                /* Manual control owns the port; leave other physical links running. */
-            } else if (device->sl651) {
-                edge_acq_sl651_poll(device, schedule_ms);
-            } else if (acquisition->swap_state == EDGE_ACQ_RUNNING &&
-                       device->runtime.write_count == 0U && !wrote_current_device) {
-                edge_device_runtime_tick(&device->runtime, schedule_ms, edge_realtime_ms());
-            }
+            if (!device->driver->tick || edge_acq_serial_paused(device))
+                continue;
+            if (device->exchange && (acquisition->swap_state != EDGE_ACQ_RUNNING ||
+                                     device->runtime.write_count || wrote_current_device))
+                continue;
+            device->driver->tick(device, schedule_ms);
         }
         const uint64_t status_now = edge_monotonic_ms();
         edge_acq_worker_progress(acquisition);
@@ -353,5 +298,7 @@ void edge_acq_run_scheduler(edge_acquisition *acquisition) {
         next_tick = edge_monotonic_ms() + EDGE_ACQUISITION_TICK_MS;
     }
 done:
+    for (size_t i = channel_count; i > 0; --i)
+        channels[i - 1]->stop(acquisition);
     close_fd(&link_fd);
 }

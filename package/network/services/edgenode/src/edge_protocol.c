@@ -46,8 +46,7 @@ bool edge_protocol_telemetry_slice(const iot_edge_v1_TelemetryRecord *record,
             record->raw_packet_ids_count != record->raw_payloads_count)))
         return false;
     *part = *record;
-    edge_protocol_set_bytes(&part->report_id, sizeof(part->report_id.bytes),
-                            record->record_id.bytes, 16U);
+    edge_protocol_set_id(&part->report_id, record->record_id.bytes);
     part->part_index = 255U;
     part->part_count = 256U;
     part->values_count = part->raw_payloads_count = part->raw_packet_ids_count = 0;
@@ -151,15 +150,12 @@ bool edge_protocol_init_envelope(iot_edge_v1_Envelope *envelope,
 
     uint8_t message_id[16];
     edge_protocol_uuid_v7((uint64_t)now_ms, random_bytes, message_id);
-    if (!edge_protocol_set_bytes(&envelope->message_id, sizeof(envelope->message_id.bytes),
-                                 message_id, sizeof(message_id)) ||
-        !edge_protocol_set_bytes(&envelope->platform_id, sizeof(envelope->platform_id.bytes),
-                                 platform_id, 16U))
+    if (!edge_protocol_set_id(&envelope->message_id, message_id) ||
+        !edge_protocol_set_id(&envelope->platform_id, platform_id))
         return false;
 
     if (node_id != NULL &&
-        !edge_protocol_set_bytes(&envelope->node_id, sizeof(envelope->node_id.bytes), node_id,
-                                 16U))
+        !edge_protocol_set_id(&envelope->node_id, node_id))
         return false;
     return true;
 }
@@ -198,7 +194,8 @@ bool edge_protocol_decode(const uint8_t *input, size_t input_size,
         return false;
     }
 
-    *envelope = (iot_edge_v1_Envelope)iot_edge_v1_Envelope_init_zero;
+    /* pb_decode initializes the fields and frees partial allocations on error.
+     * Only a successfully decoded envelope transfers ownership to the caller. */
     pb_istream_t stream = pb_istream_from_buffer(input, input_size);
     if (!pb_decode(&stream, iot_edge_v1_Envelope_fields, envelope)) {
         if (error != NULL)

@@ -1,13 +1,12 @@
-#include "edge_app_internal.h"
+#include "edge_app_services.h"
+#include "edge_async_job.h"
 #include "edge_ws_system.h"
 #include "edge_ws_reports.h"
 #include "edge_network.h"
 #include "edge_util.h"
 #include "log.h"
-#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <unistd.h>
 
 struct edge_ws_network_job {
@@ -27,9 +26,7 @@ static void edge_ws_send_network_result(edge_session *session,
         iot_edge_v1_Envelope_network_config_result_tag);
     if (!output)
         return;
-    edge_protocol_set_bytes(&output->payload.network_config_result.request_id,
-                            sizeof(output->payload.network_config_result.request_id.bytes),
-                            request_id, 16U);
+    edge_protocol_set_id(&output->payload.network_config_result.request_id, request_id);
     output->payload.network_config_result.success = success;
     output->payload.network_config_result.rolled_back = rolled_back;
     edge_copy_text(output->payload.network_config_result.message,
@@ -40,18 +37,18 @@ static void edge_ws_send_network_result(edge_session *session,
 static void edge_ws_broadcast_network_result(edge_app *app,
                                       const uint8_t request_id[16], bool success,
                                       bool rolled_back, const char *message) {
-    for (size_t index = 0U; index < app->config.platform_count; ++index) {
-        edge_session *session = &app->sessions[index];
-        if (session->websocket_open && session->enrolled)
+    for (size_t index = 0U; index < edge_app_settings(app)->platform_count; ++index) {
+        edge_session *session = &edge_app_sessions(app)[index];
+        if (session->websocket_open && session->identity.enrolled)
             edge_ws_send_network_result(session, request_id, success, rolled_back, message);
     }
 }
 
 void edge_ws_arm_network_probe(edge_session *session) {
     session->network_probe.nonce = 0U;
-    ev_timer_stop(session->app->loop, &session->network_probe.timer);
+    ev_timer_stop(edge_ws_loop(session), &session->network_probe.timer);
     ev_timer_set(&session->network_probe.timer, 0., 1.);
-    ev_timer_start(session->app->loop, &session->network_probe.timer);
+    ev_timer_start(edge_ws_loop(session), &session->network_probe.timer);
 }
 
 void edge_ws_network_pong(edge_session *session, uint64_t nonce) {
@@ -61,7 +58,7 @@ void edge_ws_network_pong(edge_session *session, uint64_t nonce) {
     if (!edge_network_confirm(session->platform.config->id, request_id))
         return;
     session->network_probe.nonce = 0U;
-    ev_timer_stop(session->app->loop, &session->network_probe.timer);
+    ev_timer_stop(edge_ws_loop(session), &session->network_probe.timer);
     edge_ws_broadcast_network_result(session->app, request_id, true, false,
                                      "network configuration confirmed");
     edge_ws_network_inventory_changed(session->app);
@@ -69,7 +66,7 @@ void edge_ws_network_pong(edge_session *session, uint64_t nonce) {
 
 bool edge_ws_report_network_rollback(edge_app *app, const uint8_t *expected_id) {
     /* The completion handler owns the outcome until it can correlate the ID. */
-    if (app->network_job)
+    if (edge_app_network_job(app))
         return false;
     uint8_t owner_platform_id[16];
     uint8_t request_id[16];
@@ -87,7 +84,7 @@ bool edge_ws_report_network_rollback(edge_app *app, const uint8_t *expected_id) 
 static void network_timer(struct ev_loop *loop, struct ev_timer *timer, int events) {
     (void)events;
     edge_session *session = timer->data;
-    if (!session->websocket_open || !session->enrolled) {
+    if (!session->websocket_open || !session->identity.enrolled) {
         session->network_probe.nonce = 0U;
         ev_timer_stop(loop, timer);
         return;
@@ -122,14 +119,14 @@ void edge_ws_network_probe_init(edge_session *session) {
 static void finish_network_job(edge_ws_network_job *job, const edge_network_job_reply *reply) {
     edge_session *session = job->session;
     edge_app *app = session->app;
-    app->network_job = NULL;
-    const bool connected = session->websocket_open && session->enrolled;
+    edge_app_set_network_job(app, NULL);
+    const bool connected = session->websocket_open && session->identity.enrolled;
     const bool rolled_back = edge_ws_report_network_rollback(app, job->request_id);
     const bool success = reply->activated && !rolled_back;
     const char *message = success ? "network configuration saved locally and is being applied" :
                           reply->message[0] ? reply->message : "network configuration failed";
     if (success || rolled_back)
-        edge_gateway_network_changed(app, app->gateway.network_available);
+        edge_app_refresh_gateway(app);
     if (success) {
         edge_ws_broadcast_network_result(app, job->request_id, true, false, message);
         /* A reconnect during preparation changes the epoch, not the owner. */
@@ -139,25 +136,23 @@ static void finish_network_job(edge_ws_network_job *job, const edge_network_job_
         edge_ws_send_network_result(session, job->request_id, false, false, message);
     }
     edge_ws_log_uuid_task(session, "network-config", job->request_id,
-                          success ? "accepted" : "rejected", message);
+                          success ? EDGE_TASK_ACCEPTED : EDGE_TASK_REJECTED, message);
     /* A failed preparation can leave no future pending-file event. */
     if (!success)
-        for (size_t i = 0; i < app->config.platform_count; ++i)
-            if (app->sessions[i].capability_state != EDGE_CAPABILITY_IDLE)
-                edge_ws_queue_capability_report(&app->sessions[i], false);
+        for (size_t i = 0; i < edge_app_settings(app)->platform_count; ++i)
+            if (edge_app_sessions(app)[i].reporting.state != EDGE_CAPABILITY_IDLE)
+                edge_ws_queue_capability_report(&edge_app_sessions(app)[i], false);
     free(job);
 }
 
 static void network_job_io_cb(struct ev_loop *loop, ev_io *watcher, int events) {
     (void)events;
     edge_network_job_reply reply;
-    const ssize_t count = recv(watcher->fd, &reply, sizeof(reply), 0);
-    if (count < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
-        return;
-    if (count != (ssize_t)sizeof(reply))
+    if (!edge_job_read_reply(loop, watcher, &reply, sizeof(reply), false)) {
+        if (watcher->fd >= 0)
+            return;
         reply = (edge_network_job_reply){.message = "network configuration worker exited"};
-    ev_io_stop(loop, watcher);
-    close(watcher->fd);
+    }
     finish_network_job(watcher->data, &reply);
 }
 
@@ -176,42 +171,43 @@ void edge_ws_handle_network_config(edge_session *session,
 
     /* Consume a previous outcome before reserving the next transaction. */
     (void)edge_ws_report_network_rollback(app, NULL);
-    edge_ws_network_job *job = calloc(1U, sizeof(*job));
-    int sockets[2];
-    if (!job || socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, sockets) != 0) {
+    edge_ws_network_job *job = malloc(sizeof(*job));
+    if (job)
+        ev_io_init(&job->io, network_job_io_cb, -1, EV_READ);
+    int worker_fd;
+    if (!job || (worker_fd = edge_job_open_channel(&job->io)) < 0) {
         free(job);
         edge_copy_text(message, sizeof(message), "cannot start network configuration worker");
         goto rejected;
     }
-    const bool started = edge_network_start(request, app->config.wan_interface,
-                                            session->platform.config->id, sockets[1], message, sizeof(message));
-    close(sockets[1]);
+    const bool started = edge_network_start(request, edge_app_settings(app)->wan_interface,
+                                            session->platform.config->id, worker_fd,
+                                            message, sizeof(message));
+    close(worker_fd);
     if (!started) {
-        close(sockets[0]);
+        edge_job_close_channel(edge_app_loop(app), &job->io);
         free(job);
         goto rejected;
     }
     /* Sessions survive reconnects; app shutdown cancels this watcher first. */
     job->session = session;
     memcpy(job->request_id, request_id, sizeof(job->request_id));
-    ev_io_init(&job->io, network_job_io_cb, sockets[0], EV_READ);
     job->io.data = job;
-    ev_io_start(app->loop, &job->io);
-    app->network_job = job;
+    ev_io_start(edge_app_loop(app), &job->io);
+    edge_app_set_network_job(app, job);
     return;
 
 rejected:
     edge_ws_send_network_result(session, request_id, false, false, message);
-    edge_ws_log_uuid_task(session, "network-config", request_id, "rejected", message);
+    edge_ws_log_uuid_task(session, "network-config", request_id, EDGE_TASK_REJECTED, message);
 }
 
 void edge_ws_network_stop(edge_app *app) {
-    edge_ws_network_job *job = app->network_job;
+    edge_ws_network_job *job = edge_app_network_job(app);
     if (!job)
         return;
     /* The detached owner retains the pending lock and the rollback deadline. */
-    ev_io_stop(app->loop, &job->io);
-    close(job->io.fd);
-    app->network_job = NULL;
+    edge_job_close_channel(edge_app_loop(app), &job->io);
+    edge_app_set_network_job(app, NULL);
     free(job);
 }

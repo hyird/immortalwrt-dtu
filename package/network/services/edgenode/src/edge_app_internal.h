@@ -5,10 +5,8 @@
 #include "edge_gateway.h"
 #include "edge_protocol.h"
 #include "edge_traffic.h"
-#include "edge_ws_internal.h"
+#include "edge_app_services.h"
 
-typedef struct edge_ws_vpn_worker edge_ws_vpn_worker;
-typedef struct edge_ws_network_job edge_ws_network_job;
 typedef struct edge_network_watch edge_network_watch;
 
 struct edge_app {
@@ -16,9 +14,7 @@ struct edge_app {
     edge_app_config config;
     struct ev_timer acquisition_timer;
     struct ev_timer status_timer;
-    struct ev_timer capability_timer;
-    uint64_t capability_deadline_ms;
-    unsigned capability_retry_sec;
+    edge_capability_queue capabilities;
     struct ev_io acquisition_io;
     struct ev_io traffic_io;
     edge_traffic traffic;
@@ -29,11 +25,7 @@ struct edge_app {
     edge_network_watch *network_watch;
     edge_session sessions[EDGE_MAX_PLATFORMS];
     edge_ws_buffers messages;
-    iot_edge_v1_CapabilityReport capability_scratch;
 };
-
-edge_session *edge_app_session(edge_app *app,
-                               const uint8_t platform_id[16]);
 
 size_t edge_app_sources(
     edge_app *app, const edge_session *replacement_session,

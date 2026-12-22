@@ -51,6 +51,8 @@ struct edge_acquisition_device {
     uint8_t received_packet_id[16];
     int64_t received_packet_time;
     edge_acquisition *owner;
+    const struct edge_driver_ops *driver;
+    const struct edge_exchange_ops *exchange;
     edge_acquisition_link *link;
     uint8_t platform_id[16];
     const iot_edge_v1_EndpointConfig *endpoint;
@@ -100,7 +102,10 @@ struct edge_acquisition_device {
 /* Borrowed for a single admission or execution, never enqueued by pointer. */
 typedef struct {
     const uint8_t *platform_id;
+    /* Active writes cross IPC already encoded; queries and IO carry a request. */
     const iot_edge_v1_CommandRequest *request;
+    const edge_write_command *write;
+    const uint8_t *device_id;
     uint64_t start_before_monotonic_ms;
     uint64_t mapping_valid_until_monotonic_ms;
     uint32_t command_clock_generation;

@@ -35,10 +35,16 @@ bool edge_spool_config_commit(edge_spool *spool, uint64_t revision,
 
 bool edge_spool_outbox_put(edge_spool *spool, const uint8_t message_id[16],
                            const uint8_t *envelope, size_t envelope_size);
-bool edge_spool_outbox_put_priority(edge_spool *spool,
-                                    const uint8_t message_id[16],
-                                    const uint8_t *envelope, size_t envelope_size,
-                                    bool priority);
+/* Both successes retain a durable entry, but only INSERTED owns this wire. */
+typedef enum {
+    EDGE_SPOOL_REJECTED = 0,
+    EDGE_SPOOL_INSERTED,
+    EDGE_SPOOL_DUPLICATE,
+} edge_spool_put_result;
+
+edge_spool_put_result edge_spool_outbox_put_priority(edge_spool *spool,
+    const uint8_t message_id[16], const uint8_t *envelope, size_t envelope_size,
+    bool priority);
 const edge_memory_message *edge_spool_outbox_first(edge_spool *spool);
 const edge_memory_message *edge_spool_outbox_next(edge_spool *spool,
                                                   uint64_t now_ms);

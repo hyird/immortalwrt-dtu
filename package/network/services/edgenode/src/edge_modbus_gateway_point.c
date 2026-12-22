@@ -1,5 +1,6 @@
 #include "edge_modbus_gateway_point.h"
 #include "edge_derived.h"
+#include "edge_point.h"
 #include "edge_protocol_catalog.h"
 #include "edge_util.h"
 
@@ -47,112 +48,80 @@ static void scalar_encoding(edge_gateway_encoding *encoding, const char *type) {
     encoding->native_type = scaled_integer ? EDGE_GATEWAY_DOUBLE : raw;
 }
 
-static void point_source(edge_gateway_definition *point, const uint8_t device[16],
-                         const char *element, const char *name, const char *unit, const char *type) {
-    point->device = device;
-    point->element = element;
-    point->name = name;
-    point->unit = unit;
-    point->source_type = type;
-}
-
-bool edge_gateway_define(const edge_runtime_config *config, const iot_edge_v1_ConfigItem *item,
-                         edge_gateway_definition *point, edge_gateway_projection projection) {
-    const bool report = projection == EDGE_GATEWAY_REPORT;
-    *point = (edge_gateway_definition){.encoding = {.scale = 1, .decimals = -1}};
-    edge_gateway_encoding *encoding = &point->encoding;
+static void report_address(edge_gateway_definition *point, const iot_edge_v1_ConfigItem *item) {
+    char *address = point->source_address;
+    const size_t size = sizeof(point->source_address);
     switch (item->which_item) {
     case iot_edge_v1_ConfigItem_modbus_register_tag: {
         const iot_edge_v1_ModbusRegisterConfig *value = &item->item.modbus_register;
-        point_source(point, value->device_id.bytes, value->element_id, value->name, value->unit,
-                     value->data_type);
-        point->source_writable = value->writable;
-        encoding->scale = value->scale;
-        encoding->decimals = value->decimals;
-        if (report)
-            snprintf(point->source_address, sizeof(point->source_address), "%s:%u",
-                     value->register_type, value->address);
+        snprintf(address, size, "%s:%u", value->register_type, value->address);
         break;
     }
     case iot_edge_v1_ConfigItem_s7_area_tag: {
         const iot_edge_v1_S7AreaConfig *value = &item->item.s7_area;
-        point_source(point, value->device_id.bytes, value->element_id, value->name, value->unit,
-                     value->data_type);
-        point->source_writable = value->writable;
-        encoding->scale = value->scale;
-        encoding->decimals = value->decimals;
-        if (report)
-            snprintf(point->source_address, sizeof(point->source_address), "%s DB%u %u.%u",
-                     value->area, value->db_number, value->start, value->start_bit);
+        snprintf(address, size, "%s DB%u %u.%u", value->area, value->db_number,
+                 value->start, value->start_bit);
         break;
     }
     case iot_edge_v1_ConfigItem_industrial_point_tag: {
         const iot_edge_v1_IndustrialPointConfig *value = &item->item.industrial_point;
-        point_source(point, value->device_id.bytes, value->element_id, value->name, value->unit,
-                     value->data_type);
-        point->source_writable = value->writable;
-        encoding->scale = value->scale;
-        encoding->decimals = value->decimals;
-        encoding->width = (uint16_t)value->length;
-        encoding->digits = (uint16_t)value->digits;
-        if (report) {
-            if (value->identifier[0])
-                edge_copy_text(point->source_address, sizeof(point->source_address), value->identifier);
-            else
-                snprintf(point->source_address, sizeof(point->source_address), "%s:%u.%u",
-                         value->area, value->address, value->bit);
-        }
+        if (value->identifier[0])
+            edge_copy_text(address, size, value->identifier);
+        else
+            snprintf(address, size, "%s:%u.%u", value->area, value->address, value->bit);
         break;
     }
     case iot_edge_v1_ConfigItem_sl651_element_tag: {
         const iot_edge_v1_Sl651ElementConfig *value = &item->item.sl651_element;
-        point_source(point, value->device_id.bytes, value->element_id, value->name, value->unit,
-                     value->encoding);
-        /* Report the configured flag, but passive SL651 has no write path. */
-        point->source_writable = value->writable;
-        encoding->native_type = !strcmp(value->encoding, "BCD") ? EDGE_GATEWAY_DOUBLE : 0;
-        if (report)
-            snprintf(point->source_address, sizeof(point->source_address), "FC%s %s:%u",
-                     value->function_code, value->fixed_position ? "offset" : "guide-length",
-                     value->fixed_position ? value->byte_offset : value->guide.size);
+        snprintf(address, size, "FC%s %s:%u", value->function_code,
+                 value->fixed_position ? "offset" : "guide-length",
+                 value->fixed_position ? value->byte_offset : value->guide.size);
         break;
     }
-    case iot_edge_v1_ConfigItem_external_io_tag: {
-        const iot_edge_v1_ExternalIoPointConfig *value = &item->item.external_io;
-        point_source(point, value->device_id.bytes, value->point_id, value->name, value->unit,
-                     value->kind == iot_edge_v1_ExternalIoKind_EXTERNAL_IO_AI ? "FLOAT64" : "BOOL");
-        point->source_writable = value->kind == iot_edge_v1_ExternalIoKind_EXTERNAL_IO_DO;
-        encoding->external_io = true;
-        if (report)
-            edge_copy_text(point->source_address, sizeof(point->source_address), value->channel);
+    case iot_edge_v1_ConfigItem_external_io_tag:
+        edge_copy_text(address, size, item->item.external_io.channel);
+        break;
+    case iot_edge_v1_ConfigItem_derived_point_tag:
+        edge_copy_text(address, size, item->item.derived_point.kind);
         break;
     }
-    case iot_edge_v1_ConfigItem_derived_point_tag: {
-        const iot_edge_v1_DerivedPointConfig *value = &item->item.derived_point;
-        point_source(point, value->device_id.bytes, value->point_id, value->name, value->unit,
-                     value->data_type[0] ? value->data_type : value->boolean_result ? "BOOL" : "FLOAT64");
-        encoding->derived = true;
-        if (report)
-            edge_copy_text(point->source_address, sizeof(point->source_address), value->kind);
-        break;
-    }
-    default:
-        return false;
-    }
-    point->owner = edge_runtime_config_device(config, point->device);
-    if (!point->owner) return false;
+}
+
+bool edge_gateway_define(const edge_runtime_config *config, const iot_edge_v1_ConfigItem *item,
+                         edge_gateway_definition *point, edge_gateway_projection projection) {
+    const edge_point_view source = edge_point_describe(item);
+    const iot_edge_v1_DeviceConfig *owner = edge_runtime_config_device(config, source.device_id);
+    if (!owner) return false;
     if (projection == EDGE_GATEWAY_COUNT_ONLY) return true;
+    const bool report = projection == EDGE_GATEWAY_REPORT;
+    *point = (edge_gateway_definition){
+        .owner = owner, .device = source.device_id, .element = source.element_id,
+        .name = source.name, .unit = source.unit, .source_type = source.scalar.type,
+        .source_writable = source.writable,
+        .encoding = {.scale = source.scalar.scale, .decimals = source.scalar.decimals}
+    };
+    if (report) report_address(point, item);
     if (point->owner->enabled) {
         const iot_edge_v1_EndpointConfig *endpoint =
             edge_runtime_config_endpoint(config, point->owner->endpoint_id.bytes);
         point->enabled = endpoint && endpoint->enabled;
     }
     if (!point->enabled && !report) return false;
-    if (item->which_item != iot_edge_v1_ConfigItem_sl651_element_tag) {
-        encoding->writable = point->source_writable;
-        if (!encoding->derived || edge_derived_validate(&item->item.derived_point))
-            scalar_encoding(encoding, point->source_type);
+    edge_gateway_encoding *encoding = &point->encoding;
+    if (item->which_item == iot_edge_v1_ConfigItem_sl651_element_tag) {
+        /* Report the configured flag, but passive SL651 has no write path. */
+        if (!strcmp(source.scalar.type, "BCD")) encoding->native_type = EDGE_GATEWAY_DOUBLE;
+        return true;
     }
+    if (source.scalar.industrial) {
+        encoding->width = (uint16_t)source.scalar.industrial->length;
+        encoding->digits = (uint16_t)source.scalar.industrial->digits;
+    }
+    encoding->external_io = item->which_item == iot_edge_v1_ConfigItem_external_io_tag;
+    encoding->derived = item->which_item == iot_edge_v1_ConfigItem_derived_point_tag;
+    encoding->writable = source.writable;
+    if (!encoding->derived || edge_derived_validate(&item->item.derived_point))
+        scalar_encoding(encoding, source.scalar.type);
     return true;
 }
 

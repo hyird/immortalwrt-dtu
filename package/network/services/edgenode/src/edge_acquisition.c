@@ -18,26 +18,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-void edge_acquisition_set_sample_callback(edge_acquisition *acquisition,
-                                          edge_acquisition_sample_callback callback) {
-    if (acquisition) {
-        acquisition->sample_callback = callback;
-        acquisition->gateway_enabled = callback != NULL;
-    }
-}
-
-void edge_acquisition_set_debug_callback(edge_acquisition *acquisition, edge_acquisition_debug_callback callback) {
-    if (acquisition) acquisition->debug = callback;
-}
-
-void edge_acquisition_set_dtu_callback(edge_acquisition *acquisition, edge_acquisition_dtu_callback callback) {
-    if (acquisition) acquisition->dtu_callback = callback;
-}
-
-edge_acquisition *edge_acquisition_create(
-    edge_acquisition_telemetry_callback telemetry,
-    edge_acquisition_command_callback command, void *callback_context) {
-    if (telemetry == NULL || command == NULL)
+edge_acquisition *edge_acquisition_create(const edge_acquisition_options *options) {
+    if (!options || !options->callbacks.telemetry || !options->callbacks.command)
         return NULL;
     edge_acquisition *value = calloc(1U, sizeof(*value));
     if (value == NULL)
@@ -70,9 +52,15 @@ edge_acquisition *edge_acquisition_create(
         free(value);
         return NULL;
     }
-    value->telemetry = telemetry;
-    value->command = command;
-    value->callback_context = callback_context;
+    value->callbacks = options->callbacks;
+    value->callback_context = options->context;
+    value->gateway_enabled = options->callbacks.sample != NULL;
+    if (options->serial_path)
+        edge_copy_text(value->serial_path, sizeof(value->serial_path), options->serial_path);
+    value->serial_rs485 = options->serial_rs485;
+    value->worker_required = value->serial_path[0] != '\0';
+    for (size_t i = 0; i < EDGE_MAX_PLATFORMS; ++i)
+        value->serial_sessions[i].fd = -1;
     value->worker_fd = -1;
     return value;
 }
@@ -148,7 +136,7 @@ static bool worker_dtu_status(void *context, const iot_edge_v1_DtuStatus *status
     return sent;
 }
 
-void edge_acq_supervise_dtu(edge_acquisition *acquisition, uint64_t now) {
+static void supervise_dtu(edge_acquisition *acquisition, uint64_t now) {
     for (size_t i = 0; i < acquisition->dtu_count; ++i) {
         edge_dtu_channel *channel = &acquisition->dtu[i];
         if (channel->pid > 0 && edge_process_reap_nonblock(&channel->pid)) {
@@ -177,6 +165,13 @@ void edge_acq_supervise_dtu(edge_acquisition *acquisition, uint64_t now) {
     }
 }
 
+static void stop_dtu(edge_acquisition *acquisition) {
+    for (size_t i = 0; i < acquisition->dtu_count; ++i)
+        edge_process_stop_child(&acquisition->dtu[i].pid, 0U, 0U);
+}
+
+const edge_channel_ops edge_dtu_channels = {.tick = supervise_dtu, .stop = stop_dtu};
+
 void edge_acq_worker_progress(edge_acquisition *acquisition) {
     if (acquisition == NULL || !acquisition->worker_child)
         return;
@@ -197,8 +192,6 @@ static void acquisition_worker(edge_acquisition *acquisition, int worker_fd, pid
     acquisition->worker_fd = worker_fd;
     edge_acq_ipc_bind_worker(acquisition);
     edge_acq_run_scheduler(acquisition);
-    for (size_t i = 0; i < acquisition->dtu_count; ++i)
-        edge_process_stop_child(&acquisition->dtu[i].pid, 0U, 0U);
     close(worker_fd);
     _exit(0);
 }
@@ -270,9 +263,9 @@ static void worker_reaped(edge_acquisition *acquisition, uint64_t now_ms) {
     acquisition->worker_fd = -1;
     acquisition->worker_pid = 0;
     acquisition->worker_restart_at_ms = now_ms + EDGE_ACQUISITION_RESTART_MS;
-    if (acquisition->sample_callback)
+    if (acquisition->callbacks.sample)
         for (size_t i = 0; i < acquisition->platform_count; ++i)
-            acquisition->sample_callback(acquisition->callback_context, acquisition->platform_ids[i], NULL);
+            acquisition->callbacks.sample(acquisition->callback_context, acquisition->platform_ids[i], NULL);
     for (size_t platform = 0U; platform < acquisition->platform_count; ++platform)
         for (pb_size_t index = 0U;
              index < acquisition->cached_status[platform].devices_count; ++index) {

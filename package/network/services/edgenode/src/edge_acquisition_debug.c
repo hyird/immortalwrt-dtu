@@ -2,6 +2,7 @@
 
 #include "edge_acquisition_internal.h"
 #include "edge_acquisition_driver.h"
+#include "edge_protocol.h"
 #include "edge_util.h"
 
 #include <stdlib.h>
@@ -10,7 +11,7 @@
 static bool debug_packets_enabled(const edge_acquisition_device *device) {
     return automatic_debug_enabled(device) &&
            (device->endpoint->debug_enabled || device->config->debug_enabled) &&
-           device->owner->debug != NULL;
+           device->owner->callbacks.debug != NULL;
 }
 
 /* Fill the caller's zeroed packet in place. A request uses the device's
@@ -19,25 +20,22 @@ static void init_packet(iot_edge_v1_RawPacket *packet, const edge_acquisition_de
                         const uint8_t endpoint_id[16], const char *direction,
                         const uint8_t *packet_id, bool identified) {
     packet->debug = true;
-    packet->acquisition_id.size = 16U;
-    memcpy(packet->acquisition_id.bytes, device->acquisition_id, 16U);
+    edge_protocol_set_id(&packet->acquisition_id, device->acquisition_id);
     packet->observed_at_ms = edge_realtime_ms();
     packet->packet_id.size = 16U;
     if (packet_id != NULL)
         memcpy(packet->packet_id.bytes, packet_id, 16U);
     else
         record_id((uint64_t)packet->observed_at_ms, packet->packet_id.bytes);
-    packet->endpoint_id.size = 16U;
-    memcpy(packet->endpoint_id.bytes, endpoint_id, 16U);
+    edge_protocol_set_id(&packet->endpoint_id, endpoint_id);
     if (identified) {
-        packet->device_id.size = 16U;
-        memcpy(packet->device_id.bytes, device->config->device_id.bytes, 16U);
+        edge_protocol_set_id(&packet->device_id, device->config->device_id.bytes);
     }
     edge_copy_text(packet->direction, sizeof(packet->direction), direction);
 }
 
 static void emit_packet(edge_acquisition_device *device, const iot_edge_v1_RawPacket *packet) {
-    device->owner->debug(device->owner->callback_context, device->platform_id, packet);
+    device->owner->callbacks.debug(device->owner->callback_context, device->platform_id, packet);
 }
 
 static void emit_acquisition_state(edge_acquisition_device *device, const char *state) {
@@ -115,7 +113,7 @@ void edge_acq_debug_request_status(edge_acquisition_device *device, const char *
         return;
     edge_copy_text(packet->status, sizeof(packet->status), status);
     edge_copy_text(packet->reason, sizeof(packet->reason), reason ? reason : "");
-    if (device->owner->debug)
+    if (device->owner->callbacks.debug)
         emit_packet(device, packet);
     if (finished) {
         free(packet);

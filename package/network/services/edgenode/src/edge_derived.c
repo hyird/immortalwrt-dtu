@@ -1,4 +1,5 @@
 #include "edge_derived.h"
+#include "edge_point.h"
 #include <ctype.h>
 #include <float.h>
 #include <math.h>
@@ -259,21 +260,6 @@ bool edge_derived_validate(const iot_edge_v1_DerivedPointConfig *rule) {
     for (pb_size_t i = 0; i < rule->unit_rules_count; ++i) if (!valid_expression(rule->unit_rules[i].condition, rule)) return false;
     return true;
 }
-static const char *point_id(const iot_edge_v1_ConfigItem *item, const uint8_t *device) {
-#define POINT(member) return memcmp(item->item.member.device_id.bytes, device, 16) ? NULL : item->item.member.element_id
-    switch (item->which_item) {
-        case iot_edge_v1_ConfigItem_modbus_register_tag: POINT(modbus_register);
-        case iot_edge_v1_ConfigItem_s7_area_tag: POINT(s7_area);
-        case iot_edge_v1_ConfigItem_sl651_element_tag: POINT(sl651_element);
-        case iot_edge_v1_ConfigItem_industrial_point_tag: POINT(industrial_point);
-        case iot_edge_v1_ConfigItem_external_io_tag:
-            return memcmp(item->item.external_io.device_id.bytes, device, 16) ? NULL : item->item.external_io.point_id;
-        case iot_edge_v1_ConfigItem_derived_point_tag:
-            return memcmp(item->item.derived_point.device_id.bytes, device, 16) ? NULL : item->item.derived_point.point_id;
-        default: return NULL;
-    }
-#undef POINT
-}
 bool edge_derived_validate_config(const edge_runtime_config *config) {
     for (uint32_t i = 0; i < config->item_count; ++i) {
         const iot_edge_v1_ConfigItem *item = &config->items[i];
@@ -281,38 +267,47 @@ bool edge_derived_validate_config(const edge_runtime_config *config) {
         const iot_edge_v1_DerivedPointConfig *rule = &item->item.derived_point;
         if (!edge_derived_validate(rule)) return false;
         unsigned count = 0;
-        for (uint32_t j = 0; j < config->item_count; ++j) {
-            const char *id = point_id(&config->items[j], rule->device_id.bytes);
+        uint32_t missing = (1U << rule->inputs_count) - 1U;
+        edge_device_items items = edge_runtime_config_device_items(config, rule->device_id.bytes);
+        const iot_edge_v1_ConfigItem *source;
+        while ((source = edge_device_items_next(&items))) {
+            const char *id = edge_point_describe(source).element_id;
             if (!id) continue;
-            if (j != i && !strcmp(id, rule->point_id)) return false;
-            if (config->items[j].which_item == iot_edge_v1_ConfigItem_derived_point_tag && ++count > 32) return false;
-        }
-        for (pb_size_t input = 0; input < rule->inputs_count; ++input) {
-            bool found = false;
-            for (uint32_t j = 0; j < config->item_count; ++j) {
-                if (config->items[j].which_item == iot_edge_v1_ConfigItem_derived_point_tag && j >= i) continue;
-                const char *id = point_id(&config->items[j], rule->device_id.bytes);
-                if (id && !strcmp(id, rule->inputs[input].point_id)) found = true;
+            if (source != item && !strcmp(id, rule->point_id)) return false;
+            /* Physical inputs may follow the rule. Derived inputs must precede
+             * it, even when borrowed items have no serialized index fields. */
+            if (source->which_item == iot_edge_v1_ConfigItem_derived_point_tag) {
+                if (++count > 32) return false;
+                if (source >= item) continue;
             }
-            if (!found) return false;
+            for (pb_size_t input = 0; missing && input < rule->inputs_count; ++input) {
+                const uint32_t bit = 1U << input;
+                if ((missing & bit) && !strcmp(id, rule->inputs[input].point_id))
+                    missing &= ~bit;
+            }
         }
+        if (missing) return false;
     }
     return true;
 }
 edge_derived *edge_derived_create(const edge_runtime_config *config, const uint8_t device_id[16]) {
+    const edge_device_items range = edge_runtime_config_device_items(config, device_id);
+    edge_device_items items = range;
+    const iot_edge_v1_ConfigItem *item;
     size_t count = 0;
-    for (uint32_t i = 0; i < config->item_count; ++i) if (config->items[i].which_item == iot_edge_v1_ConfigItem_derived_point_tag && !memcmp(config->items[i].item.derived_point.device_id.bytes, device_id, 16)) ++count;
-    if (!count) return NULL;
-    if (count > 32) return NULL;
+    while ((item = edge_device_items_next(&items)))
+        if (item->which_item == iot_edge_v1_ConfigItem_derived_point_tag) ++count;
+    if (!count || count > 32) return NULL;
     edge_derived *state = calloc(1, sizeof(*state));
     if (!state) return NULL;
     state->rules = calloc(count, sizeof(*state->rules));
     state->capacity = count * 17;
     state->latest = calloc(state->capacity, sizeof(*state->latest));
     if (!state->rules || !state->latest) { edge_derived_free(state); return NULL; }
-    for (uint32_t i = 0; i < config->item_count; ++i) {
-        const iot_edge_v1_ConfigItem *item = &config->items[i];
-        if (item->which_item != iot_edge_v1_ConfigItem_derived_point_tag || memcmp(item->item.derived_point.device_id.bytes, device_id, 16)) continue;
+    items = range;
+    size_t windows = 0;
+    while ((item = edge_device_items_next(&items))) {
+        if (item->which_item != iot_edge_v1_ConfigItem_derived_point_tag) continue;
         if (!edge_derived_validate(&item->item.derived_point)) { edge_derived_free(state); return NULL; }
         derived_rule *rule = &state->rules[state->count++];
         rule->config = &item->item.derived_point;
@@ -324,9 +319,8 @@ edge_derived *edge_derived_create(const edge_runtime_config *config, const uint8
         text(rule->output.quality, sizeof(rule->output.quality), "missing");
         for (pb_size_t j = 0; j < rule->config->inputs_count; ++j) (void)find(state, rule->config->inputs[j].point_id);
         (void)find(state, rule->config->point_id);
+        if (strcmp(rule->config->kind, "expression")) ++windows;
     }
-    size_t windows = 0;
-    for (size_t i = 0; i < state->count; ++i) if (strcmp(state->rules[i].config->kind, "expression")) ++windows;
     state->window_capacity = 4096 / (windows ? windows : 1);
     return state;
 }

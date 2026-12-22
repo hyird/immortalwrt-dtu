@@ -16,22 +16,21 @@ static void free_devices(edge_acquisition_device *devices, size_t count) {
     if (devices == NULL)
         return;
     for (size_t index = 0U; index < count; ++index) {
-        if (devices[index].sl651) {
-            edge_acq_sl651_destroy(devices[index].sl651);
-        } else {
-            edge_device_runtime_close(&devices[index].runtime);
-        }
-        for (size_t point = 0U; devices[index].points != NULL &&
-                                point < devices[index].point_count; ++point)
-            edge_acq_release_response(devices[index].points[point].response);
-        edge_acq_release_response(devices[index].read_response);
-        free(devices[index].debug_request);
-        edge_acq_extio_destroy(devices[index].extio);
-        edge_acq_clear_derived_pending(&devices[index]);
-        edge_derived_free(devices[index].derived);
-        free(devices[index].points);
-        free(devices[index].modbus_points);
-        free(devices[index].modbus_groups);
+        edge_acquisition_device *device = &devices[index];
+        if (device->driver && device->driver->destroy)
+            device->driver->destroy(device);
+        for (size_t point = 0U; device->points != NULL &&
+                                point < device->point_count; ++point)
+            edge_acq_release_response(device->points[point].response);
+        edge_acq_release_response(device->read_response);
+        free(device->debug_request);
+        if (device->extio && device->driver != &edge_local_driver)
+            edge_local_driver.destroy(device);
+        edge_acq_clear_derived_pending(device);
+        edge_derived_free(device->derived);
+        free(device->points);
+        free(device->modbus_points);
+        free(device->modbus_groups);
     }
     free(devices);
 }
@@ -53,25 +52,6 @@ void edge_acq_release_resources(edge_acquisition *acquisition) {
     acquisition->device_count = 0U;
     acquisition->links = NULL;
     acquisition->link_count = 0U;
-}
-
-static bool point_for_device(const iot_edge_v1_ConfigItem *item,
-                             const iot_edge_v1_DeviceConfig *device) {
-    const edge_acq_protocol_descriptor *info = edge_acq_protocol_info(device->protocol);
-    if (item->which_item != info->point_item_tag)
-        return false;
-    switch (info->point_item_tag) {
-    case iot_edge_v1_ConfigItem_sl651_element_tag:
-        return edge_protocol_same_id(&item->item.sl651_element.device_id, device->device_id.bytes);
-    case iot_edge_v1_ConfigItem_modbus_register_tag:
-        return edge_protocol_same_id(&item->item.modbus_register.device_id, device->device_id.bytes);
-    case iot_edge_v1_ConfigItem_industrial_point_tag:
-        return edge_protocol_same_id(&item->item.industrial_point.device_id, device->device_id.bytes);
-    case iot_edge_v1_ConfigItem_s7_area_tag:
-        return edge_protocol_same_id(&item->item.s7_area.device_id, device->device_id.bytes);
-    default:
-        return false;
-    }
 }
 
 static bool source_precedes(const edge_acquisition_source *left,
@@ -217,25 +197,36 @@ static void sort_acquisition_sources(const edge_acquisition_source *sources,
 
 static bool configure_device_points(const edge_runtime_config *config,
                                     edge_acquisition_device *runtime,
+                                    const edge_acq_protocol_descriptor *info,
                                     char *error, size_t error_size) {
     const iot_edge_v1_DeviceConfig *device = runtime->config;
-    for (uint32_t point = 0U; point < config->item_count; ++point)
-        if (point_for_device(&config->items[point], device))
+    const edge_device_items items = edge_runtime_config_device_items(config, device->device_id.bytes);
+    edge_device_items it = items;
+    const iot_edge_v1_ConfigItem *item;
+    while ((item = edge_device_items_next(&it))) {
+        if (item->which_item == iot_edge_v1_ConfigItem_derived_point_tag && !runtime->derived) {
+            runtime->derived = edge_derived_create(config, device->device_id.bytes);
+            if (!runtime->derived) {
+                edge_set_error(error, error_size, "cannot allocate derived point state");
+                return false;
+            }
+        }
+        if (item->which_item == info->point_item_tag && runtime->driver != &edge_local_driver)
             ++runtime->point_count;
-    if (runtime->point_count == 0U)
+    }
+    if (!runtime->point_count)
         return true;
-
     runtime->points = calloc(runtime->point_count, sizeof(*runtime->points));
-    if (runtime->points == NULL) {
+    if (!runtime->points) {
         edge_set_error(error, error_size, "point memory allocation failed");
         return false;
     }
-    size_t point_output = 0U;
-    for (uint32_t point = 0U; point < config->item_count; ++point)
-        if (point_for_device(&config->items[point], device))
-            runtime->points[point_output++].item = &config->items[point];
-
-    if (device->protocol != iot_edge_v1_Protocol_PROTOCOL_MODBUS)
+    it = items;
+    size_t output = 0U;
+    while ((item = edge_device_items_next(&it)))
+        if (item->which_item == info->point_item_tag)
+            runtime->points[output++].item = item;
+    if (!(info->capabilities & EDGE_CAP_BATCH))
         return true;
 
     runtime->modbus_points = calloc(runtime->point_count, sizeof(*runtime->modbus_points));
@@ -276,22 +267,15 @@ static bool configure_single_device(edge_acquisition *acquisition,
     const edge_runtime_config *config = source->config;
     const iot_edge_v1_EndpointConfig *endpoint =
         edge_runtime_config_endpoint(config, device->endpoint_id.bytes);
-    if (endpoint == NULL || !endpoint->enabled ||
-        !edge_protocol_supported(device->protocol)) {
-        edge_set_error(error, error_size, "endpoint protocol is not supported");
-        return false;
-    }
-    if (device->protocol == iot_edge_v1_Protocol_PROTOCOL_S7 &&
-        (endpoint->transport != iot_edge_v1_Transport_TRANSPORT_ETHERNET ||
-         endpoint->mode != iot_edge_v1_LinkMode_LINK_MODE_TCP_CLIENT)) {
-        edge_set_error(error, error_size, "S7 requires TCP Client endpoint");
-        return false;
-    }
-
     edge_acquisition_device *runtime = &devices[output];
     runtime->owner = acquisition;
     runtime->endpoint = endpoint;
     runtime->config = device;
+    const edge_acq_protocol_descriptor *info = edge_driver_bind(runtime);
+    if (!endpoint || !endpoint->enabled || !info) {
+        edge_set_error(error, error_size, "endpoint protocol is not supported");
+        return false;
+    }
     runtime->raw_telemetry = source->raw_telemetry;
     runtime->external_io_enabled = source->external_io;
     memcpy(runtime->configuration_digest, config->digest,
@@ -299,62 +283,13 @@ static bool configure_single_device(edge_acquisition *acquisition,
     if (!configure_device_extio(config, devices, output, now_ms, error, error_size))
         return false;
 
-    runtime->derived = edge_derived_create(config, device->device_id.bytes);
     runtime->derived_deadline = INT64_MAX;
-    for (uint32_t i = 0U; i < config->item_count; ++i) {
-        const iot_edge_v1_ConfigItem *derived_item = &config->items[i];
-        if (derived_item->which_item == iot_edge_v1_ConfigItem_derived_point_tag &&
-            memcmp(derived_item->item.derived_point.device_id.bytes,
-                   device->device_id.bytes, 16U) == 0 &&
-            !runtime->derived) {
-            edge_set_error(error, error_size, "cannot allocate derived point state");
-            return false;
-        }
-    }
-
     runtime->industrial = device->industrial;
     memcpy(runtime->platform_id, source->platform_id, 16U);
     runtime->link = assign_link(links, link_count, endpoint, source);
-    if (!configure_device_points(config, runtime, error, error_size))
+    if (!configure_device_points(config, runtime, info, error, error_size))
         return false;
-
-    if (device->protocol == iot_edge_v1_Protocol_PROTOCOL_SL651)
-        return configure_sl651_device(devices, output, error, error_size);
-
-    for (size_t i = 0U; i < output; ++i) {
-        if (devices[i].link == runtime->link && devices[i].sl651) {
-            edge_set_error(error, error_size,
-                      "SL651 cannot share a physical stream with a polling protocol");
-            return false;
-        }
-    }
-    if (device->protocol == iot_edge_v1_Protocol_PROTOCOL_EXTERNAL_IO) {
-        /* Cached configurations load before platform negotiation. IO
-         * remains gated by external_io_enabled until the HelloAck. */
-        if (endpoint->transport != iot_edge_v1_Transport_TRANSPORT_EXTERNAL_IO ||
-            !runtime->extio || runtime->point_count) {
-            edge_set_error(error, error_size, "invalid standalone external IO device");
-            return false;
-        }
-        return true;
-    }
-
-    const edge_device_protocol protocol =
-        edge_acq_protocol_info(device->protocol)->device_protocol;
-    if (!edge_device_runtime_init(&runtime->runtime, protocol,
-                                  source->platform_id, device->device_id.bytes,
-                                  device->io_interval_ms,
-                                  device->report_interval_sec, now_ms,
-                                  &edge_acq_driver, runtime)) {
-        edge_set_error(error, error_size, "device runtime initialization failed");
-        return false;
-    }
-    /* Retain the S7 TCP Client session across configured read periods. */
-    runtime->runtime.s7_tcp_client =
-        protocol == EDGE_DEVICE_S7 &&
-        runtime->endpoint->transport == iot_edge_v1_Transport_TRANSPORT_ETHERNET &&
-        runtime->endpoint->mode == iot_edge_v1_LinkMode_LINK_MODE_TCP_CLIENT;
-    return true;
+    return runtime->driver->init(devices, output, now_ms, error, error_size);
 }
 
 bool edge_acquisition_apply_multi(edge_acquisition *acquisition,
@@ -440,13 +375,15 @@ bool edge_acquisition_apply_multi(edge_acquisition *acquisition,
     snprintf(detail, sizeof(detail), "platforms=%zu devices=%zu resources=%zu",
              source_count, output, link_count);
     edge_log_write("info", "config", "acquisition config applied", detail);
-    for (size_t index = 0U; index < output; ++index)
-        edge_log_local_config(devices[index].platform_id,
-                              devices[index].config->device_id.bytes,
-                              (unsigned)devices[index].config->protocol,
-                              (unsigned)devices[index].endpoint->transport,
-                              devices[index].runtime.io_interval_ms,
-                              devices[index].config->report_interval_sec);
+    for (size_t index = 0U; index < output; ++index) {
+        const edge_acquisition_device *device = &devices[index];
+        edge_log_local_config(device->platform_id,
+                              device->config->device_id.bytes,
+                              (unsigned)device->config->protocol,
+                              (unsigned)device->endpoint->transport,
+                              device->runtime.io_interval_ms,
+                              device->config->report_interval_sec);
+    }
     return true;
 }
 

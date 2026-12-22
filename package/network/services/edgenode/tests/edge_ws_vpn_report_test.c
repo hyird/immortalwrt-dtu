@@ -145,14 +145,14 @@ static void network_job_checks(edge_app *app) {
     iot_edge_v1_NetworkConfigRequest request = iot_edge_v1_NetworkConfigRequest_init_zero;
     request.request_id.size = 16;
     memcpy(request.request_id.bytes, change_id, 16);
-    owner->session_epoch = 1;
+    owner->identity.epoch = 1;
     for (unsigned i = 0; i < 2; ++i)
         edge_ws_network_probe_init(&app->sessions[i]);
     edge_ws_handle_network_config(owner, &request);
     const unsigned before = collected;
     edge_ws_network_inventory_changed(app);
-    ev_timer_stop(app->loop, &app->capability_timer);
-    ev_invoke(app->loop, &app->capability_timer, EV_TIMER);
+    ev_timer_stop(app->loop, &app->capabilities.timer);
+    ev_invoke(app->loop, &app->capabilities.timer, EV_TIMER);
     assert(collected == before);
     complete_change(app, false);
     assert(rejected[0] == 1 && !rejected[1]);
@@ -167,7 +167,7 @@ static void network_job_checks(edge_app *app) {
     assert(rejected[0] == 1 && !rejected[1]);
 
     edge_ws_handle_network_config(owner, &request);
-    owner->session_epoch = 2; /* re-enrolled before pending was visible */
+    owner->identity.epoch = 2; /* re-enrolled before pending was visible */
     transaction_pending = true;
     complete_change(app, true);
     ev_run(app->loop, EVRUN_NOWAIT);
@@ -175,6 +175,24 @@ static void network_job_checks(edge_app *app) {
     assert(probes[0] == 1 && probes[1] == 0);
     transaction_pending = false;
     ev_timer_stop(app->loop, &owner->network_probe.timer);
+
+    /* Stopping must release the parent endpoint without reporting failure
+     * or taking ownership of the detached worker. */
+    edge_ws_handle_network_config(owner, &request);
+    assert(app->network_job);
+    edge_ws_network_stop(app);
+    char byte;
+    assert(recv(notify_fd, &byte, sizeof(byte), MSG_DONTWAIT) == 0);
+    close(notify_fd);
+    ev_run(app->loop, EVRUN_NOWAIT);
+    assert(!app->network_job && rejected[0] == 1 && !rejected[1]);
+
+    /* By contrast, a worker exiting before its packet is a real failure. */
+    edge_ws_handle_network_config(owner, &request);
+    assert(app->network_job);
+    close(notify_fd);
+    ev_run(app->loop, EVRUN_NOWAIT);
+    assert(!app->network_job && rejected[0] == 2 && !rejected[1]);
 }
 
 int main(void) {
@@ -190,14 +208,14 @@ int main(void) {
         edge_session *session = &app->sessions[i];
         session->app = app;
         session->platform.config = &app->config.platforms[i];
-        session->websocket_open = session->enrolled = true;
+        session->websocket_open = session->identity.enrolled = true;
         edge_ws_queue_capability_report(session, true);
     }
     expect_delivered(0, 0);
     ev_run(app->loop, EVRUN_ONCE);
     expect_delivered(0, 0);
     assert(collected == 1U);
-    assert(ev_timer_remaining(app->loop, &app->capability_timer) == 1.);
+    assert(ev_timer_remaining(app->loop, &app->capabilities.timer) == 1.);
 
     /* The initial report must recover even if no further network event arrives. */
     network_ready = true;
@@ -232,28 +250,28 @@ int main(void) {
     /* Events every 100 ms must not extend the last quiet window past 2 s. */
     for (elapsed_ms = 0; elapsed_ms <= 2000U; elapsed_ms += 100U)
         edge_ws_network_inventory_changed(app);
-    const double remaining = ev_timer_remaining(app->loop, &app->capability_timer);
+    const double remaining = ev_timer_remaining(app->loop, &app->capabilities.timer);
     assert(remaining > 0.09 && remaining < 0.11);
     ev_run(app->loop, 0);
     assert(collected == before_credit + 2U);
     expect_delivered(2, 2); /* identical payloads do not send */
 
     edge_session *first = &app->sessions[0];
-    first->vpn_capability_ready = true;
-    strcpy(first->vpn_capability.public_key, "platform-key");
+    first->reporting.vpn_capability_ready = true;
+    strcpy(first->reporting.vpn_capability.public_key, "platform-key");
     edge_ws_vpn_capability_ready(first);
     ev_run(app->loop, 0);
     expect_delivered(3, 2);
     assert(seen_vpn[0] && !seen_vpn[1]);
 
     edge_session *second = &app->sessions[1];
-    second->enrolled = second->websocket_open = false;
+    second->identity.enrolled = second->websocket_open = false;
     edge_ws_clear_report_snapshots(second);
     link_up = false;
     edge_ws_network_inventory_changed(app);
     ev_run(app->loop, 0);
     expect_delivered(4, 2);
-    second->enrolled = second->websocket_open = true;
+    second->identity.enrolled = second->websocket_open = true;
     edge_ws_queue_capability_report(second, true);
     ev_run(app->loop, 0);
     expect_delivered(4, 3);
@@ -261,7 +279,7 @@ int main(void) {
 
     network_ready = false;
     edge_ws_network_inventory_changed(app);
-    struct ev_timer *timer = &app->capability_timer;
+    struct ev_timer *timer = &app->capabilities.timer;
     const unsigned delays[] = {1, 2, 4, 8, 16, 30, 30};
     for (size_t i = 0; i < sizeof(delays) / sizeof(delays[0]); ++i) {
         /* Expire the scheduled one-shot without waiting out the backoff. */

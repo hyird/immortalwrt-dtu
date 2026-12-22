@@ -10,6 +10,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "edge_file.h"
 #include "edge_firmware_internal.h"
 #include "edge_firmware_policy.h"
 #include "edge_firmware_stream.h"
@@ -117,17 +118,7 @@ static bool write_status(const firmware_transfer *job,
                              ? 100U
                              : (downloaded_bytes * 100U) / total_bytes);
     snprintf(value.message, sizeof(value.message), "%s", message != NULL ? message : "");
-    const int output = open(temporary, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (output < 0)
-        return false;
-    const ssize_t written = write(output, &value, sizeof(value));
-    const bool ok = written == (ssize_t)sizeof(value) && fsync(output) == 0;
-    close(output);
-    if (!ok || rename(temporary, path) != 0) {
-        unlink(temporary);
-        return false;
-    }
-    return true;
+    return edge_file_write_atomic(path, temporary, &value, sizeof(value));
 }
 
 static bool sha256_file(const char *path, uint8_t output[32]) {
@@ -176,9 +167,7 @@ static bool copy_file(const char *source, const char *destination, mode_t mode) 
         }
         ok = edge_write_all(output, buffer, (size_t)size);
     }
-    if (ok)
-        ok = fsync(output) == 0;
-    close(output);
+    ok = edge_file_seal(output, ok);
     close(input);
     if (!ok)
         unlink(destination);
@@ -397,18 +386,9 @@ edge_firmware_chunk_result edge_firmware_receive_chunk(
     }
     const uint64_t next_offset = transfer.offset + chunk->data.size;
 
-    size_t written_total = 0U;
-    while (written_total < chunk->data.size) {
-        const ssize_t written = pwrite(
-            transfer.image_fd, chunk->data.bytes + written_total,
-            chunk->data.size - written_total,
-            (off_t)(transfer.offset + written_total));
-        if (written < 0 && errno == EINTR)
-            continue;
-        if (written <= 0)
-            return fail_transfer("cannot write firmware WS chunk", error, error_size);
-        written_total += (size_t)written;
-    }
+    if (!edge_pwrite_all(transfer.image_fd, chunk->data.bytes, chunk->data.size,
+                         (off_t)transfer.offset))
+        return fail_transfer("cannot write firmware WS chunk", error, error_size);
     transfer.offset = next_offset;
     transfer.last_progress_ms = edge_monotonic_ms();
     (void)write_status(&transfer, iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_DOWNLOADING,
@@ -417,10 +397,10 @@ edge_firmware_chunk_result edge_firmware_receive_chunk(
         edge_set_error(error, error_size, "firmware WS chunk accepted");
         return EDGE_FIRMWARE_CHUNK_NEXT;
     }
-    if (fsync(transfer.image_fd) != 0)
-        return fail_transfer("cannot flush firmware image", error, error_size);
-    close(transfer.image_fd);
+    const bool sealed = edge_file_seal(transfer.image_fd, true);
     transfer.image_fd = -1;
+    if (!sealed)
+        return fail_transfer("cannot flush firmware image", error, error_size);
     (void)write_status(&transfer, iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_VERIFYING,
                        "verifying firmware sha256");
 
@@ -506,10 +486,8 @@ void edge_firmware_clear_traffic_flush(void) {
 
 void edge_firmware_mark_traffic_flushed(void) {
     const int output = open(FIRMWARE_TRAFFIC_FLUSHED, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (output < 0)
-        return;
-    (void)fsync(output);
-    close(output);
+    if (output >= 0)
+        (void)edge_file_seal(output, true);
 }
 
 bool edge_firmware_wait_traffic_flush(uint32_t timeout_ms) {

@@ -14,7 +14,20 @@ typedef struct {
     uint32_t item_count;
     uint32_t endpoint_count;
     uint32_t device_count;
+    struct edge_config_index *index; /* Loaded snapshots only. */
 } edge_runtime_config;
+
+/* A copyable cursor over one device's points and SL651 metadata, in snapshot
+ * order. Borrows both config and id. Items-only configs need no preparation. */
+typedef struct {
+    const edge_runtime_config *config;
+    const uint8_t *id;
+    uint32_t next, end;
+} edge_device_items;
+
+edge_device_items edge_runtime_config_device_items(const edge_runtime_config *config,
+                                                   const uint8_t id[16]);
+const iot_edge_v1_ConfigItem *edge_device_items_next(edge_device_items *items);
 
 void edge_runtime_config_free(edge_runtime_config *config);
 

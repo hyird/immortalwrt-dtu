@@ -39,15 +39,11 @@ static bool load_outbox(edge_spool *spool, const char *directory) {
             continue;
         }
         uint8_t *data = spool_read_file(path, EDGENODE_MAX_WS_MESSAGE, &size);
-        iot_edge_v1_Envelope envelope = iot_edge_v1_Envelope_init_zero;
-        const char *error = NULL;
-        bool entry_ok = true;
+        iot_edge_v1_Envelope envelope;
+        const bool decoded = edge_protocol_decode(data, size, &envelope, NULL);
+        bool entry_ok = decoded && edge_protocol_same_id(&envelope.platform_id, spool->platform_id);
         bool preserve = false;
-        if (data == NULL || !edge_protocol_decode(data, size, &envelope, &error) ||
-            envelope.platform_id.size != 16U ||
-            memcmp(envelope.platform_id.bytes, spool->platform_id, 16U) != 0)
-            entry_ok = false;
-        else {
+        if (entry_ok) {
             const uint8_t *ack_id = envelope.message_id.bytes;
             size_t ack_id_size = envelope.message_id.size;
             if (envelope.which_payload == iot_edge_v1_Envelope_telemetry_batch_tag &&
@@ -70,7 +66,8 @@ static bool load_outbox(edge_spool *spool, const char *directory) {
                 preserve = priority;
             }
         }
-        edge_protocol_release(&envelope);
+        if (decoded)
+            edge_protocol_release(&envelope);
         if (preserve) {
             free(data);
             closedir(input);
@@ -105,7 +102,7 @@ bool edge_spool_restore_outbox(edge_spool *spool, size_t maximum_bytes) {
 bool edge_spool_outbox_put(edge_spool *spool, const uint8_t message_id[16],
                            const uint8_t *envelope, size_t envelope_size) {
     return edge_spool_outbox_put_priority(spool, message_id, envelope,
-                                          envelope_size, false);
+                                          envelope_size, false) != EDGE_SPOOL_REJECTED;
 }
 
 /* IPC retries create a fresh outer Envelope, but its protected business
@@ -150,27 +147,25 @@ done:
     return same;
 }
 
-bool edge_spool_outbox_put_priority(edge_spool *spool,
-                                    const uint8_t message_id[16],
-                                    const uint8_t *envelope, size_t envelope_size,
-                                    bool priority) {
+edge_spool_put_result edge_spool_outbox_put_priority(edge_spool *spool,
+    const uint8_t message_id[16], const uint8_t *envelope, size_t envelope_size,
+    bool priority) {
     if (spool == NULL || message_id == NULL || envelope == NULL ||
         envelope_size == 0U || envelope_size > EDGENODE_MAX_WS_MESSAGE)
-        return false;
+        return EDGE_SPOOL_REJECTED;
     const edge_memory_message *existing =
         edge_memory_outbox_find(&spool->outbox, message_id);
     if (existing != NULL)
-        return !existing->priority || same_protected_payload(existing, envelope, envelope_size);
+        return !existing->priority || same_protected_payload(existing, envelope, envelope_size)
+            ? EDGE_SPOOL_DUPLICATE : EDGE_SPOOL_REJECTED;
     if (envelope_size > spool->outbox.maximum_bytes)
-        return false;
+        return EDGE_SPOOL_REJECTED;
     (void)edge_spool_outbox_first(spool);
     while (spool->outbox.bytes > spool->outbox.maximum_bytes - envelope_size) {
         const edge_memory_message *oldest =
             edge_memory_outbox_oldest_regular(&spool->outbox);
-        if (oldest == NULL)
-            return false;
-        if (!edge_spool_outbox_ack(spool, oldest->message_id))
-            return false;
+        if (oldest == NULL || !edge_spool_outbox_ack(spool, oldest->message_id))
+            return EDGE_SPOOL_REJECTED;
         syslog(LOG_WARNING, "platform outbox limit reached; removed oldest nanopb message");
         edge_log_local_fault(spool->platform_id, NULL, 0U,
                              EDGE_LOCAL_FAULT_OUTBOX_EVICT, 1U);
@@ -178,19 +173,19 @@ bool edge_spool_outbox_put_priority(edge_spool *spool,
     char outbox[192];
     char name[36];
     if (!spool_path(outbox, sizeof(outbox), spool->directory, "outbox"))
-        return false;
+        return EDGE_SPOOL_REJECTED;
     id_name(message_id, name);
     if (!edge_spool_write(outbox, name, envelope, envelope_size))
-        return false;
+        return EDGE_SPOOL_REJECTED;
     (void)edge_spool_outbox_first(spool);
     if (!edge_memory_outbox_put_priority(&spool->outbox, message_id, envelope,
                                          envelope_size, priority)) {
         char path[232];
         if (spool_path(path, sizeof(path), outbox, name))
             unlink(path);
-        return false;
+        return EDGE_SPOOL_REJECTED;
     }
-    return true;
+    return EDGE_SPOOL_INSERTED;
 }
 
 const edge_memory_message *edge_spool_outbox_first(edge_spool *spool) {

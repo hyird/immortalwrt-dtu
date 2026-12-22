@@ -189,7 +189,9 @@ static void verify_shared_resources(void) {
             .config = &configs[index],
         };
     }
-    edge_acquisition *acquisition = edge_acquisition_create(telemetry, command, NULL);
+    edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = telemetry, .command = command},
+    });
     assert(acquisition != NULL);
     char error[256] = {0};
     assert(edge_acquisition_apply_multi(acquisition, sources, 4U, monotonic_ms(),
@@ -303,8 +305,9 @@ static void verify_sl651_commit(void) {
     values[4].item.sl651_element.guide.size = 2;
     memset(values[4].item.sl651_element.guide.bytes, 0xF3, 2);
     config.item_count = 5;
-    edge_acquisition *acquisition = edge_acquisition_create(sl651_store_report, sl651_store_command, NULL); assert(acquisition);
-    edge_acquisition_set_sample_callback(acquisition, gateway_sample);
+    edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = sl651_store_report, .command = sl651_store_command, .sample = gateway_sample},
+    }); assert(acquisition);
     char error[256] = {0}; assert(edge_acquisition_apply(acquisition, &config, monotonic_ms(), error, sizeof(error)));
     const uint8_t platform[16] = {0};
     assert(edge_acquisition_set_raw_telemetry(acquisition, platform, raw_fixture));
@@ -565,8 +568,9 @@ static void verify_complete_acquisition_record(bool s7, bool link_debug, bool de
             point->scale = 1.0;
         }
     }
-    edge_acquisition *acquisition = edge_acquisition_create(store_response_record, command, NULL);
-    edge_acquisition_set_debug_callback(acquisition, record_debug);
+    edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = store_response_record, .command = command, .debug = record_debug},
+    });
     assert(acquisition != NULL);
     char error[256] = {0};
     assert(edge_acquisition_apply(acquisition, &config, monotonic_ms(), error, sizeof(error)));
@@ -901,8 +905,9 @@ static void verify_s7_timeout_retry_over_loopback(void) {
     iot_edge_v1_ConfigItem values[3];
     edge_runtime_config config = make_s7_config(values, ntohs(address.sin_port), 1U,
                                                 false, 300U);
-    edge_acquisition *acquisition = edge_acquisition_create(count_s7_telemetry,
-                                                              command, NULL);
+    edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = count_s7_telemetry, .command = command},
+    });
     assert(acquisition != NULL);
     s7_test_records = 0U;
     char error[256] = {0};
@@ -948,8 +953,9 @@ static void verify_s7_invalid_response_retry_over_loopback(void) {
     iot_edge_v1_ConfigItem values[3];
     edge_runtime_config config = make_s7_config(values, ntohs(address.sin_port), 1U,
                                                 false, 1U);
-    edge_acquisition *acquisition = edge_acquisition_create(count_s7_telemetry,
-                                                              command, NULL);
+    edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = count_s7_telemetry, .command = command},
+    });
     assert(acquisition != NULL);
     s7_test_records = 0U;
     s7_invalid_responses = 0U;
@@ -1028,10 +1034,9 @@ static void verify_s7_full_and_invalid_scans(void) {
             values, ntohs(address.sin_port), TEST_S7_POINT_COUNT, undecodable, 1U);
         s7_test_records = 0U;
         s7_invalid_responses = 0U;
-        edge_acquisition *acquisition = edge_acquisition_create(
-            scenario == TEST_S7_RESPONSE_VALID ? verify_s7_full_telemetry
-                                                : count_s7_telemetry,
-            command, NULL);
+        edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = scenario == TEST_S7_RESPONSE_VALID ? verify_s7_full_telemetry : count_s7_telemetry, .command = command},
+    });
         assert(acquisition != NULL);
         char error[256] = {0};
         assert(edge_acquisition_apply(acquisition, &config, monotonic_ms(),
@@ -1171,7 +1176,9 @@ static void verify_industrial_acquisition(iot_edge_v1_Protocol protocol, bool va
     config.item_count = 4U;
     industrial_expected_points = 2U;
     industrial_records = industrial_commands = 0;
-    edge_acquisition *acquisition = edge_acquisition_create(industrial_telemetry, industrial_command, NULL);
+    edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = industrial_telemetry, .command = industrial_command},
+    });
     char error[256] = {0}; assert(acquisition);
     assert(edge_acquisition_apply(acquisition, &config, monotonic_ms(), error, sizeof(error)));
     const uint8_t platform[16] = {0};
@@ -1320,8 +1327,9 @@ static void verify_stale_deadline_over_ipc(void) {
     items[2].item.modbus_register.writable = true;
     deadline_ipc_results = 0U;
     char error[256] = {0};
-    edge_acquisition *acquisition = edge_acquisition_create(telemetry,
-                                                              deadline_ipc_command, NULL);
+    edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = telemetry, .command = deadline_ipc_command},
+    });
     assert(acquisition != NULL);
     assert(edge_acquisition_apply(acquisition, &config, monotonic_ms(),
                                   error, sizeof(error)));
@@ -1391,8 +1399,9 @@ static void verify_pty_partial_write_is_not_replayed(void) {
     items[2].item.modbus_register.writable = true;
     deadline_ipc_results = 0U;
     char error[256] = {0};
-    edge_acquisition *acquisition = edge_acquisition_create(telemetry,
-                                                              deadline_ipc_command, NULL);
+    edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = telemetry, .command = deadline_ipc_command},
+    });
     assert(acquisition != NULL);
     assert(edge_acquisition_apply(acquisition, &config, monotonic_ms(),
                                   error, sizeof(error)));
@@ -1587,10 +1596,10 @@ static void verify_configured_cadence_over_loopback(bool s7, bool explicit_inter
     items[1].item.device.io_interval_ms = explicit_interval ? 3000U : 0U;
     items[1].item.device.report_interval_sec = explicit_interval ? 300U : 3U;
     cadence_fixture fixture = {.s7 = s7};
-    edge_acquisition *acquisition = edge_acquisition_create(
-        cadence_telemetry, command, &fixture);
+    edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = cadence_telemetry, .command = command, .sample = cadence_sample}, .context = &fixture,
+    });
     assert(acquisition != NULL);
-    edge_acquisition_set_sample_callback(acquisition, cadence_sample);
     char error[256] = {0};
     assert(edge_acquisition_apply(acquisition, &config, monotonic_ms(),
                                   error, sizeof(error)));
@@ -1722,10 +1731,10 @@ static void verify_modbus_incomplete_scan_not_reported(void) {
     config.item_count = 4U;
     complete_modbus_records = 0U;
     gateway_samples = 0;
-    edge_acquisition *acquisition = edge_acquisition_create(
-        complete_modbus_telemetry, command, NULL);
+    edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = complete_modbus_telemetry, .command = command, .sample = gateway_sample},
+    });
     assert(acquisition != NULL);
-    edge_acquisition_set_sample_callback(acquisition, gateway_sample);
     char error[256] = {0};
     if (!edge_acquisition_apply(acquisition, &config, monotonic_ms(),
                                 error, sizeof(error))) {
@@ -1829,8 +1838,9 @@ static void verify_acknowledged_write_with_offline_readback(void) {
     acknowledged_readback_results = 0U;
     acknowledged_readback_message[0] = '\0';
     char error[256] = {0};
-    edge_acquisition *acquisition = edge_acquisition_create(
-        telemetry, acknowledged_readback_command, NULL);
+    edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = telemetry, .command = acknowledged_readback_command},
+    });
     assert(acquisition != NULL);
     assert(edge_acquisition_apply(acquisition, &config, monotonic_ms(),
                                   error, sizeof(error)));
@@ -1916,7 +1926,9 @@ static void verify_write_priority_across_devices(void) {
     config.device_count = 2U;
 
     priority_telemetry_records = priority_command_results = 0U;
-    edge_acquisition *acquisition = edge_acquisition_create(priority_telemetry, priority_command, NULL);
+    edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = priority_telemetry, .command = priority_command},
+    });
     assert(acquisition != NULL);
     char error[256] = {0};
     assert(edge_acquisition_apply(acquisition, &config, monotonic_ms(), error, sizeof(error)));
@@ -2093,9 +2105,10 @@ static void verify_worker_kill_and_old_command_not_replayed(void) {
     items[2].item.modbus_register.writable = true;
     const uint8_t platform[16] = {0U};
     char error[256] = {0};
-    edge_acquisition *acquisition = edge_acquisition_create(telemetry, command, NULL);
+    edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = telemetry, .command = command, .serial = serial_event}, .serial_path = path, .serial_rs485 = false,
+    });
     assert(acquisition != NULL);
-    edge_acquisition_enable_serial_debug(acquisition, path, false, serial_event);
     assert(edge_acquisition_apply(acquisition, &config, monotonic_ms(),
                                   error, sizeof(error)));
     assert(edge_acquisition_start(acquisition, error, sizeof(error)));
@@ -2159,8 +2172,9 @@ static void verify_serial_debug(void) {
     edge_runtime_config config = make_config(values);
     make_serial_config(values, 9600);
     edge_copy_text(values[0].item.endpoint.serial.channel, sizeof(values[0].item.endpoint.serial.channel), path);
-    edge_acquisition *acquisition = edge_acquisition_create(telemetry, command, NULL);
-    edge_acquisition_enable_serial_debug(acquisition, path, false, serial_event);
+    edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = telemetry, .command = command, .serial = serial_event}, .serial_path = path, .serial_rs485 = false,
+    });
     char error[256] = {0};
     assert(edge_acquisition_apply(acquisition, &config, monotonic_ms(), error, sizeof(error)));
     assert(edge_acquisition_start(acquisition, error, sizeof(error)));
@@ -2270,10 +2284,10 @@ static void verify_command_expiry_while_serial_is_paused(void) {
     deadline_ipc_results = 0U;
     const uint8_t platform[16] = {0U};
     char error[256] = {0};
-    edge_acquisition *acquisition = edge_acquisition_create(telemetry,
-                                                              deadline_ipc_command, NULL);
+    edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = telemetry, .command = deadline_ipc_command, .serial = serial_event}, .serial_path = path, .serial_rs485 = false,
+    });
     assert(acquisition != NULL);
-    edge_acquisition_enable_serial_debug(acquisition, path, false, serial_event);
     assert(edge_acquisition_apply(acquisition, &config, monotonic_ms(),
                                   error, sizeof(error)));
     assert(edge_acquisition_start(acquisition, error, sizeof(error)));
@@ -2404,7 +2418,9 @@ static void verify_external_io_independent_of_protocol(bool standalone) {
         values[2] = values[3]; config.item_count = 3;
     }
     edge_acquisition_source source = {.platform_id = platform_id, .config = &config, .raw_telemetry = true, .external_io = true};
-    edge_acquisition *acquisition = edge_acquisition_create(external_io_telemetry, command, NULL);
+    edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = external_io_telemetry, .command = command},
+    });
     assert(acquisition);
     char error[256] = {0};
     if (standalone) source.external_io = false;
@@ -2479,7 +2495,9 @@ static void verify_external_io_current(void) {
         point->kind = iot_edge_v1_ExternalIoKind_EXTERNAL_IO_AI;
         config.item_count = 3;
         edge_acquisition_source source = {.platform_id = platform_id, .config = &config, .raw_telemetry = true, .external_io = true};
-        edge_acquisition *acquisition = edge_acquisition_create(external_io_current_telemetry, command, NULL);
+        edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = external_io_current_telemetry, .command = command},
+    });
         assert(acquisition);
         char error[256] = {0};
         assert(edge_acquisition_apply_multi(acquisition, &source, 1U, monotonic_ms(), error, sizeof(error)));
@@ -2526,7 +2544,9 @@ static void verify_external_io_command_readback(bool standalone) {
         values[2] = values[3]; config.item_count = 3;
     }
     edge_acquisition_source source = {.platform_id = platform_id, .config = &config, .raw_telemetry = true, .external_io = true};
-    edge_acquisition *acquisition = edge_acquisition_create(telemetry, external_io_command_callback, NULL);
+    edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = telemetry, .command = external_io_command_callback},
+    });
     assert(acquisition);
     char error[256] = {0};
     const uint8_t other_platform[16] = {7U};
@@ -2566,7 +2586,9 @@ static void verify_node_io_without_device(void) {
     const uint8_t platform[16]={0x61}, command_id[16]={0x62};
     edge_runtime_config config={0};
     edge_acquisition_source source={.platform_id=platform,.config=&config,.raw_telemetry=true,.external_io=true};
-    edge_acquisition *acquisition=edge_acquisition_create(telemetry,node_io_result,NULL);
+    edge_acquisition *acquisition=edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = telemetry, .command = node_io_result},
+    });
     char error[256]={0};
     assert(acquisition && edge_acquisition_apply_multi(acquisition,&source,1U,monotonic_ms(),error,sizeof(error)));
     assert(edge_acquisition_start(acquisition,error,sizeof(error)));
@@ -2660,7 +2682,9 @@ static void verify_swap_drains_other_platform_writes(void) {
         {.platform_id = fixture.writer, .config = &config},
     };
     char error[256] = {0};
-    edge_acquisition *active = edge_acquisition_create(telemetry, swap_write_result, &fixture);
+    edge_acquisition *active = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = telemetry, .command = swap_write_result}, .context = &fixture,
+    });
     fixture.active = active;
     assert(active && edge_acquisition_apply_multi(active, sources, 2U, monotonic_ms(),
                                                    error, sizeof(error)));
@@ -2686,7 +2710,9 @@ static void verify_swap_drains_other_platform_writes(void) {
     assert(poll(&completed, 1U, 3000) == 1 && (completed.revents & POLLIN));
 
     sources[0].config = &config;
-    edge_acquisition *replacement = edge_acquisition_create(telemetry, swap_write_result, &fixture);
+    edge_acquisition *replacement = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = telemetry, .command = swap_write_result}, .context = &fixture,
+    });
     assert(replacement && edge_acquisition_apply_multi(replacement, sources, 2U, monotonic_ms(),
                                                        error, sizeof(error)));
     const pid_t responder = fork();
@@ -2727,7 +2753,9 @@ static void verify_io_swap_waits_for_current_read(void) {
     (void)unlink(signal_path);
     edge_test_io_read_delay_ms = 600;
     edge_test_io_read_signal_path = signal_path;
-    edge_acquisition *acquisition = edge_acquisition_create(telemetry, command, NULL);
+    edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = telemetry, .command = command},
+    });
     char error[256] = {0};
     assert(acquisition && edge_acquisition_apply_multi(acquisition, &source, 1, monotonic_ms(), error, sizeof(error)));
     assert(edge_acquisition_start(acquisition, error, sizeof(error)));
@@ -2776,11 +2804,12 @@ static void verify_record_ids_without_entropy(void) {
     iot_edge_v1_ConfigItem items[3];
     edge_runtime_config config = make_config(items);
     items[1].item.device.debug_enabled = true;
-    edge_acquisition *acquisition = edge_acquisition_create(telemetry, command, NULL);
+    edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = telemetry, .command = command, .debug = fallback_debug_packet},
+    });
     assert(acquisition != NULL);
     char error[256] = {0};
     assert(edge_acquisition_apply(acquisition, &config, monotonic_ms(), error, sizeof(error)));
-    edge_acquisition_set_debug_callback(acquisition, fallback_debug_packet);
     const uint8_t payload = 0x42U;
     edge_acq_debug_packet(&acquisition->devices[0], NULL, "RX", &payload, 1U, true, false);
     assert(fallback_id_sequence(fallback_debug_packet_id) ==
@@ -2833,7 +2862,9 @@ static void verify_stopped_worker_not_renewed_by_dtu(void) {
     iot_edge_v1_ConfigItem items[3];
     edge_runtime_config config = make_config(items);
     dtu_flood_fixture fixture = {.fd = -1};
-    edge_acquisition *acquisition = edge_acquisition_create(telemetry, command, &fixture);
+    edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = telemetry, .command = command, .dtu = flood_dtu_event}, .context = &fixture,
+    });
     assert(acquisition != NULL);
     char error[256] = {0};
     assert(edge_acquisition_apply(acquisition, &config, monotonic_ms(), error, sizeof(error)));
@@ -2856,7 +2887,6 @@ static void verify_stopped_worker_not_renewed_by_dtu(void) {
     acquisition_init_message(&fixture.message, EDGE_ACQUISITION_EVENT_DTU,
                               sizeof(fixture.message.payload.dtu_status));
     fixture.message.payload.dtu_status.channel_id.size = 16U;
-    edge_acquisition_set_dtu_callback(acquisition, flood_dtu_event);
     const size_t size = acquisition_message_size(fixture.message.payload_size);
     assert(send(fixture.fd, &fixture.message, size, 0) == (ssize_t)size);
     edge_acquisition_tick(acquisition, monotonic_ms());
@@ -2919,7 +2949,9 @@ static void flood_sample_with_progress(void *context, const uint8_t platform[16]
 
 static void verify_worker_progress_with_saturated_ipc(void) {
     progress_fixture fixture = {0};
-    edge_acquisition *acquisition = edge_acquisition_create(telemetry, command, &fixture);
+    edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = telemetry, .command = command, .sample = flood_sample_with_progress}, .context = &fixture,
+    });
     assert(acquisition != NULL);
     int ipc[2], request[2], done[2];
     assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, ipc) == 0);
@@ -2963,7 +2995,6 @@ static void verify_worker_progress_with_saturated_ipc(void) {
     close(done[1]);
     acquisition->worker_pid = child;
     acquisition->worker_fd = ipc[0];
-    edge_acquisition_set_sample_callback(acquisition, flood_sample_with_progress);
 
     /* The child publishes through the real progress path while the data
      * FIFO is full and the previous timestamp reaches the watchdog cutoff. */
@@ -3009,7 +3040,9 @@ static void verify_dtu_only_worker_progress_and_forwarding(void) {
     dtu->south_port = ntohs(south_address.sin_port);
     dtu->south_mode = iot_edge_v1_LinkMode_LINK_MODE_TCP_CLIENT;
     edge_runtime_config config = {.revision = 1U, .items = &item, .item_count = 1U};
-    edge_acquisition *acquisition = edge_acquisition_create(telemetry, command, NULL);
+    edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = telemetry, .command = command},
+    });
     assert(acquisition != NULL);
     char error[256] = {0};
     assert(edge_acquisition_apply(acquisition, &config, monotonic_ms(), error, sizeof(error)));
@@ -3060,7 +3093,9 @@ static void verify_heartbeat_budget_preserves_shared_io(void) {
     set_id(&items[5].item.modbus_register.device_id, device_b);
     config.item_count = 6U;
     config.endpoint_count = config.device_count = 2U;
-    edge_acquisition *acquisition = edge_acquisition_create(telemetry, command, NULL);
+    edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = telemetry, .command = command},
+    });
     assert(acquisition != NULL);
     char error[256] = {0};
     assert(edge_acquisition_apply(acquisition, &config, monotonic_ms(), error, sizeof(error)));
@@ -3189,8 +3224,9 @@ static void verify_scheduled_modbus_heartbeat_deferrals(void) {
     items[1].item.device.heartbeat_payload.size = 8U;
     memset(items[1].item.device.heartbeat_payload.bytes, 0x55, 8U);
     items[2].item.modbus_register.writable = true;
-    edge_acquisition *acquisition = edge_acquisition_create(
-        priority_telemetry, acknowledged_readback_command, NULL);
+    edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = priority_telemetry, .command = acknowledged_readback_command},
+    });
     assert(acquisition != NULL);
     uint64_t schedule = monotonic_ms();
     char error[256] = {0};
@@ -3283,7 +3319,9 @@ static void verify_scheduled_fins_heartbeat_handshake(void) {
     point->length = 4U;
     point->scale = 1.0;
     point->decimals = -1;
-    edge_acquisition *acquisition = edge_acquisition_create(industrial_telemetry, command, NULL);
+    edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = industrial_telemetry, .command = command},
+    });
     assert(acquisition != NULL);
     const uint64_t schedule = monotonic_ms();
     char error[256] = {0};
@@ -3342,9 +3380,10 @@ static void count_ipc_sample(void *context, const uint8_t platform[16],
 
 static void verify_ipc_frame_boundaries(void) {
     unsigned delivered = 0;
-    edge_acquisition *acquisition = edge_acquisition_create(telemetry, command, &delivered);
+    edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = telemetry, .command = command, .sample = count_ipc_sample}, .context = &delivered,
+    });
     assert(acquisition);
-    edge_acquisition_set_sample_callback(acquisition, count_ipc_sample);
     int channel[2];
     assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, channel) == 0);
     acquisition->worker_fd = channel[0];
@@ -3437,7 +3476,9 @@ int main(void) {
     verify_acquisition_audit_regressions();
     iot_edge_v1_ConfigItem values[3];
     edge_runtime_config config = make_config(values);
-    edge_acquisition *acquisition = edge_acquisition_create(telemetry, command, NULL);
+    edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = telemetry, .command = command},
+    });
     assert(acquisition != NULL);
     char error[256] = {0};
     assert(edge_acquisition_apply(acquisition, &config, monotonic_ms(),

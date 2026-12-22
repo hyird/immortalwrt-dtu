@@ -1,4 +1,4 @@
-#include "edge_app_internal.h"
+#include "edge_app_services.h"
 #include "edge_ws_system.h"
 #include "edge_mutation.h"
 #include "edge_util.h"
@@ -8,7 +8,7 @@
 #include <string.h>
 
 const char *edge_ws_mutation_error(const edge_app *app, bool network_request) {
-    switch (edge_mutation_check(app->network_job != NULL, network_request, edge_ws_vpn_mutating(app))) {
+    switch (edge_mutation_check(edge_app_network_job(app) != NULL, network_request, edge_ws_vpn_mutating(app))) {
     case EDGE_MUTATION_NETWORK_BUSY:
         return network_request ? "another network change is waiting for confirmation"
                                : "network configuration is waiting for confirmation";
@@ -32,8 +32,7 @@ static void send_vpn_result(edge_session *session,
     if (!output)
         return;
     iot_edge_v1_VpnConfigResult *result = &output->payload.vpn_config_result;
-    edge_protocol_set_bytes(&result->request_id, sizeof(result->request_id.bytes),
-                            request_id, 16U);
+    edge_protocol_set_id(&result->request_id, request_id);
     result->config_version = config_version;
     result->applied = applied;
     if (!applied) {

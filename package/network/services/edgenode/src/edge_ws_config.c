@@ -77,7 +77,7 @@ void edge_ws_handle_config(edge_session *session,
         edge_ws_buffers *buffers = edge_ws_workspace(session);
         iot_edge_v1_ConfigItem *item = &envelope->payload.config_item;
         if ((item->which_item == iot_edge_v1_ConfigItem_external_io_tag &&
-             !session->external_io) ||
+             !session->identity.external_io) ||
             !edge_spool_config_put(&session->platform.spool, item, buffers->wire, sizeof(buffers->wire)))
             send_config_result(session, item->revision, false,
                                "config_item_invalid",

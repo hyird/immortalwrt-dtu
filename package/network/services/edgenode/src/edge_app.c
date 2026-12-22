@@ -19,16 +19,6 @@ static void traffic_ready(struct ev_loop *loop, struct ev_io *watcher, int event
     edge_traffic_drain(&app->traffic);
 }
 
-edge_session *edge_app_session(edge_app *app,
-                               const uint8_t platform_id[16]) {
-    if (app == NULL || platform_id == NULL)
-        return NULL;
-    for (size_t index = 0U; index < app->config.platform_count; ++index)
-        if (memcmp(app->sessions[index].platform.config->id, platform_id, 16U) == 0)
-            return &app->sessions[index];
-    return NULL;
-}
-
 static void uplink_recovered(void *context) {
     edge_app *app = context;
     const uint64_t now_ms = edge_monotonic_ms();
@@ -51,11 +41,11 @@ static void status_timer(struct ev_loop *loop, struct ev_timer *timer, int event
             .staging_config = &session->platform.spool.staging_config,
             .outbox = &session->platform.spool.outbox,
             .phase = session->retry.phase,
-            .last_heartbeat_ms = session->last_report_ms,
-            .last_inbound_ms = session->last_inbound_ms,
-            .heartbeat_interval_sec = session->report_interval_sec,
+            .last_heartbeat_ms = session->heartbeat.last_report_ms,
+            .last_inbound_ms = session->heartbeat.last_inbound_ms,
+            .heartbeat_interval_sec = session->heartbeat.interval_sec,
             .websocket_open = session->websocket_open,
-            .enrolled = session->enrolled,
+            .enrolled = session->identity.enrolled,
         };
     }
     const edge_status_snapshot snapshot = {
@@ -144,7 +134,7 @@ void edge_app_destroy(edge_app *app) {
     if (app->traffic.event_fd >= 0) ev_io_stop(app->loop, &app->traffic_io);
     edge_network_watch_close(app->network_watch);
     app->network_watch = NULL;
-    ev_timer_stop(app->loop, &app->capability_timer);
+    ev_timer_stop(app->loop, &app->capabilities.timer);
     edge_traffic_close(&app->traffic);
     ev_timer_stop(app->loop, &app->acquisition_timer);
     ev_timer_stop(app->loop, &app->status_timer);

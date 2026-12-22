@@ -71,7 +71,16 @@ static bool payload_valid(const edge_acquisition_message *message) {
     case EDGE_ACQUISITION_CONTROL_SERIAL:
         return size == sizeof(message->payload.serial_request);
     case EDGE_ACQUISITION_CONTROL_COMMAND:
-        return size == sizeof(message->payload.command_request);
+        return size == sizeof(message->payload.command_request) &&
+               message->payload.command_request.command_id.size == 16U &&
+               message->payload.command_request.has_start_before_ms &&
+               message->payload.command_request.values_count > 0U &&
+               message->payload.command_request.values_count <=
+                   sizeof(message->payload.command_request.values) / sizeof(message->payload.command_request.values[0]);
+    case EDGE_ACQUISITION_CONTROL_WRITE:
+        return size == sizeof(message->payload.write) &&
+               message->payload.write.value_size <= sizeof(message->payload.write.value) &&
+               memchr(message->payload.write.element_id, 0, sizeof(message->payload.write.element_id));
     case EDGE_ACQUISITION_CONTROL_EXTERNAL_IO_COMMIT:
     case EDGE_ACQUISITION_CONTROL_EXTERNAL_IO_COMMAND_COMMIT:
     case EDGE_ACQUISITION_CONTROL_SL651_COMMAND_COMMIT:
@@ -125,7 +134,7 @@ static bool send_flag(edge_acquisition *acquisition, edge_acquisition_message_ty
 }
 
 bool edge_acquisition_set_gateway_enabled(edge_acquisition *acquisition, bool enabled) {
-    if (!acquisition || (enabled && !acquisition->sample_callback) ||
+    if (!acquisition || (enabled && !acquisition->callbacks.sample) ||
         !send_flag(acquisition, EDGE_ACQUISITION_CONTROL_GATEWAY, NULL, enabled))
         return false;
     acquisition->gateway_enabled = enabled;
@@ -175,12 +184,19 @@ bool edge_acq_ipc_quiesced(edge_acquisition *acquisition) {
 
 bool edge_acq_ipc_command(edge_acquisition *acquisition, const edge_acq_command *input,
                           char *error, size_t error_size) {
-    edge_acquisition_message *message = begin_message(acquisition,
-        EDGE_ACQUISITION_CONTROL_COMMAND, input->platform_id, sizeof(*input->request));
-    message->command_start_before_monotonic_ms = input->start_before_monotonic_ms;
-    message->mapping_valid_until_monotonic_ms = input->mapping_valid_until_monotonic_ms;
-    message->command_clock_generation = input->command_clock_generation;
-    message->payload.command_request = *input->request;
+    if (input->write) {
+        edge_acquisition_message *message = begin_message(acquisition,
+            EDGE_ACQUISITION_CONTROL_WRITE, input->platform_id, sizeof(*input->write));
+        memcpy(message->device_id, input->device_id, 16U);
+        message->payload.write = *input->write;
+    } else {
+        edge_acquisition_message *message = begin_message(acquisition,
+            EDGE_ACQUISITION_CONTROL_COMMAND, input->platform_id, sizeof(*input->request));
+        message->command_start_before_monotonic_ms = input->start_before_monotonic_ms;
+        message->mapping_valid_until_monotonic_ms = input->mapping_valid_until_monotonic_ms;
+        message->command_clock_generation = input->command_clock_generation;
+        message->payload.command_request = *input->request;
+    }
     if (transmit(acquisition, MSG_DONTWAIT))
         return true;
     edge_set_error(error, error_size,
@@ -369,11 +385,11 @@ static bool worker_command_result(void *context, const uint8_t platform_id[16],
 }
 
 void edge_acq_ipc_bind_worker(edge_acquisition *acquisition) {
-    acquisition->debug = worker_debug;
-    acquisition->telemetry = worker_telemetry;
-    acquisition->command = worker_command_result;
-    if (acquisition->sample_callback)
-        acquisition->sample_callback = worker_sample;
+    acquisition->callbacks.debug = worker_debug;
+    acquisition->callbacks.telemetry = worker_telemetry;
+    acquisition->callbacks.command = worker_command_result;
+    if (acquisition->callbacks.sample)
+        acquisition->callbacks.sample = worker_sample;
     acquisition->callback_context = acquisition;
 }
 
@@ -404,28 +420,43 @@ bool edge_acq_ipc_control(edge_acquisition *acquisition, bool *stop) {
         edge_acq_apply_telemetry_format(acquisition, platform, message->payload.telemetry[0] != 0);
         break;
     case EDGE_ACQUISITION_CONTROL_EXTERNAL_IO_COMMIT:
-        edge_acq_extio_commit_record(edge_acq_find_device(acquisition, platform, message->device_id),
-                                     message->payload.telemetry);
-        break;
     case EDGE_ACQUISITION_CONTROL_EXTERNAL_IO_COMMAND_COMMIT:
-        edge_acq_extio_commit_command(acquisition, platform,
-            edge_acq_find_device(acquisition, platform, message->device_id), message->payload.telemetry);
-        break;
     case EDGE_ACQUISITION_CONTROL_SL651_COMMIT:
-        edge_acq_sl651_commit_report(edge_acq_find_device(acquisition, platform, message->device_id),
-                                     message->report_token, message->report_part);
+    case EDGE_ACQUISITION_CONTROL_SL651_COMMAND_COMMIT: {
+        edge_acquisition_device *device = edge_acq_find_device(acquisition, platform, message->device_id);
+        const bool local = message->type == EDGE_ACQUISITION_CONTROL_EXTERNAL_IO_COMMIT ||
+                           message->type == EDGE_ACQUISITION_CONTROL_EXTERNAL_IO_COMMAND_COMMIT;
+        const edge_driver_receipt receipt = {
+            .id = message->payload.telemetry,
+            .token = message->report_token, .part = message->report_part,
+            .command = message->type == EDGE_ACQUISITION_CONTROL_EXTERNAL_IO_COMMAND_COMMIT ||
+                       message->type == EDGE_ACQUISITION_CONTROL_SL651_COMMAND_COMMIT,
+        };
+        const edge_driver_ops *driver = local ? &edge_local_driver : &edge_passive_driver;
+        if (local || (device && device->driver == driver))
+            driver->commit(acquisition, platform, device, &receipt);
         break;
-    case EDGE_ACQUISITION_CONTROL_SL651_COMMAND_COMMIT:
-        edge_acq_sl651_commit_command(edge_acq_find_device(acquisition, platform, message->device_id),
-                                      message->payload.telemetry);
-        break;
+    }
     case EDGE_ACQUISITION_CONTROL_SERIAL:
         edge_acq_serial_control(acquisition, platform, &message->payload.serial_request);
         break;
+    case EDGE_ACQUISITION_CONTROL_WRITE: {
+        const edge_write_command *write = &message->payload.write;
+        const edge_acq_command input = {
+            .platform_id = platform, .device_id = message->device_id, .write = write,
+            .start_before_monotonic_ms = write->start_before_monotonic_ms,
+            .mapping_valid_until_monotonic_ms = write->mapping_valid_until_monotonic_ms,
+            .command_clock_generation = write->command_clock_generation,
+        };
+        edge_acq_execute_command(acquisition, &input);
+        break;
+    }
     case EDGE_ACQUISITION_CONTROL_COMMAND: {
         const edge_acq_command input = {
             .platform_id = platform,
             .request = &message->payload.command_request,
+            .device_id = message->payload.command_request.device_id.size == 16U
+                ? message->payload.command_request.device_id.bytes : NULL,
             .start_before_monotonic_ms = message->command_start_before_monotonic_ms,
             .mapping_valid_until_monotonic_ms = message->mapping_valid_until_monotonic_ms,
             .command_clock_generation = message->command_clock_generation,
@@ -453,7 +484,7 @@ static void receive_record(edge_acquisition *acquisition, const edge_acquisition
     if (!pb_decode(&stream, iot_edge_v1_TelemetryRecord_fields, &record)) {
         syslog(LOG_ERR, "cannot decode telemetry from acquisition worker");
         edge_log_local_fault(message->platform_id, NULL, 0U, EDGE_LOCAL_FAULT_PARENT_DECODE, 1U);
-    } else if (acquisition->telemetry(acquisition->callback_context, message->platform_id, &record)) {
+    } else if (acquisition->callbacks.telemetry(acquisition->callback_context, message->platform_id, &record)) {
         if (message->type == EDGE_ACQUISITION_EVENT_EXTERNAL_IO &&
             record.record_id.size == 16U && record.device_id.size == 16U) {
             commit_id(acquisition, EDGE_ACQUISITION_CONTROL_EXTERNAL_IO_COMMIT,
@@ -473,7 +504,7 @@ static void receive_record(edge_acquisition *acquisition, const edge_acquisition
 static void receive_result(edge_acquisition *acquisition, const edge_acquisition_message *message) {
     const iot_edge_v1_CommandResult *result = &message->payload.command_result;
     const uint8_t *platform = message->platform_id;
-    if (!acquisition->command(acquisition->callback_context, platform, result) ||
+    if (!acquisition->callbacks.command(acquisition->callback_context, platform, result) ||
         result->command_id.size != 16U)
         return;
     const edge_acquisition_device *device = result->device_id.size == 16U
@@ -482,7 +513,7 @@ static void receive_result(edge_acquisition *acquisition, const edge_acquisition
         if (device || result->node_io_channel[0])
             commit_id(acquisition, EDGE_ACQUISITION_CONTROL_EXTERNAL_IO_COMMAND_COMMIT,
                       platform, result->device_id.bytes, result->command_id.bytes);
-    } else if (device && device->sl651) {
+    } else if (device && device->driver == &edge_passive_driver) {
         commit_id(acquisition, EDGE_ACQUISITION_CONTROL_SL651_COMMAND_COMMIT,
                   platform, result->device_id.bytes, result->command_id.bytes);
     }
@@ -493,8 +524,8 @@ static void dispatch_event(edge_acquisition *acquisition, const edge_acquisition
     const uint8_t *platform = message->platform_id;
     switch (message->type) {
     case EDGE_ACQUISITION_EVENT_SAMPLE:
-        if (acquisition->sample_callback)
-            acquisition->sample_callback(context, platform, &message->payload.sample);
+        if (acquisition->callbacks.sample)
+            acquisition->callbacks.sample(context, platform, &message->payload.sample);
         break;
     case EDGE_ACQUISITION_EVENT_IO_QUIESCED:
         if (acquisition->swap_state == EDGE_ACQ_DRAINING &&
@@ -504,22 +535,22 @@ static void dispatch_event(edge_acquisition *acquisition, const edge_acquisition
     case EDGE_ACQUISITION_EVENT_IO_CAPABILITY:
         acquisition->io_capability = message->payload.io_capability;
         acquisition->io_capability_seen = true;
-        if (acquisition->io_callback)
-            acquisition->io_callback(context, &acquisition->io_capability);
+        if (acquisition->callbacks.io)
+            acquisition->callbacks.io(context, &acquisition->io_capability);
         break;
     case EDGE_ACQUISITION_EVENT_DTU:
-        if (acquisition->dtu_callback)
-            acquisition->dtu_callback(context, platform, &message->payload.dtu_status);
+        if (acquisition->callbacks.dtu)
+            acquisition->callbacks.dtu(context, platform, &message->payload.dtu_status);
         break;
     case EDGE_ACQUISITION_EVENT_SERIAL:
-        if (acquisition->serial_callback)
-            acquisition->serial_callback(context, platform, &message->payload.serial_event);
+        if (acquisition->callbacks.serial)
+            acquisition->callbacks.serial(context, platform, &message->payload.serial_event);
         break;
     case EDGE_ACQUISITION_EVENT_DEBUG: {
         iot_edge_v1_RawPacket packet = iot_edge_v1_RawPacket_init_zero;
         pb_istream_t stream = pb_istream_from_buffer(message->payload.telemetry, message->payload_size);
-        if (pb_decode(&stream, iot_edge_v1_RawPacket_fields, &packet) && acquisition->debug)
-            acquisition->debug(context, platform, &packet);
+        if (pb_decode(&stream, iot_edge_v1_RawPacket_fields, &packet) && acquisition->callbacks.debug)
+            acquisition->callbacks.debug(context, platform, &packet);
         pb_release(iot_edge_v1_RawPacket_fields, &packet);
         break;
     }

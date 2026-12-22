@@ -547,6 +547,12 @@ static void test_complete_telemetry(void) {
     const char *error = NULL;
     require(edge_protocol_encode(&envelope, wire, sizeof(wire), &size, &error), "complete telemetry encode");
     iot_edge_v1_Envelope decoded;
+    /* Fail after nanopb allocated the nested binary values, then reuse the
+     * same destination without releasing a failed decode. */
+    require(size < sizeof(wire), "missing room for invalid trailing tag");
+    wire[size] = 0U;
+    require(!edge_protocol_decode(wire, size + 1U, &decoded, &error),
+            "accepted invalid tag after complete telemetry");
     require(edge_protocol_decode(wire, size, &decoded, &error), "complete telemetry decode");
     const iot_edge_v1_TelemetryRecord *actual = &decoded.payload.telemetry_batch.records[0];
     require(decoded.payload.telemetry_batch.records_count == 1 && actual->values_count == 100,
@@ -851,8 +857,11 @@ static void test_gateway_request_presence(void) {
         input.payload.modbus_gateway_request.settings.unit_id = apply ? 247U : 0U;
         uint8_t wire[EDGENODE_MAX_WS_MESSAGE]; size_t size = 0; const char *error = NULL;
         require(edge_protocol_encode(&input, wire, sizeof(wire), &size, &error), "gateway request encoding failed");
-        iot_edge_v1_Envelope output = iot_edge_v1_Envelope_init_zero;
+        iot_edge_v1_Envelope output;
+        memset(&output, 0xa5, sizeof(output));
         require(edge_protocol_decode(wire, size, &output, &error), "gateway request decoding failed");
+        require(!output.payload.modbus_gateway_request.has_order,
+                "gateway read or settings request inherited a stale ordering operation");
         require(output.which_payload == iot_edge_v1_Envelope_modbus_gateway_request_tag, "gateway request tag changed");
         require(output.payload.modbus_gateway_request.has_settings == (apply != 0), "read request confused with explicit disable");
         if (apply) require(!output.payload.modbus_gateway_request.settings.enabled && output.payload.modbus_gateway_request.settings.port == 1502, "explicit disable settings lost");

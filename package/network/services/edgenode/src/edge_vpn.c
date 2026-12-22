@@ -2,6 +2,7 @@
 #include "edge_vpn.h"
 #include "edge_vpn_internal.h"
 #include "edge_config.h"
+#include "edge_file.h"
 #include "edge_paths.h"
 #include "edge_version.h"
 #include "edge_process.h"
@@ -168,8 +169,7 @@ bool edge_vpn_load_key(const char *key_path, uint8_t key[32]) {
     const int created = mkostemp(temporary, O_CLOEXEC);
     if (created < 0)
         return false;
-    const bool written = edge_write_all(created, hex, 64U) && fsync(created) == 0;
-    if (close(created) != 0 || !written) {
+    if (!edge_file_seal(created, edge_write_all(created, hex, 64U))) {
         unlink(temporary);
         return false;
     }
@@ -257,19 +257,8 @@ static bool split_endpoint(const char *input, unsigned fallback_port,
 
 static bool write_atomic(const char *path, const char *content) {
     char temporary[256];
-    if (snprintf(temporary, sizeof(temporary), "%s.tmp.%ld", path, (long)getpid()) >=
-        (int)sizeof(temporary))
-        return false;
-    const int fd = open(temporary, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (fd < 0)
-        return false;
-    const bool written = edge_write_all(fd, content, strlen(content)) && fsync(fd) == 0;
-    close(fd);
-    if (!written || rename(temporary, path) != 0) {
-        unlink(temporary);
-        return false;
-    }
-    return true;
+    return edge_file_pid_path(temporary, sizeof(temporary), path) &&
+           edge_file_write_atomic(path, temporary, content, strlen(content));
 }
 
 

@@ -30,10 +30,7 @@ static bool send_terminal_opened(edge_session *session,
         iot_edge_v1_Envelope_terminal_opened_tag);
     if (!output)
         return false;
-    return edge_protocol_set_bytes(
-               &output->payload.terminal_opened.terminal_id,
-               sizeof(output->payload.terminal_opened.terminal_id.bytes),
-               terminal_id, 16U) &&
+    return edge_protocol_set_id(&output->payload.terminal_opened.terminal_id, terminal_id) &&
            edge_ws_send_envelope(session, output);
 }
 
@@ -43,9 +40,7 @@ static void send_terminal_close(edge_session *session, const uint8_t terminal_id
         iot_edge_v1_Envelope_terminal_close_tag);
     if (!output)
         return;
-    edge_protocol_set_bytes(&output->payload.terminal_close.terminal_id,
-                            sizeof(output->payload.terminal_close.terminal_id.bytes),
-                            terminal_id, 16U);
+    edge_protocol_set_id(&output->payload.terminal_close.terminal_id, terminal_id);
     output->payload.terminal_close.exit_code = exit_code;
     edge_copy_text(output->payload.terminal_close.reason,
               sizeof(output->payload.terminal_close.reason), reason);
@@ -63,8 +58,7 @@ static void stage_terminal_input_ack(edge_session *session, uint64_t sequence) {
         return;
     iot_edge_v1_TerminalDataAck *ack = &output->payload.terminal_data_ack;
     ack->sequence = sequence;
-    if (edge_protocol_set_bytes(&ack->terminal_id, sizeof(ack->terminal_id.bytes),
-                                term->id, sizeof(term->id)) &&
+    if (edge_protocol_set_id(&ack->terminal_id, term->id) &&
         edge_ws_send_envelope(session, output))
         term->input_ack_sequence = 0U;
 }
@@ -76,10 +70,7 @@ static bool send_terminal_output(edge_session *session) {
     if (!output)
         return false;
     output->payload.terminal_data.sequence = term->output_sequence;
-    return edge_protocol_set_bytes(
-               &output->payload.terminal_data.terminal_id,
-               sizeof(output->payload.terminal_data.terminal_id.bytes),
-               term->id, sizeof(term->id)) &&
+    return edge_protocol_set_id(&output->payload.terminal_data.terminal_id, term->id) &&
            edge_protocol_set_bytes(
                &output->payload.terminal_data.data,
                sizeof(output->payload.terminal_data.data.bytes),

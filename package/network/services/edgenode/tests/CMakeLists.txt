@@ -140,12 +140,15 @@ if(EDGENODE_WS_TRANSPORT_TESTS)
     target_compile_options(edge_identity_test PRIVATE -UNDEBUG)
     add_test(NAME edge_identity COMMAND edge_identity_test)
     set_tests_properties(edge_identity PROPERTIES TIMEOUT 10)
-    add_executable(edge_ws_vpn_test edge_ws_vpn_test.c
+    # Each focused fixture links only the application ports it exercises.
+    set(app_services "${EDGENODE_ROOT}/src/edge_app_services.c")
+    add_executable(edge_ws_vpn_test edge_ws_vpn_test.c ${app_services}
         "${EDGENODE_ROOT}/src/edge_ws_vpn.c" "${EDGENODE_ROOT}/src/edge_vpn.c"
         "${EDGENODE_ROOT}/src/edge_process.c" "${EDGENODE_ROOT}/src/edge_vpn_plan.c")
     target_compile_definitions(edge_ws_vpn_test PRIVATE
         EDGE_VPN_KEY_DIRECTORY="." EDGE_VPN_JOB_DIRECTORY=".")
-    target_link_options(edge_ws_vpn_test PRIVATE
+    target_compile_options(edge_ws_vpn_test PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(edge_ws_vpn_test PRIVATE -Wl,--gc-sections
         -Wl,--wrap=getrandom -Wl,--wrap=write -Wl,--wrap=clock_gettime
         -Wl,--wrap=edge_process_close_inherited_fds -Wl,--wrap=edge_vpn_apply
         -Wl,--wrap=edge_vpn_recover_resources -Wl,--wrap=edge_vpn_collect_capability
@@ -157,7 +160,7 @@ if(EDGENODE_WS_TRANSPORT_TESTS)
         edgenode_nanopb "${LIBEV_LIBRARY}" "${VPN_UCI_LIBRARY}")
     add_test(NAME edge_ws_vpn COMMAND edge_ws_vpn_test)
     set_tests_properties(edge_ws_vpn PROPERTIES TIMEOUT 15)
-    add_executable(edge_ws_vpn_report_test edge_ws_vpn_report_test.c
+    add_executable(edge_ws_vpn_report_test edge_ws_vpn_report_test.c ${app_services}
         "${EDGENODE_ROOT}/src/edge_ws.c" "${EDGENODE_ROOT}/src/edge_ws_report.c"
         "${EDGENODE_ROOT}/src/edge_ws_system.c" "${EDGENODE_ROOT}/src/edge_protocol_catalog.c"
         "${EDGENODE_ROOT}/src/edge_protocol.c" "${EDGENODE_ROOT}/src/edge_report.c"
@@ -170,7 +173,7 @@ if(EDGENODE_WS_TRANSPORT_TESTS)
     target_link_libraries(edge_ws_vpn_report_test PRIVATE edgenode_nanopb "${LIBEV_LIBRARY}")
     add_test(NAME edge_ws_vpn_report COMMAND edge_ws_vpn_report_test)
     set_tests_properties(edge_ws_vpn_report PROPERTIES TIMEOUT 5)
-    add_executable(edge_ws_firmware_test edge_ws_firmware_test.c
+    add_executable(edge_ws_firmware_test edge_ws_firmware_test.c ${app_services}
         "${EDGENODE_ROOT}/src/edge_ws.c"
         "${EDGENODE_ROOT}/src/edge_ws_firmware.c"
         "${EDGENODE_ROOT}/src/edge_config.c" "${EDGENODE_ROOT}/src/edge_protocol.c"
@@ -187,7 +190,7 @@ if(EDGENODE_WS_TRANSPORT_TESTS)
         edgenode_nanopb edgenode_gateway_crypto "${LIBEV_LIBRARY}")
     add_test(NAME edge_ws_firmware COMMAND edge_ws_firmware_test)
     set_tests_properties(edge_ws_firmware PROPERTIES TIMEOUT 5)
-    add_executable(edge_ws_heartbeat_test edge_ws_heartbeat_test.c
+    add_executable(edge_ws_heartbeat_test edge_ws_heartbeat_test.c ${app_services}
         "${EDGENODE_ROOT}/src/edge_ws.c"
         "${EDGENODE_ROOT}/src/edge_ws_heartbeat.c"
         "${EDGENODE_ROOT}/src/edge_ws_report.c"
@@ -205,6 +208,21 @@ if(EDGENODE_WS_TRANSPORT_TESTS)
     target_link_libraries(edge_ws_heartbeat_test PRIVATE edgenode_nanopb edgenode_gateway_crypto "${LIBEV_LIBRARY}")
     add_test(NAME edge_ws_heartbeat COMMAND edge_ws_heartbeat_test)
     set_tests_properties(edge_ws_heartbeat PROPERTIES TIMEOUT 5)
+
+    add_executable(edge_ws_delivery_test edge_ws_delivery_test.c ${app_services}
+        "${EDGENODE_ROOT}/src/edge_ws.c" "${EDGENODE_ROOT}/src/edge_ws_dispatch.c"
+        "${EDGENODE_ROOT}/src/edge_ws_outbox.c" "${EDGENODE_ROOT}/src/edge_ws_transport.c"
+        "${EDGENODE_ROOT}/src/edge_report.c" ${EDGENODE_STORAGE_SRCS})
+    target_compile_definitions(edge_ws_delivery_test PRIVATE
+        EDGE_LOG_ROOT="./delivery-test" EDGE_SPOOL_ROOT="./delivery-test")
+    target_include_directories(edge_ws_delivery_test PRIVATE
+        "${EDGENODE_ROOT}/src" "${LWS_INCLUDE_DIR}" "${LWS_CONFIG_INCLUDE_DIR}"
+        "${LIBEV_INCLUDE_DIR}" "${VPN_UCI_INCLUDE_DIR}" "${MBEDTLS_INCLUDE_DIR}")
+    target_compile_options(edge_ws_delivery_test PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(edge_ws_delivery_test PRIVATE -Wl,--gc-sections)
+    target_link_libraries(edge_ws_delivery_test PRIVATE edgenode_nanopb edgenode_gateway_crypto "${LIBEV_LIBRARY}")
+    add_test(NAME edge_ws_delivery COMMAND edge_ws_delivery_test)
+    set_tests_properties(edge_ws_delivery PROPERTIES TIMEOUT 5)
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -481,7 +499,7 @@ if(NOT MSVC)
     target_link_libraries(edgenode_stability_x64 PRIVATE m)
 endif()
 
-add_executable(edge_derived_test edge_derived_test.c "${EDGENODE_ROOT}/src/edge_derived.c")
+add_executable(edge_derived_test edge_derived_test.c ${EDGENODE_MODEL_SRCS})
 target_include_directories(edge_derived_test PRIVATE "${EDGENODE_ROOT}/src")
 target_link_libraries(edge_derived_test PRIVATE edgenode_nanopb)
 if(NOT MSVC)

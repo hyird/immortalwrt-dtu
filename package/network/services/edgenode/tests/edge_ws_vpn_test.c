@@ -143,7 +143,7 @@ void edge_ws_vpn_completed(edge_session *session,
     ++completed[slot];
 }
 void edge_ws_vpn_capability_ready(edge_session *session) {
-    assert(session->vpn_capability.supports_vpn);
+    assert(session->reporting.vpn_capability.supports_vpn);
 }
 static void business_tick(struct ev_loop *loop, ev_timer *timer, int events) {
     (void)loop; (void)events;
@@ -173,6 +173,7 @@ static void run_until(struct ev_loop *loop, bool (*done)(void)) {
 }
 static bool first_done(void) { return completed[0] >= 1; }
 static bool timeout_done(void) { return timed_out == 1; }
+static bool blocked_started(void) { return access("blocked", F_OK) == 0; }
 static bool second_done(void) { return completed[1] >= 1; }
 static bool restored_done(void) {
     return rejected == 1 && fixture_app->sessions[0].vpn.enabled &&
@@ -262,8 +263,8 @@ int main(void) {
     app->loop = ev_default_loop(0);
     for (size_t i = 0; i < 2; ++i) {
         app->sessions[i].app = app;
-        app->sessions[i].enrolled = true;
-        app->sessions[i].session_epoch = 1;
+        app->sessions[i].identity.enrolled = true;
+        app->sessions[i].identity.epoch = 1;
         uint8_t id[16] = {(uint8_t)(i + 1)};
         assert(edge_vpn_init(&app->sessions[i].vpn, id, i));
     }
@@ -323,7 +324,7 @@ int main(void) {
     b = request(4);
     assert(edge_ws_vpn_submit(&app->sessions[1], &b));
     edge_ws_vpn_disconnect(&app->sessions[1]);
-    app->sessions[1].session_epoch = 2;
+    app->sessions[1].identity.epoch = 2;
     b = request(5);
     assert(edge_ws_vpn_submit(&app->sessions[1], &b));
     run_until(app->loop, reconnected_done);
@@ -337,11 +338,19 @@ int main(void) {
     run_until(app->loop, generation_done);
     assert(access("too-early", F_OK) != 0 && access("cleanup-finished", F_OK) == 0);
     ev_timer_stop(app->loop, &business);
+
+    /* Stop with a live command, not just an idle worker. The retiring worker
+     * must reap its process group without delivering a result to the app. */
+    assert(unlink("blocked") == 0);
+    a = request(2);
+    assert(edge_ws_vpn_submit(&app->sessions[0], &a));
+    run_until(app->loop, blocked_started);
     edge_ws_vpn_stop(app);
     double deadline = ev_time() + 3;
     while (ev_run(app->loop, EVRUN_NOWAIT) && ev_time() < deadline)
         usleep(1000);
     assert(!ev_run(app->loop, EVRUN_NOWAIT));
+    assert(completed[0] == 2 && completed[1] == 4 && access("escaped", F_OK) != 0);
     ev_loop_destroy(app->loop);
     free(app);
     assert(unlink("blocked") == 0);

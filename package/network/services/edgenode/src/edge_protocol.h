@@ -34,6 +34,10 @@ static inline bool edge_protocol_same_id(const void *field, const uint8_t id[16]
     return size == 16U && memcmp((const uint8_t *)field + sizeof(size), id, 16U) == 0;
 }
 
+/* Keep nanopb's actual field capacity at the call site for fixed-width IDs. */
+#define edge_protocol_set_id(field, id) \
+    edge_protocol_set_bytes((field), sizeof((field)->bytes), (id), 16U)
+
 /* Live enqueue, restart recovery and tmpfs eviction must agree. */
 static inline bool edge_protocol_outbox_priority(const iot_edge_v1_Envelope *envelope) {
     return envelope->which_payload == iot_edge_v1_Envelope_command_result_tag ||

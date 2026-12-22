@@ -27,7 +27,7 @@ static void serial_emit(edge_acquisition *acquisition, edge_serial_session *sess
                         const uint8_t *bytes, size_t size, const char *reason) {
     iot_edge_v1_SerialDebugEvent *event = edge_acq_ipc_serial_buffer(acquisition);
     memset(event, 0, sizeof(*event));
-    edge_protocol_set_bytes(&event->session_id, 16, session->id, 16);
+    edge_protocol_set_id(&event->session_id, session->id);
     event->request_sequence = request;
     event->sequence = ++session->event_sequence;
     event->manual = session->manual;
@@ -167,7 +167,7 @@ void edge_acq_serial_control(edge_acquisition *acquisition, const uint8_t platfo
             edge_acquisition_device *device = &acquisition->devices[i];
             if (device->endpoint->transport != iot_edge_v1_Transport_TRANSPORT_SERIAL ||
                 strcmp(device->endpoint->serial.channel, session->settings.channel)) continue;
-            if (device->runtime.write_count || (device->sl651 && edge_acq_sl651_busy(device->sl651))) {
+            if (device->driver->pending(device, true)) {
                 serial_emit(acquisition, session, request->request_sequence, "error", "", NULL, 0,
                             "device transaction pending; retry after it completes"); return;
             }
@@ -176,9 +176,8 @@ void edge_acq_serial_control(edge_acquisition *acquisition, const uint8_t platfo
             edge_acquisition_device *device = &acquisition->devices[i];
             if (device->endpoint->transport != iot_edge_v1_Transport_TRANSPORT_SERIAL ||
                 strcmp(device->endpoint->serial.channel, session->settings.channel)) continue;
-            edge_device_runtime_close(&device->runtime);
+            device->driver->reset(device);
             close_fd(&device->link->fd);
-            if (device->sl651) edge_acq_sl651_reset(device->sl651);
         }
         for (size_t i = 0; i < EDGE_MAX_PLATFORMS; ++i)
             if (acquisition->serial_sessions[i].active &&
@@ -212,7 +211,7 @@ void edge_acq_serial_control(edge_acquisition *acquisition, const uint8_t platfo
     serial_emit(acquisition, session, request->request_sequence, "state", "", NULL, 0, "");
 }
 
-void edge_acq_serial_tick(edge_acquisition *acquisition, uint64_t now) {
+static void serial_tick(edge_acquisition *acquisition, uint64_t now) {
     for (size_t i = 0; i < EDGE_MAX_PLATFORMS; ++i) {
         edge_serial_session *session = &acquisition->serial_sessions[i];
         if (!session->active) continue;
@@ -261,12 +260,9 @@ void edge_acq_serial_tick(edge_acquisition *acquisition, uint64_t now) {
     }
 }
 
-void edge_acquisition_enable_serial_debug(edge_acquisition *acquisition, const char *path,
-                                          bool rs485, edge_acquisition_serial_callback callback) {
-    if (!acquisition) return;
-    edge_copy_text(acquisition->serial_path, sizeof(acquisition->serial_path), path);
-    acquisition->serial_rs485 = rs485;
-    acquisition->serial_callback = callback;
-    for (size_t i = 0; i < EDGE_MAX_PLATFORMS; ++i) acquisition->serial_sessions[i].fd = -1;
-    if (path && path[0]) acquisition->worker_required = true;
+static void serial_stop(edge_acquisition *acquisition) {
+    for (size_t i = 0; i < EDGE_MAX_PLATFORMS; ++i)
+        close_fd(&acquisition->serial_sessions[i].fd);
 }
+
+const edge_channel_ops edge_serial_channels = {.tick = serial_tick, .stop = serial_stop};

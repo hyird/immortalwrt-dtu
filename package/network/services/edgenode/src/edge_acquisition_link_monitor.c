@@ -99,7 +99,8 @@ static void handle_link_state(edge_acquisition_device *devices, size_t count,
             /* A physical link loss is an external transport event, not a
              * Modbus protocol timeout. Reset the stale socket so the next
              * carrier-up event can use the normal connect path. */
-            edge_device_runtime_close(&device->runtime);
+            device->driver->reset(device);
+            close_fd(&device->link->fd);
             close_fd(&device->link->listen_fd);
             edge_copy_text(device->last_error, sizeof(device->last_error),
                            "network link down");

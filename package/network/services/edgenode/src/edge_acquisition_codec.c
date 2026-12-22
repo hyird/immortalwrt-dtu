@@ -1,8 +1,9 @@
 #define _GNU_SOURCE
 
-#include "edge_acquisition_driver.h"
 #include "edge_acquisition_scalar.h"
+#include "edge_acquisition_transport_internal.h"
 #include "edge_industrial.h"
+#include "edge_point.h"
 #include "edge_s7.h"
 #include "edge_util.h"
 #include "log.h"
@@ -10,34 +11,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <syslog.h>
-
-typedef struct {
-    const char *element_id;
-    const char *name;
-    const char *unit;
-    bool writable;
-    edge_acq_scalar_format scalar;
-} point_definition;
-
-static point_definition describe_point(const iot_edge_v1_ConfigItem *item) {
-    switch (item->which_item) {
-    case iot_edge_v1_ConfigItem_modbus_register_tag: {
-        const iot_edge_v1_ModbusRegisterConfig *p = &item->item.modbus_register;
-        return (point_definition){p->element_id, p->name, p->unit, p->writable,
-            {p->data_type, p->byte_order, p->scale, p->decimals, (size_t)p->quantity * 2U, NULL}};
-    }
-    case iot_edge_v1_ConfigItem_industrial_point_tag: {
-        const iot_edge_v1_IndustrialPointConfig *p = &item->item.industrial_point;
-        return (point_definition){p->element_id, p->name, p->unit, p->writable,
-            {p->data_type, p->byte_order, p->scale, p->decimals, 0, p}};
-    }
-    default: {
-        const iot_edge_v1_S7AreaConfig *p = &item->item.s7_area;
-        return (point_definition){p->element_id, p->name, p->unit, p->writable,
-            {p->data_type, "BIG_ENDIAN", p->scale, p->decimals, p->size, NULL}};
-    }
-    }
-}
 
 static void device_fault(const edge_acquisition_device *device, edge_local_fault fault,
                          unsigned reason) {
@@ -55,11 +28,6 @@ uint8_t edge_acq_modbus_function(const char *type) {
     if (strcmp(type, "INPUT_REGISTER") == 0)
         return 4U;
     return 0U;
-}
-
-static edge_modbus_transport modbus_transport(const edge_acquisition_device *device) {
-    return strcmp(device->config->modbus_mode, "RTU") == 0
-               ? EDGE_MODBUS_RTU : EDGE_MODBUS_TCP;
 }
 
 static edge_s7_area s7_area(const char *area) {
@@ -124,14 +92,15 @@ static bool retain_read_response(edge_acquisition_device *device,
 }
 
 static edge_io_result prepare_industrial(edge_acquisition_device *device) {
-    if (device->config->protocol == iot_edge_v1_Protocol_PROTOCOL_FINS &&
-        device->industrial_generation != device->link->generation)
+    /* A shared listener can be reconnected by a different device. */
+    if (device->exchange->handshake && device->industrial_generation != device->link->generation)
         return edge_acq_device_handshake(device);
     return EDGE_IO_OK;
 }
 
 static edge_io_result read_industrial_point(edge_acquisition_device *device,
-    const iot_edge_v1_IndustrialPointConfig *point, edge_device_sample *sample) {
+    const iot_edge_v1_ConfigItem *item, edge_device_sample *sample) {
+    const iot_edge_v1_IndustrialPointConfig *point = &item->item.industrial_point;
     const edge_io_result ready = prepare_industrial(device);
     if (ready != EDGE_IO_OK) return ready;
     const size_t width = edge_industrial_width(point);
@@ -152,7 +121,7 @@ static edge_io_result read_industrial_point(edge_acquisition_device *device,
         if (!decoded || response_size > 4096 - wire_size) {
             device_fault(device, EDGE_LOCAL_FAULT_PROTOCOL_DECODE, decoded ? 2U : 1U);
             edge_acq_debug_request_status(device, "failed", "industrial_read_invalid", true);
-            close_fd(&device->link->fd);
+            edge_acq_link_close(device->link);
             return EDGE_IO_OFFLINE;
         }
         if (!retain_read_response(device, request, request_size, response, response_size, sequence != 0))
@@ -175,7 +144,7 @@ static edge_io_result read_modbus_range(edge_acquisition_device *device,
                                         uint16_t quantity, uint8_t *data,
                                         size_t capacity, size_t *data_size) {
     edge_modbus_request request = {
-        .transport = modbus_transport(device),
+        .transport = edge_acq_modbus_transport(device),
         .transaction_id = ++device->transaction,
         .unit_id = (uint8_t)device->config->modbus_slave_id,
         .function = function,
@@ -207,8 +176,9 @@ static edge_io_result read_modbus_range(edge_acquisition_device *device,
 }
 
 static edge_io_result read_modbus_point(edge_acquisition_device *device,
-                                        const iot_edge_v1_ModbusRegisterConfig *point,
+                                        const iot_edge_v1_ConfigItem *item,
                                         edge_device_sample *sample) {
+    const iot_edge_v1_ModbusRegisterConfig *point = &item->item.modbus_register;
     const uint8_t function = edge_acq_modbus_function(point->register_type);
     const edge_io_result result = read_modbus_range(
         device, function, (uint16_t)point->address, (uint16_t)point->quantity,
@@ -221,9 +191,9 @@ static edge_io_result read_modbus_point(edge_acquisition_device *device,
 }
 
 static edge_io_result read_s7_point(edge_acquisition_device *device,
-                                    const iot_edge_v1_S7AreaConfig *point,
+                                    const iot_edge_v1_ConfigItem *item,
                                     edge_device_sample *sample) {
-    const edge_s7_address address = s7_address(point);
+    const edge_s7_address address = s7_address(&item->item.s7_area);
     const uint16_t reference = ++device->s7_reference;
     uint8_t output[EDGE_S7_MAX_FRAME];
     uint8_t response[EDGE_S7_MAX_FRAME];
@@ -268,7 +238,7 @@ void edge_acq_fill_point_value(edge_acquisition_device *device, edge_acquisition
         point->valid = response != NULL;
         return;
     }
-    const point_definition config = describe_point(point->item);
+    const edge_point_view config = edge_point_describe(point->item);
     iot_edge_v1_TelemetryValue *value = &point->value;
     *value = (iot_edge_v1_TelemetryValue)iot_edge_v1_TelemetryValue_init_zero;
     edge_copy_text(value->element_id, sizeof(value->element_id), config.element_id);
@@ -284,7 +254,7 @@ void edge_acq_fill_point_value(edge_acquisition_device *device, edge_acquisition
 edge_acquisition_point *edge_acq_find_point(edge_acquisition_device *device,
                                             const char *element_id) {
     for (size_t i = 0; i < device->point_count; ++i)
-        if (!strcmp(describe_point(device->points[i].item).element_id, element_id))
+        if (!strcmp(edge_point_describe(device->points[i].item).element_id, element_id))
             return &device->points[i];
     return NULL;
 }
@@ -293,19 +263,7 @@ edge_acquisition_point *edge_acq_find_point(edge_acquisition_device *device,
  * Only a full scan requires every decoded point to be valid. */
 static edge_io_result read_point(edge_acquisition_device *device, edge_acquisition_point *point,
                                  edge_device_sample *sample) {
-    const iot_edge_v1_ConfigItem *item = point->item;
-    edge_io_result result;
-    switch (item->which_item) {
-    case iot_edge_v1_ConfigItem_modbus_register_tag:
-        result = read_modbus_point(device, &item->item.modbus_register, sample);
-        break;
-    case iot_edge_v1_ConfigItem_industrial_point_tag:
-        result = read_industrial_point(device, &item->item.industrial_point, sample);
-        break;
-    default:
-        result = read_s7_point(device, &item->item.s7_area, sample);
-        break;
-    }
+    const edge_io_result result = device->exchange->read(device, point->item, sample);
     if (result == EDGE_IO_OK)
         edge_acq_fill_point_value(device, point, sample->bytes, sample->size, device->read_response);
     return result;
@@ -356,11 +314,7 @@ static edge_io_result read_modbus_groups(edge_acquisition_device *device) {
     return completed == device->point_count ? EDGE_IO_OK : incomplete_sample(device);
 }
 
-static edge_io_result read_acquisition(edge_acquisition_device *device) {
-    if (!edge_acq_prepare_serial_task(device)) return EDGE_IO_OFFLINE;
-    if (device->config->protocol == iot_edge_v1_Protocol_PROTOCOL_MODBUS)
-        return read_modbus_groups(device);
-
+static edge_io_result read_points(edge_acquisition_device *device) {
     edge_device_sample raw;
     for (size_t i = 0; i < device->point_count; ++i) {
         edge_acquisition_point *point = &device->points[i];
@@ -372,11 +326,12 @@ static edge_io_result read_acquisition(edge_acquisition_device *device) {
 }
 
 static edge_io_result write_modbus(edge_acquisition_device *device,
-                                   const iot_edge_v1_ModbusRegisterConfig *point,
+                                   const iot_edge_v1_ConfigItem *item,
                                    const edge_write_command *command) {
+    const iot_edge_v1_ModbusRegisterConfig *point = &item->item.modbus_register;
     const uint8_t read_function = edge_acq_modbus_function(point->register_type);
     edge_modbus_request request = {
-        .transport = modbus_transport(device),
+        .transport = edge_acq_modbus_transport(device),
         .transaction_id = ++device->transaction,
         .unit_id = (uint8_t)device->config->modbus_slave_id,
         .function = read_function == 1U ? 5U : point->quantity == 1U ? 6U : 16U,
@@ -406,9 +361,9 @@ static edge_io_result write_modbus(edge_acquisition_device *device,
 }
 
 static edge_io_result write_s7(edge_acquisition_device *device,
-                               const iot_edge_v1_S7AreaConfig *point,
+                               const iot_edge_v1_ConfigItem *item,
                                const edge_write_command *command) {
-    const edge_s7_address address = s7_address(point);
+    const edge_s7_address address = s7_address(&item->item.s7_area);
     const uint16_t reference = ++device->s7_reference;
     uint8_t output[EDGE_S7_MAX_FRAME];
     uint8_t response[EDGE_S7_MAX_FRAME];
@@ -432,7 +387,8 @@ static edge_io_result write_s7(edge_acquisition_device *device,
 }
 
 static edge_io_result write_industrial(edge_acquisition_device *device,
-    const iot_edge_v1_IndustrialPointConfig *point, const edge_write_command *command) {
+    const iot_edge_v1_ConfigItem *item, const edge_write_command *command) {
+    const iot_edge_v1_IndustrialPointConfig *point = &item->item.industrial_point;
     const edge_io_result ready = prepare_industrial(device);
     if (ready != EDGE_IO_OK) return ready;
     uint8_t request[EDGE_INDUSTRIAL_MAX_FRAME], response[EDGE_INDUSTRIAL_MAX_FRAME];
@@ -446,24 +402,66 @@ static edge_io_result write_industrial(edge_acquisition_device *device,
         return exchanged;
     if (!edge_industrial_response(device->config, request, n, response, received, NULL, 0, &ignored, &more)) {
         edge_acq_debug_request_status(device, "failed", "industrial_write_invalid", true);
-        close_fd(&device->link->fd); return EDGE_IO_OFFLINE;
+        edge_acq_link_close(device->link);
+        return EDGE_IO_OFFLINE;
     }
     edge_acq_debug_request_status(device, "success", "", true);
     return EDGE_IO_OK;
 }
 
-static edge_io_result write_point(edge_acquisition_device *device,
-                                  const iot_edge_v1_ConfigItem *item,
-                                  const edge_write_command *command) {
-    switch (item->which_item) {
-    case iot_edge_v1_ConfigItem_modbus_register_tag:
-        return write_modbus(device, &item->item.modbus_register, command);
-    case iot_edge_v1_ConfigItem_industrial_point_tag:
-        return write_industrial(device, &item->item.industrial_point, command);
-    default:
-        return write_s7(device, &item->item.s7_area, command);
-    }
+static void reset_s7(edge_acquisition_device *device) {
+    device->s7_pdu_length = 0U;
+    device->s7_handshake_logged = false;
 }
+
+static void reset_industrial(edge_acquisition_device *device) {
+    device->industrial = device->config->industrial;
+}
+
+const edge_exchange_ops edge_exchange_modbus = {
+    .scan = read_modbus_groups,
+    .read = read_modbus_point,
+    .write = write_modbus,
+    .receive = edge_acq_receive_modbus,
+    .reset_serial_on_timeout = true,
+};
+
+const edge_exchange_ops edge_exchange_s7 = {
+    .scan = read_points,
+    .read = read_s7_point,
+    .write = write_s7,
+    .receive = edge_acq_receive_s7,
+    .handshake = edge_acq_handshake_s7,
+    .reset = reset_s7,
+    .log_handshake_stages = true,
+    .close_on_write_failure = true,
+};
+
+const edge_exchange_ops edge_exchange_mc = {
+    .scan = read_points,
+    .read = read_industrial_point,
+    .write = write_industrial,
+    .receive = edge_acq_receive_industrial,
+    .reset = reset_industrial,
+};
+
+const edge_exchange_ops edge_exchange_fins = {
+    .scan = read_points,
+    .read = read_industrial_point,
+    .write = write_industrial,
+    .receive = edge_acq_receive_industrial,
+    .handshake = edge_acq_handshake_fins,
+    .reset = reset_industrial,
+};
+
+const edge_exchange_ops edge_exchange_dlt645 = {
+    .scan = read_points,
+    .read = read_industrial_point,
+    .write = write_industrial,
+    .receive = edge_acq_receive_dlt645,
+    .reset = reset_industrial,
+    .redact = edge_industrial_redact,
+};
 
 static edge_io_result write_acquisition(edge_acquisition_device *device,
                                         const edge_write_command *command,
@@ -479,14 +477,14 @@ static edge_io_result write_acquisition(edge_acquisition_device *device,
         return EDGE_IO_PROTOCOL_ERROR;
     }
     if (device->runtime.write_readback_pending) {
-        if (device->link->fd < 0)
+        if (!edge_acq_link_is_open(device->link))
             return EDGE_IO_OFFLINE;
         /* Another device may have reconnected a shared listener. Do not
          * verify a write against a different peer. */
         if (device->write_link_generation != device->link->generation)
             return EDGE_IO_PROTOCOL_ERROR;
     } else {
-        const edge_io_result written = write_point(device, point->item, command);
+        const edge_io_result written = device->exchange->write(device, point->item, command);
         if (written != EDGE_IO_OK)
             return written;
         device->runtime.write_ack_received = true;
@@ -541,7 +539,7 @@ static void discard_scan(edge_acquisition_device *device, edge_io_result result)
     if (result == EDGE_IO_DEFERRED || !edge_acq_gateway_enabled(device->owner)) return;
     iot_edge_v1_TelemetryValue invalid = iot_edge_v1_TelemetryValue_init_zero;
     for (size_t i = 0; i < device->point_count; ++i) {
-        const char *element = describe_point(device->points[i].item).element_id;
+        const char *element = edge_point_describe(device->points[i].item).element_id;
         edge_copy_text(invalid.element_id, sizeof(invalid.element_id), element);
         edge_acq_publish_gateway_value(device, &invalid, edge_realtime_ms());
     }
@@ -551,7 +549,8 @@ edge_io_result edge_acq_device_read(void *context, edge_device_sample *sample) {
     edge_acquisition_device *device = context;
     record_id((uint64_t)edge_realtime_ms(), device->acquisition_id);
     begin_acquisition(device);
-    edge_io_result result = read_acquisition(device);
+    edge_io_result result = edge_acq_prepare_serial_task(device)
+                                ? device->exchange->scan(device) : EDGE_IO_OFFLINE;
     if (result == EDGE_IO_OK)
         device->last_sample_failure_log_ms = 0;
     edge_acq_log_io_result(device, result, "read");
@@ -560,12 +559,11 @@ edge_io_result edge_acq_device_read(void *context, edge_device_sample *sample) {
         sample->size = 1U;
         update_derived_scan(device);
     } else {
-        if (result == EDGE_IO_NO_RESPONSE &&
-            device->config->protocol == iot_edge_v1_Protocol_PROTOCOL_MODBUS &&
+        if (result == EDGE_IO_NO_RESPONSE && device->exchange->reset_serial_on_timeout &&
             device->endpoint->transport == iot_edge_v1_Transport_TRANSPORT_SERIAL) {
             /* A timed-out RS485 exchange can poison the mt76x8 UART transmit
              * state. Log the timeout first, then force a reconnect next scan. */
-            close_fd(&device->link->fd);
+            edge_acq_link_close(device->link);
             result = EDGE_IO_OFFLINE;
         }
         discard_scan(device, result);
@@ -593,22 +591,19 @@ edge_io_result edge_acq_device_write_readback(void *context, const edge_write_co
     return result;
 }
 
-bool edge_acq_build_write_command(edge_acquisition_device *device,
+bool edge_acq_build_write_command(edge_acquisition *acquisition, edge_acquisition_device *device,
                                   const edge_acq_command *input,
                                   edge_write_command *output_command,
                                   char *error, size_t error_size) {
+    (void)acquisition;
     const iot_edge_v1_CommandRequest *request = input->request;
     if (request->command_id.size != 16U || request->device_id.size != 16U || request->values_count != 1U) {
         edge_set_error(error, error_size, "edge command requires one device and one value");
         return false;
     }
-    if (device == NULL) {
-        edge_set_error(error, error_size, "edge device is not active in this platform config");
-        return false;
-    }
     const iot_edge_v1_CommandValue *value = &request->values[0];
     const edge_acquisition_point *point = edge_acq_find_point(device, value->element_id);
-    const point_definition config = point ? describe_point(point->item) : (point_definition){0};
+    const edge_point_view config = point ? edge_point_describe(point->item) : (edge_point_view){0};
     if (!config.writable) {
         edge_set_error(error, error_size, "command element is missing or not writable");
         return false;

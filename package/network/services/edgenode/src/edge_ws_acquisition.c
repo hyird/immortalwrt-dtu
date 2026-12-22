@@ -1,4 +1,4 @@
-#include "edge_app_internal.h"
+#include "edge_app_services.h"
 #include "edge_ws_handlers.h"
 #include "edge_ws_reports.h"
 #include "edge_util.h"
@@ -6,26 +6,26 @@
 #include <stdio.h>
 #include <string.h>
 
-static const char *command_state_name(iot_edge_v1_CommandState state) {
+static edge_task_state command_task_state(iot_edge_v1_CommandState state) {
     switch (state) {
     case iot_edge_v1_CommandState_COMMAND_STATE_ACCEPTED:
-        return "accepted";
+        return EDGE_TASK_ACCEPTED;
     case iot_edge_v1_CommandState_COMMAND_STATE_RUNNING:
-        return "running";
+        return EDGE_TASK_RUNNING;
     case iot_edge_v1_CommandState_COMMAND_STATE_SUCCEEDED:
-        return "succeeded";
+        return EDGE_TASK_SUCCEEDED;
     case iot_edge_v1_CommandState_COMMAND_STATE_READBACK_MISMATCH:
-        return "readback-mismatch";
+        return EDGE_TASK_READBACK_MISMATCH;
     case iot_edge_v1_CommandState_COMMAND_STATE_DEVICE_OFFLINE:
-        return "device-offline";
+        return EDGE_TASK_DEVICE_OFFLINE;
     case iot_edge_v1_CommandState_COMMAND_STATE_TIMED_OUT:
-        return "timed-out";
+        return EDGE_TASK_TIMED_OUT;
     case iot_edge_v1_CommandState_COMMAND_STATE_REJECTED:
-        return "rejected";
+        return EDGE_TASK_REJECTED;
     case iot_edge_v1_CommandState_COMMAND_STATE_FAILED:
-        return "failed";
+        return EDGE_TASK_FAILED;
     default:
-        return "unknown";
+        return EDGE_TASK_UNKNOWN;
     }
 }
 
@@ -33,7 +33,7 @@ static void edge_ws_acquisition_serial(void *context, const uint8_t platform_id[
                                 const iot_edge_v1_SerialDebugEvent *event) {
     edge_app *app = context;
     edge_session *session = edge_app_session(app, platform_id);
-    if (!session || !session->websocket_open || !session->enrolled ||
+    if (!session || !session->websocket_open || !session->identity.enrolled ||
         !session->serial_debug.active || !edge_protocol_same_id(&event->session_id, session->serial_debug.id)) return;
     session->serial_debug.sequence = event->sequence;
     if (!strcmp(event->kind, "closed")) session->serial_debug.active = false;
@@ -49,12 +49,12 @@ static void edge_ws_acquisition_serial(void *context, const uint8_t platform_id[
 void edge_ws_close_serial_debug(edge_session *session, const char *reason) {
     if (!session->serial_debug.active) return;
     iot_edge_v1_SerialDebugRequest request = iot_edge_v1_SerialDebugRequest_init_zero;
-    edge_protocol_set_bytes(&request.session_id, 16, session->serial_debug.id, 16);
+    edge_protocol_set_id(&request.session_id, session->serial_debug.id);
     request.request_sequence = UINT64_MAX;
     edge_copy_text(request.action, sizeof(request.action), "close");
-    (void)edge_acquisition_serial_request(session->app->acquisition, session->platform.config->id, &request);
+    (void)edge_acquisition_serial_request(edge_app_acquisition(session->app), session->platform.config->id, &request);
     iot_edge_v1_SerialDebugEvent event = iot_edge_v1_SerialDebugEvent_init_zero;
-    edge_protocol_set_bytes(&event.session_id, 16, session->serial_debug.id, 16);
+    edge_protocol_set_id(&event.session_id, session->serial_debug.id);
     event.sequence = ++session->serial_debug.sequence;
     event.occurred_at_ms = edge_realtime_ms();
     edge_copy_text(event.kind, sizeof(event.kind), "closed");
@@ -66,7 +66,7 @@ void edge_ws_close_serial_debug(edge_session *session, const char *reason) {
 static void edge_ws_acquisition_debug(void *context, const uint8_t platform_id[16], const iot_edge_v1_RawPacket *packet) {
     edge_app *app = context;
     edge_session *session = edge_app_session(app, platform_id);
-    if (!session || !session->websocket_open || !session->enrolled) return;
+    if (!session || !session->websocket_open || !session->identity.enrolled) return;
     iot_edge_v1_Envelope *envelope = edge_ws_begin_message(session,
         iot_edge_v1_Envelope_raw_packet_tag);
     if (!envelope) return;
@@ -108,8 +108,6 @@ static bool edge_ws_acquisition_command_result(void *context,
                                         const uint8_t platform_id[16],
                                         const iot_edge_v1_CommandResult *result) {
     edge_app *app = context;
-    if (edge_gateway_consume_result(app, platform_id, result))
-        return true;
     edge_session *session = edge_app_session(app, platform_id);
     const uint8_t *device_id = result != NULL && result->device_id.size == 16U
         ? result->device_id.bytes : NULL;
@@ -123,7 +121,7 @@ static bool edge_ws_acquisition_command_result(void *context,
     snprintf(summary, sizeof(summary), "actualValues=%u message=%.120s",
              (unsigned)result->actual_values_count, result->message);
     edge_ws_log_uuid_task(session, "device-command", command_id,
-                          command_state_name(result->state), summary);
+                          command_task_state(result->state), summary);
     iot_edge_v1_Envelope *envelope = edge_ws_begin_message(session,
         iot_edge_v1_Envelope_command_result_tag);
     if (!envelope) {
@@ -149,7 +147,7 @@ void edge_ws_handle_serial_debug(edge_session *session,
     }
     if (!session->serial_debug.active || memcmp(session->serial_debug.id, request->session_id.bytes, 16)) {
         iot_edge_v1_SerialDebugEvent rejected = iot_edge_v1_SerialDebugEvent_init_zero;
-        edge_protocol_set_bytes(&rejected.session_id, 16, request->session_id.bytes, 16);
+        edge_protocol_set_id(&rejected.session_id, request->session_id.bytes);
         rejected.sequence = 1;
         rejected.request_sequence = request->request_sequence;
         edge_copy_text(rejected.kind, sizeof(rejected.kind), "closed");
@@ -162,7 +160,7 @@ void edge_ws_handle_serial_debug(edge_session *session,
         }
         return;
     }
-    if (!edge_acquisition_serial_request(session->app->acquisition, session->platform.config->id, request))
+    if (!edge_acquisition_serial_request(edge_app_acquisition(session->app), session->platform.config->id, request))
         edge_ws_close_serial_debug(session, "acquisition worker unavailable");
 }
 
@@ -177,10 +175,10 @@ void edge_ws_handle_device_command(edge_session *session,
     char error[257] = {0};
     uint64_t start_before_monotonic_ms = 0U;
     uint64_t mapping_valid_until_monotonic_ms = 0U;
-    if (request->node_io_channel[0] && !session->node_io)
+    if (request->node_io_channel[0] && !session->identity.node_io)
         edge_copy_text(error,sizeof(error),"node IO control was not negotiated");
     if (!request->has_start_before_ms ||
-        !edge_command_clock_deadline(&session->command_clock,
+        !edge_command_clock_deadline(&session->heartbeat.clock,
                                      request->start_before_ms, edge_monotonic_ms(),
                                      &start_before_monotonic_ms,
                                      &mapping_valid_until_monotonic_ms)) {
@@ -189,7 +187,7 @@ void edge_ws_handle_device_command(edge_session *session,
     }
     if (error[0] == '\0' &&
         edge_acquisition_command_for_platform_until(
-            session->app->acquisition, session->platform.config->id, request,
+            edge_app_acquisition(session->app), session->platform.config->id, request,
             start_before_monotonic_ms, mapping_valid_until_monotonic_ms,
             error, sizeof(error))) {
         char device_uuid[37];
@@ -201,14 +199,15 @@ void edge_ws_handle_device_command(edge_session *session,
                  request->timeout_ms, request->readback_count,
                  request->fast_read_duration_sec,
                  request->fast_read_interval_sec);
-        edge_ws_log_uuid_task(session, "device-command", command_id, "accepted", summary);
+        edge_ws_log_uuid_task(session, "device-command", command_id, EDGE_TASK_ACCEPTED, summary);
         return;
     }
     iot_edge_v1_CommandResult result = iot_edge_v1_CommandResult_init_zero;
-    edge_protocol_set_bytes(&result.command_id, sizeof(result.command_id.bytes),
-                            command_id, sizeof(command_id));
-    if (request->node_io_channel[0]) edge_copy_text(result.node_io_channel,sizeof(result.node_io_channel),request->node_io_channel);
-    else edge_protocol_set_bytes(&result.device_id,sizeof(result.device_id.bytes),device_id,sizeof(device_id));
+    edge_protocol_set_id(&result.command_id, command_id);
+    if (request->node_io_channel[0])
+        edge_copy_text(result.node_io_channel, sizeof(result.node_io_channel), request->node_io_channel);
+    else
+        edge_protocol_set_id(&result.device_id, device_id);
     result.state = iot_edge_v1_CommandState_COMMAND_STATE_REJECTED;
     result.completed_at_ms = edge_realtime_ms();
     edge_copy_text(result.message, sizeof(result.message),
@@ -216,18 +215,11 @@ void edge_ws_handle_device_command(edge_session *session,
     (void)edge_ws_acquisition_command_result(session->app, session->platform.config->id, &result);
 }
 
-edge_acquisition *edge_ws_create_acquisition(edge_app *app) {
-    edge_acquisition *acquisition = edge_acquisition_create(
-        edge_ws_acquisition_telemetry, edge_ws_acquisition_command_result, app);
-    if (acquisition == NULL)
-        return NULL;
-    edge_acquisition_set_sample_callback(acquisition, edge_gateway_sample);
-    (void)edge_acquisition_set_gateway_enabled(acquisition, app->config.gateway.enabled);
-    edge_acquisition_set_debug_callback(acquisition, edge_ws_acquisition_debug);
-    edge_acquisition_set_dtu_callback(acquisition, edge_ws_acquisition_dtu);
-    edge_acquisition_set_io_callback(acquisition, edge_ws_acquisition_io_capability);
-    edge_acquisition_enable_serial_debug(acquisition, app->config.serial_port,
-                                         app->config.serial_rs485,
-                                         edge_ws_acquisition_serial);
-    return acquisition;
-}
+const edge_acquisition_callbacks edge_ws_acquisition_callbacks = {
+    .telemetry = edge_ws_acquisition_telemetry,
+    .command = edge_ws_acquisition_command_result,
+    .debug = edge_ws_acquisition_debug,
+    .dtu = edge_ws_acquisition_dtu,
+    .io = edge_ws_acquisition_io_capability,
+    .serial = edge_ws_acquisition_serial,
+};
