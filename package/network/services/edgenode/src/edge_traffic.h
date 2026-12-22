@@ -40,6 +40,10 @@ bool edge_traffic_open(edge_traffic *traffic, size_t platforms, uint64_t now_ms)
 void edge_traffic_close(edge_traffic *traffic);
 void edge_traffic_register(edge_traffic *traffic, size_t platform, int socket_fd);
 void edge_traffic_drain(edge_traffic *traffic);
+bool edge_traffic_query_start(edge_traffic *traffic);
+/* Positive: complete, zero: wait for readability, negative: interrupted. */
+int edge_traffic_query_read(edge_traffic *traffic);
+void edge_traffic_query_abort(edge_traffic *traffic);
 void edge_traffic_sample(edge_traffic *traffic, size_t platform, uint64_t now_ms,
                          iot_edge_v1_TcpTraffic *report);
 void edge_traffic_ack(edge_traffic *traffic, size_t platform, uint64_t sample_id);

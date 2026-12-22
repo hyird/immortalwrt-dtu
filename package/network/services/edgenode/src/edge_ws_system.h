@@ -16,6 +16,9 @@ bool edge_ws_vpn_mutating(const edge_app *app);
 void edge_ws_handle_vpn_config(edge_session *session, const iot_edge_v1_VpnConfigRequest *request);
 
 /* Network config worker, probe and rollback */
+void edge_ws_network_start(edge_app *app);
+void edge_ws_network_changed(void *context);
+void edge_ws_network_disarm(edge_session *session);
 void edge_ws_network_probe_init(edge_session *session);
 void edge_ws_network_pong(edge_session *session, uint64_t nonce);
 void edge_ws_arm_network_probe(edge_session *session);

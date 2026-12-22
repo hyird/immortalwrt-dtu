@@ -1,5 +1,6 @@
 #include "edge_ws_transport_internal.h"
 #include "edge_process.h"
+#include "edge_async_job.h"
 #include <libwebsockets.h>
 #include <signal.h>
 #include <unistd.h>
@@ -405,17 +406,16 @@ static void worker_service(edge_ws_worker *worker) {
     for (unsigned i = 0; i < EDGE_WS_IPC_BATCH; ++i) {
         /* Backpressure propagates through IPC instead of discarding accepted
          * outbound messages when the network queue is full. */
-        if (!queue_has_room(&worker->native.queue, EDGE_WS_IPC_MESSAGE_LIMIT))
-            break;
+        if (!queue_has_room(&worker->native.queue, EDGE_WS_IPC_MESSAGE_LIMIT)) {
+            ev_io_stop(worker->loop, &worker->io);
+            return; /* worker_sent resumes reads when credit returns. */
+        }
         edge_ws_ipc *message = &worker->rx_ipc;
         int passed_fd;
         const int result = ipc_receive(worker->fd, message, &passed_fd);
         if (passed_fd >= 0) { close(passed_fd); _exit(1); }
-        if (!result) {
-            if (!ev_is_active(&worker->io))
-                ev_io_start(worker->loop, &worker->io);
+        if (!result)
             return;
-        }
         if (result < 0) _exit(0);
         if (message->header.type == IPC_CLOSE && message->header.size < 124U) {
             message->bytes[message->header.size] = 0;
@@ -426,10 +426,7 @@ static void worker_service(edge_ws_worker *worker) {
             !native_send(&worker->native, message->bytes, message->header.size)) _exit(1);
     }
     ev_io_stop(worker->loop, &worker->io);
-    if (!ev_is_active(&worker->timer)) {
-        ev_timer_set(&worker->timer, EDGE_WS_IPC_INTERVAL, 0.0);
-        ev_timer_start(worker->loop, &worker->timer);
-    }
+    edge_timer_once(worker->loop, &worker->timer, EDGE_WS_IPC_INTERVAL);
 }
 
 static void worker_io_cb(struct ev_loop *loop, struct ev_io *io, int events) {
@@ -439,9 +436,10 @@ static void worker_io_cb(struct ev_loop *loop, struct ev_io *io, int events) {
 }
 
 static void worker_timer_cb(struct ev_loop *loop, struct ev_timer *timer, int events) {
-    (void)loop;
     (void)events;
-    worker_service(timer->data);
+    edge_ws_worker *worker = timer->data;
+    if (queue_has_room(&worker->native.queue, EDGE_WS_IPC_MESSAGE_LIMIT))
+        ev_io_start(loop, &worker->io);
 }
 
 static void worker_progress_cb(struct ev_loop *loop, struct ev_timer *timer, int events) {
@@ -510,13 +508,22 @@ static void bridge_notify(edge_ws_bridge *bridge, int code, const char *reason) 
     bridge->closed(bridge->user, code, reason);
 }
 
-static void bridge_service(edge_ws_bridge *bridge) {
+static bool bridge_send(edge_ws_bridge *bridge, uint32_t type, uint32_t code,
+                        const void *data, size_t size) {
+    if (ipc_send(bridge->fd, type, code, data, size))
+        return true;
+    if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+        bridge_notify(bridge, 1006, "cannot send to platform transport worker");
+    return false;
+}
+
+static void bridge_service(edge_ws_bridge *bridge, int events) {
     if (bridge->retired || bridge->notified) return;
     bridge->polling = true;
     unsigned received_count = 0, received_events = 0;
     bool credit_released = false;
     edge_ws_ipc *rx = &bridge->rx;
-    if (!bridge->cooldown) {
+    if (events & EV_READ) {
         /* Credit/progress messages are not application work. Charging them to
          * the four-envelope budget halves receive capacity during bidirectional
          * traffic and can make a healthy recovery burst overflow its IPC pipe. */
@@ -533,6 +540,7 @@ static void bridge_service(edge_ws_bridge *bridge) {
             if (rx->header.type == IPC_OPEN && !bridge->connected && !rx->header.size && passed_fd >= 0) {
                 bridge->socket_fd = passed_fd;
                 bridge->connected = true;
+                edge_timer_once(bridge->loop, &bridge->watchdog, 10.0);
                 bridge->opened(bridge->user);
                 bridge->socket_fd = -1;
             } else if (rx->header.type == IPC_SENT && !rx->header.size &&
@@ -560,43 +568,34 @@ static void bridge_service(edge_ws_bridge *bridge) {
     if (credit_released && bridge->writable &&
         !bridge->retired && !bridge->notified && !bridge->closing)
         bridge->writable(bridge->user);
-    bool send_blocked = false;
     unsigned sent_count = 0;
-    if (!bridge->retired && !bridge->notified) {
+    if ((events & EV_WRITE) && !bridge->retired && !bridge->notified) {
         for (; sent_count < EDGE_WS_IPC_BATCH && bridge->queue.head && !bridge->closing; ++sent_count) {
             edge_ws_packet *packet = bridge->queue.head;
-            if (!ipc_send(bridge->fd, IPC_BINARY, 0, packet->bytes, packet->size)) {
-                send_blocked = true;
+            if (!bridge_send(bridge, IPC_BINARY, 0, packet->bytes, packet->size))
                 break;
-            }
             queue_pop(&bridge->queue);
         }
-        if (bridge->closing && !bridge->close_sent) {
-            if (ipc_send(bridge->fd, IPC_CLOSE, bridge->close_code,
-                         bridge->close_reason, strlen(bridge->close_reason)))
-                bridge->close_sent = true;
-            else
-                send_blocked = true;
-        }
+        if (bridge->closing && !bridge->close_sent && !bridge->notified)
+            bridge->close_sent = bridge_send(bridge, IPC_CLOSE, bridge->close_code,
+                                             bridge->close_reason, strlen(bridge->close_reason));
     }
     if (!bridge->retired && !bridge->notified) {
         if (received_count == EDGE_WS_IPC_BATCH || received_events == EDGE_WS_IPC_EVENTS ||
-            sent_count == EDGE_WS_IPC_BATCH || send_blocked) {
+            sent_count == EDGE_WS_IPC_BATCH) {
             bridge->cooldown = true;
-            if (!ev_is_active(&bridge->timer)) {
-                ev_timer_set(&bridge->timer, EDGE_WS_IPC_INTERVAL, 0.0);
-                ev_timer_start(bridge->loop, &bridge->timer);
-            }
+            edge_timer_once(bridge->loop, &bridge->timer, EDGE_WS_IPC_INTERVAL);
         }
         bridge_update_io(bridge);
     }
     bridge->polling = false;
+    if (bridge->retired && bridge->io.fd < 0)
+        free(bridge);
 }
 
 static void bridge_io_cb(struct ev_loop *loop, struct ev_io *io, int events) {
     (void)loop;
-    (void)events;
-    bridge_service(io->data);
+    bridge_service(io->data, events);
 }
 
 static void bridge_cooldown_cb(struct ev_loop *loop, struct ev_timer *timer, int events) {
@@ -604,30 +603,32 @@ static void bridge_cooldown_cb(struct ev_loop *loop, struct ev_timer *timer, int
     (void)events;
     edge_ws_bridge *bridge = timer->data;
     bridge->cooldown = false;
-    bridge_service(bridge);
+    bridge_update_io(bridge);
 }
 
 static void bridge_watchdog_cb(struct ev_loop *loop, struct ev_timer *timer, int events) {
-    (void)loop;
     (void)events;
     edge_ws_bridge *bridge = timer->data;
-    if (!bridge->retired && !bridge->notified &&
-        ev_now(bridge->loop) - bridge->last_progress > (bridge->connected ? 10.0 : 30.0)) {
-        if (!edge_process_reap_nonblock(&bridge->pid))
-            (void)kill(bridge->pid, SIGKILL);
-        bridge_notify(bridge, 1006, "platform transport worker timed out");
+    const ev_tstamp left = bridge->last_progress + (bridge->connected ? 10.0 : 30.0)
+                           - ev_now(loop);
+    if (left > 0.0) {
+        edge_timer_once(loop, timer, left);
+        return;
     }
+    if (!edge_process_reap_nonblock(&bridge->pid))
+        (void)kill(bridge->pid, SIGKILL);
+    bridge_notify(bridge, 1006, "platform transport worker timed out");
 }
 
-/* Reaping is asynchronous, including SIGKILL of an unresponsive resolver.
- * libev's existing SIGCHLD watcher may already have reaped the process. */
-static void bridge_reap(struct ev_loop *loop, struct ev_timer *timer, int events) {
+/* Reuse the stopped IPC watcher until the pidfd reports exit. The default
+ * loop's SIGCHLD handler may have consumed the status already. */
+static void bridge_reap(struct ev_loop *loop, ev_io *io, int events) {
     (void)events;
-    edge_ws_bridge *bridge = timer->data;
-    if (edge_process_reap_nonblock(&bridge->pid)) {
-        ev_timer_stop(loop, timer);
+    edge_ws_bridge *bridge = io->data;
+    edge_job_close_channel(loop, io);
+    (void)edge_process_reap_nonblock(&bridge->pid);
+    if (!bridge->polling)
         free(bridge);
-    }
 }
 
 bool edge_ws_transport_connect(edge_ws_transport *transport, struct ev_loop *loop,
@@ -674,7 +675,7 @@ bool edge_ws_transport_connect(edge_ws_transport *transport, struct ev_loop *loo
     bridge->io.data = bridge;
     ev_timer_init(&bridge->timer, bridge_cooldown_cb, EDGE_WS_IPC_INTERVAL, 0.0);
     bridge->timer.data = bridge;
-    ev_timer_init(&bridge->watchdog, bridge_watchdog_cb, 1.0, 1.0);
+    ev_timer_init(&bridge->watchdog, bridge_watchdog_cb, 30.0, 0.0);
     bridge->watchdog.data = bridge;
     transport->worker = bridge;
     ev_io_start(loop, &bridge->io);
@@ -727,12 +728,18 @@ void edge_ws_transport_destroy(edge_ws_transport *transport) {
     close(bridge->fd);
     bridge->fd = -1;
     queue_clear(&bridge->queue);
-    if (!bridge->polling && edge_process_reap_nonblock(&bridge->pid)) {
-        free(bridge);
-        return;
+    bridge->io.fd = -1;
+    if (!edge_process_reap_nonblock(&bridge->pid)) {
+        (void)kill(bridge->pid, SIGKILL);
+        const int pidfd = edge_process_pidfd_open(bridge->pid);
+        if (pidfd >= 0) {
+            ev_io_init(&bridge->io, bridge_reap, pidfd, EV_READ);
+            bridge->io.data = bridge;
+            ev_io_start(bridge->loop, &bridge->io);
+            return;
+        }
+        (void)edge_process_reap_nonblock(&bridge->pid);
     }
-    if (bridge->pid > 0) (void)kill(bridge->pid, SIGKILL);
-    ev_timer_init(&bridge->timer, bridge_reap, EDGE_WS_IPC_INTERVAL, EDGE_WS_IPC_INTERVAL);
-    bridge->timer.data = bridge;
-    ev_timer_start(bridge->loop, &bridge->timer);
+    if (!bridge->polling)
+        free(bridge);
 }

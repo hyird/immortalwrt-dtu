@@ -48,6 +48,8 @@ int main(void) {
     require(next != NULL && memcmp(next->message_id, telemetry_one, 16U) == 0,
             "preserve telemetry order inside the delivery window");
     require(outbox.in_flight == 2U, "track concurrent deliveries");
+    require(edge_memory_outbox_deadline(&outbox, 30000U) == 31000U,
+            "older priority result sets the first ACK wakeup");
     require(!edge_memory_outbox_timed_out(&outbox, 30999U, 30000U),
             "delivery timed out before its deadline");
     require(edge_memory_outbox_timed_out(&outbox, 31000U, 30000U),
@@ -61,6 +63,8 @@ int main(void) {
             "retry the same telemetry record");
 
     require(edge_memory_outbox_ack(&outbox, command), "ack priority result");
+    require(edge_memory_outbox_deadline(&outbox, 30000U) == 62000U,
+            "ACK of oldest flight advances the deadline to the retried telemetry");
     require(outbox.count == 2U && outbox.in_flight == 1U,
             "ack removes an in-flight result");
     require(edge_memory_outbox_oldest_regular(&outbox) != NULL &&
@@ -90,6 +94,8 @@ int main(void) {
     edge_memory_outbox_reset(&outbox);
     require(outbox.head->timeout_retries == 0U, "reconnect resets retry budget");
     require(outbox.in_flight == 0U, "reconnect resets all in-flight records");
+    require(!edge_memory_outbox_deadline(&outbox, 30000U),
+            "idle reconnect must not arm a stale ACK wakeup");
     require(!edge_memory_outbox_timed_out(&outbox, UINT64_MAX, 1U),
             "reset deliveries retained stale ACK deadlines");
     edge_memory_outbox_free(&outbox);

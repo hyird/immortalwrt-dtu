@@ -1,6 +1,8 @@
 #include "edge_ws_transport.h"
 #include <libwebsockets.h>
 
+#include <errno.h>
+#include <sys/wait.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -74,6 +76,8 @@ static void closed(void *user, int code, const char *reason) {
         fprintf(stderr, "premature close: %d %s (%u messages)\n", code, reason, state->received);
         state->failed = true;
     }
+    /* In production a close callback can replace the transport immediately. */
+    edge_ws_transport_destroy(&state->transport);
     ev_break(state->loop, EVBREAK_ALL);
 }
 
@@ -117,7 +121,11 @@ int main(int argc, char **argv) {
     edge_ws_transport_destroy(&state.transport);
     /* LWS 必须不销毁调用方持有的 loop。 */
     ev_timer_stop(state.loop, &deadline);
-    ev_run(state.loop, EVRUN_NOWAIT);
+    ev_run(state.loop, 0);
+    if (waitpid(-1, NULL, WNOHANG) != -1 || errno != ECHILD) {
+        fprintf(stderr, "transport worker was not reaped on its private loop\n");
+        state.failed = true;
+    }
     ev_loop_destroy(state.loop);
     return state.failed || (!state.close_test && (state.received != 3 || !state.drained)) ? 1 : 0;
 }

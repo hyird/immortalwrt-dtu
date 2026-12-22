@@ -361,9 +361,9 @@ bool edge_acquisition_apply_multi(edge_acquisition *acquisition,
     acquisition->link_count = link_count;
     acquisition->platform_count = source_count;
     acquisition->io_enabled = false;
-    for (size_t i = 0U; i < source_count; ++i)
-        acquisition->io_enabled = acquisition->io_enabled || sources[i].external_io;
     for (size_t index = 0U; index < source_count; ++index) {
+        acquisition->platform_io[index] = sources[index].external_io;
+        acquisition->io_enabled |= sources[index].external_io;
         memcpy(acquisition->platform_ids[index], sources[index].platform_id, 16U);
         acquisition->cached_status[index] =
             (iot_edge_v1_DeviceStatusReport)iot_edge_v1_DeviceStatusReport_init_zero;

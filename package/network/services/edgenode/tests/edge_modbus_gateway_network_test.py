@@ -34,7 +34,7 @@ def fixture(directory, mode, controlled=False):
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
     process = subprocess.Popen([str(pathlib.Path(sys.argv[1]).resolve()), str(port), mode],
-                               cwd=directory, stdin=subprocess.PIPE,
+                               cwd=directory, stdin=subprocess.PIPE, bufsize=0,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         assert select.select([process.stdout], [], [], 5)[0], "listener did not start"
@@ -113,6 +113,134 @@ def connect_recovered(port):
             if time.monotonic() >= deadline:
                 raise
             time.sleep(0.05)
+
+
+# Minimal scripted ubusd peer, framing the real libubus client. No response is
+# synthesized inside the node: a withheld greeting/header/request really stalls.
+def attr(kind, payload):
+    return struct.pack(">I", kind << 24 | len(payload) + 4) + payload + bytes(-len(payload) % 4)
+
+
+def field(kind, name, value):
+    key = struct.pack(">H", len(name)) + name + b"\0"
+    return attr(kind | 0x80, key + bytes(-len(key) % 4) + value)
+
+
+def frame(kind, seq, peer, payload=b""):
+    return struct.pack(">BBHI", 0, kind, seq, peer) + attr(0, payload)
+
+
+def bus_request(bus, kind, peer, match=b""):
+    version, actual, seq, target, size = struct.unpack(">BBHII", receive_exact(bus, 12))
+    assert (version, actual, target) == (0, kind, peer)
+    assert 4 <= size <= 65536
+    assert match in receive_exact(bus, size - 4)
+    return seq
+
+
+def reply(bus, seq, peer, data=b"", status=0):
+    result = frame(2, seq, peer, data) if data else b""
+    bus.sendall(result + frame(1, seq, peer, attr(1, struct.pack(">I", status))))
+
+
+def subscribe(bus, freeze=False):
+    bus.sendall(frame(0, 0, 1100))
+    seq = bus_request(bus, 6, 0)
+    reply(bus, seq, 0, attr(3, struct.pack(">I", 1200)))
+    for pattern in (b"network.interface", b"config.change", b"ubus.object.*", b"edgenode.uplink"):
+        seq = bus_request(bus, 5, 1, pattern + b"\0")
+        if freeze and pattern == b"edgenode.uplink":
+            return
+        reply(bus, seq, 1)
+
+
+def lookup(bus):
+    return bus_request(bus, 4, 0, b"network.interface.testlan\0")
+
+
+def send_status(bus, device=b"lo", freeze=False):
+    reply(bus, lookup(bus), 0, attr(3, struct.pack(">I", 1300)))
+    seq = bus_request(bus, 5, 1300, b"status\0")
+    if not freeze:
+        status = (field(7, b"up", b"\1") + field(3, b"device", device + b"\0")
+                  + field(3, b"l3_device", b"lo\0"))
+        reply(bus, seq, 1300, attr(7, status))
+
+
+def event(name, data=b""):
+    return frame(5, 1, 0, attr(3, struct.pack(">I", 1200)) + attr(4, name + b"\0")
+                 + attr(10, b"\1") + attr(7, data))
+
+
+def accept_bus(listener):
+    bus, _ = listener.accept()
+    bus.settimeout(3)
+    return bus
+
+
+def expect_closed(port):
+    try:
+        connection = socket.create_connection(("127.0.0.1", port), timeout=1)
+    except ConnectionRefusedError:
+        return
+    connection.close()
+    raise AssertionError("gateway accepted a connection without a validated binding")
+
+
+def check_bus(directory, fault):
+    directory.mkdir()
+    (directory / "network").write_text(
+        "config interface 'testlan'\n option device 'lo'\n option proto 'static'\n")
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(directory / "watch.sock"))
+        listener.listen()
+        listener.settimeout(4)
+        with fixture(directory, "watch", controlled=True) as (port, process):
+            with accept_bus(listener) as bus:
+                if fault != "greeting":
+                    subscribe(bus, freeze=fault == "registration")
+                if fault == "lookup":
+                    lookup(bus)
+                elif fault == "status":
+                    send_status(bus, freeze=True)
+                elif fault in ("partial", "restart"):
+                    send_status(bus)
+                    assert fixture_status(process).startswith(b"BOUND ")
+                    with socket.create_connection(("127.0.0.1", port), timeout=3) as connection:
+                        assert read(connection, 3, 4, 1) == b"\x12\x34"
+                    if fault == "partial":
+                        bus.sendall(event(b"network.interface")[:1])
+                    else:
+                        bus.shutdown(socket.SHUT_RDWR)
+                if fault != "restart":
+                    assert control(process, b"H") == b"ALIVE"
+                assert fixture_status(process) == b"LOST"
+                expect_closed(port)
+            with accept_bus(listener) as bus:
+                subscribe(bus)
+                assert fixture_status(process) == b"UPLINK"
+                # Registration can beat netifd after a restart. The object
+                # add and config events must both drive fresh lookups.
+                reply(bus, lookup(bus), 0, status=4)
+                invalid, count = fixture_status(process).split()
+                assert invalid == b"INVALID"
+                expect_closed(port)
+                bus.sendall(event(b"ubus.object.add", field(3, b"path", b"network.interface.testlan\0")))
+                send_status(bus, device=b"old")
+                invalid, changed = fixture_status(process).split()
+                assert invalid == b"INVALID" and int(changed) > int(count)
+                expect_closed(port)
+                bus.sendall(event(b"config.change"))
+                send_status(bus)
+                assert fixture_status(process).startswith(b"BOUND ")
+                with socket.create_connection(("127.0.0.1", port), timeout=3) as connection:
+                    assert read(connection, 3, 4, 1) == b"\x12\x34"
+                bus.sendall(event(b"edgenode.uplink"))
+                assert fixture_status(process) == b"UPLINK"
+                bus.sendall(event(b"network.interface"))
+                lookup(bus)
+                assert control(process, b"Q") == b"STOP"
+                assert process.wait(timeout=1) == 0, "shutdown waited on a stalled lookup"
 
 
 pathlib.Path("build").mkdir(exist_ok=True)
@@ -338,6 +466,11 @@ with tempfile.TemporaryDirectory(prefix="edge-gateway-", dir="build") as tempora
         assert (closed_directory / "writes.log").read_text().splitlines() == [
             "short 4660", f"wide {0x56789abc}"]
 
+
+    # Use a short pathname even when the build root exceeds sun_path.
+    with tempfile.TemporaryDirectory(prefix="edge-watch-", dir="/tmp") as root:
+        for fault in ("greeting", "registration", "lookup", "status", "partial", "restart"):
+            check_bus(pathlib.Path(root) / fault, fault)
 
     # A corrupt persisted table must not produce a fabricated usable mapping.
     with (directory / "network.map").open("ab") as mapping:

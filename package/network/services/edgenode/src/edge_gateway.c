@@ -219,31 +219,40 @@ void edge_gateway_migrate(edge_app *app) {
                        "cannot atomically persist legacy gateway interface migration");
 }
 
-void edge_gateway_network_changed(void *context, bool available) {
+static void close_listener(edge_gateway *gateway) {
+    edge_modbus_gateway_close(gateway->server);
+    gateway->server = NULL;
+    gateway->device[0] = '\0';
+    gateway->ifindex = 0;
+}
+
+static void refresh_binding(edge_app *app);
+
+static void gateway_resolved(void *context, const edge_network_binding *binding) {
     edge_app *app = context;
-    app->gateway.network_available = available;
-    char device[33] = {0};
-    const bool resolved = available &&
-                          edge_network_gateway_resolve(
-                              app->config.gateway.interface_name, true, device,
-                              app->gateway.error, sizeof(app->gateway.error));
-    if (!available)
-        edge_copy_text(app->gateway.error, sizeof(app->gateway.error),
-                  "network event subscription unavailable; restart required");
-    /* A recovering server still owns this binding even without a listener FD. */
-    if (resolved && app->config.gateway.enabled && app->gateway.server &&
-        !strcmp(device, app->gateway.device)) {
-        app->gateway.error[0] = '\0';
+    edge_gateway *gateway = &app->gateway;
+    gateway->refreshing = false;
+    if (!binding || !app->config.gateway.enabled)
+        return;
+    if (gateway->refresh_again) {
+        refresh_binding(app);
         return;
     }
-    edge_modbus_gateway_close(app->gateway.server);
-    app->gateway.server = NULL;
-    app->gateway.device[0] = '\0';
-    if (!resolved)
+    /* An intervening settings commit owns the new binding. */
+    if (strcmp(binding->logical_name, app->config.gateway.interface_name))
         return;
-    app->gateway.error[0] = '\0';
-    if (!app->config.gateway.enabled)
+    char device[33];
+    if (!edge_network_gateway_resolve(app->config.gateway.interface_name, binding, device,
+                                      gateway->error, sizeof(gateway->error))) {
+        close_listener(gateway);
         return;
+    }
+    gateway->error[0] = '\0';
+    /* A recovering server still owns this binding even without a listener FD.
+     * A newly created interface of the same name is NOT the same binding. */
+    if (gateway->server && gateway->ifindex == binding->ifindex && !strcmp(device, gateway->device))
+        return;
+    close_listener(gateway);
     app->gateway.server = edge_modbus_gateway_listen(
         app->loop, app->gateway.map, device, app->config.gateway.port);
     if (!app->gateway.server) {
@@ -251,26 +260,86 @@ void edge_gateway_network_changed(void *context, bool available) {
                   "cannot bind logical interface L3 device");
         return;
     }
-    edge_copy_text(app->gateway.device, sizeof(app->gateway.device), device);
-    app->gateway.error[0] = '\0';
-    edge_modbus_gateway_set_writer(app->gateway.server, edge_gateway_write, app);
+    edge_copy_text(gateway->device, sizeof(gateway->device), device);
+    gateway->ifindex = binding->ifindex;
+    edge_modbus_gateway_set_writer(gateway->server, edge_gateway_write, app);
 }
 
-bool edge_gateway_settings(edge_app *app,
-                                   const iot_edge_v1_ModbusGatewaySettings *settings,
-                                   char *error, size_t error_size) {
+static void refresh_binding(edge_app *app) {
+    edge_gateway *gateway = &app->gateway;
+    const bool available = gateway->network_available;
+    if (available && gateway->refreshing) {
+        gateway->refresh_again = true;
+        return;
+    }
+    gateway->refresh_again = false;
+    if (available && edge_network_watch_resolve(app->network_watch,
+            app->config.gateway.interface_name, gateway_resolved, app)) {
+        gateway->refreshing = true;
+        return;
+    }
+    close_listener(gateway);
+    edge_copy_text(gateway->error, sizeof(gateway->error),
+                   available ? "cannot query logical interface" :
+                               "network event subscription unavailable; reconnecting");
+}
+
+void edge_gateway_network_changed(void *context, bool available) {
+    edge_app *app = context;
+    app->gateway.network_available = available;
+    if (app->gateway.change.pending)
+        app->gateway.change.stale = true;
+    if (app->config.gateway.enabled)
+        refresh_binding(app);
+}
+
+bool edge_gateway_busy(const edge_app *app) {
+    return app->gateway.change.pending;
+}
+
+bool edge_gateway_begin_change(edge_app *app, const iot_edge_v1_ModbusGatewayRequest *request,
+                               uint64_t epoch, edge_network_resolved callback, void *context,
+                               char *error, size_t error_size) {
+    if (edge_gateway_busy(app) || edge_app_acquisition_busy(app)) {
+        edge_set_error(error, error_size, "配置切换中，请稍后重试");
+        return false;
+    }
+    if (!edge_network_watch_resolve(app->network_watch, request->settings.interface_name,
+                                    callback, context)) {
+        edge_set_error(error, error_size, "无法查询逻辑接口，请检查网络后重试");
+        return false;
+    }
+    app->gateway.change = (edge_gateway_change){
+        .pending = true, .epoch = epoch, .id = request->request_id,
+        .settings = request->settings, .include_points = request->include_points,
+        .offset = request->offset, .limit = request->limit,
+    };
+    return true;
+}
+
+const edge_gateway_change *edge_gateway_end_change(edge_app *app) {
+    app->gateway.change.pending = false;
+    return &app->gateway.change;
+}
+
+bool edge_gateway_settings(edge_app *app, const iot_edge_v1_ModbusGatewaySettings *settings,
+                           const edge_network_binding *binding, char *error, size_t error_size) {
+    if (edge_gateway_busy(app) || edge_app_acquisition_busy(app)) {
+        snprintf(error, error_size, "配置切换中，请稍后重试");
+        return false;
+    }
     if (!settings->port || settings->port > 65535U || settings->unit_id > 247U) {
         snprintf(error, error_size, "监听端口或从站 ID 无效（ID 必须为 1..247）");
         return false;
     }
     char device[33] = {0};
-    if (!edge_network_gateway_resolve(settings->interface_name, settings->enabled,
-                                      device, error, error_size))
-        return false;
-    if (settings->enabled && !app->gateway.network_available) {
-        snprintf(error, error_size, "网络事件监听不可用，请重启服务");
+    if (settings->enabled && (!app->gateway.network_available || !binding)) {
+        snprintf(error, error_size, "网络事件监听不可用，请稍后重试");
         return false;
     }
+    if (!edge_network_gateway_resolve(settings->interface_name, binding,
+                                      device, error, error_size))
+        return false;
     edge_gateway_config candidate = {
         .enabled = settings->enabled,
         .port = (uint16_t)settings->port,
@@ -280,6 +349,7 @@ bool edge_gateway_settings(edge_app *app,
     const bool reuse = settings->enabled &&
                        app->gateway.server &&
                        app->config.gateway.port == settings->port &&
+                       app->gateway.ifindex == binding->ifindex &&
                        !strcmp(app->gateway.device, device);
     edge_modbus_gateway *map = NULL;
     edge_modbus_gateway_server *server = NULL;
@@ -323,6 +393,7 @@ bool edge_gateway_settings(edge_app *app,
         edge_modbus_gateway_close(app->gateway.server);
     app->gateway.server = server;
     app->config.gateway = candidate;
+    app->gateway.ifindex = settings->enabled ? binding->ifindex : 0;
     edge_copy_text(app->gateway.device, sizeof(app->gateway.device),
               settings->enabled ? device : "");
     app->gateway.error[0] = '\0';
@@ -341,6 +412,10 @@ failed:
 bool edge_gateway_order(edge_app *app, const uint8_t platform_id[16],
                         const iot_edge_v1_ModbusGatewayRequest *request,
                         char *error, size_t error_size) {
+    if (edge_gateway_busy(app) || edge_app_acquisition_busy(app)) {
+        snprintf(error, error_size, "配置切换中，请稍后重试");
+        return false;
+    }
     if (request->has_settings || request->include_points ||
         !app->config.gateway.enabled ||
         !edge_modbus_gateway_listening(app->gateway.server)) {

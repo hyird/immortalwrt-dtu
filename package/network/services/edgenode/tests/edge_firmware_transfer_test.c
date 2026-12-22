@@ -1,4 +1,4 @@
-/* Exercise the real transfer, file lock and verifier; only elapsed time is injected. */
+/* Exercise the real transfer, file lock and verifier with controlled tmpfs headroom. */
 #undef NDEBUG
 #include <assert.h>
 #include <fcntl.h>
@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -14,6 +15,13 @@
 #include "edge_firmware_internal.h"
 #include "edge_process.h"
 #include "edge_sha256.h"
+
+static unsigned available = 100U;
+int __wrap_statvfs(const char *path, struct statvfs *fs) {
+    assert(!strcmp(path, EDGE_FIRMWARE_DIRECTORY));
+    *fs = (struct statvfs){.f_blocks = 100U, .f_bavail = available, .f_frsize = 4096U};
+    return 0;
+}
 
 static uint64_t fixture_now_ms = 1000U;
 int __real_clock_gettime(clockid_t clock, struct timespec *value);
@@ -62,6 +70,41 @@ int main(void) {
     const uint8_t platform_a[16] = {1U}, platform_b[16] = {2U};
     iot_edge_v1_FirmwareUpdateRequest a = update(1U), b = update(2U);
     char error[257];
+
+    const int protected = open("outbox-record", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    assert(protected >= 0 && write(protected, "keep", 4) == 4);
+    close(protected);
+    available = 25U;
+    iot_edge_v1_FirmwareUpdateRequest large = a;
+    large.size_bytes = 10U * 4096U + 1U;
+    assert(!edge_firmware_start(platform_a, &large, error, sizeof(error)));
+    assert(strstr(error, "space") && !edge_firmware_active());
+    assert(access(FIRMWARE_IMAGE, F_OK) != 0 && !edge_firmware_has_status(platform_a));
+
+    /* Another writer consumes the spare space after admission. No partial
+     * image or lock survives and no unrelated outbox data is sacrificed. */
+    available = 100U;
+    assert(edge_firmware_start(platform_a, &large, error, sizeof(error)));
+    iot_edge_v1_FirmwareChunk initial = chunk(1U, 0U);
+    assert(edge_firmware_receive_chunk(platform_a, &initial, error, sizeof(error)) ==
+           EDGE_FIRMWARE_CHUNK_NEXT);
+    available = 20U;
+    initial.offset = 4U;
+    assert(edge_firmware_receive_chunk(platform_a, &initial, error, sizeof(error)) ==
+           EDGE_FIRMWARE_CHUNK_FAILED);
+    assert(strstr(error, "space") && !edge_firmware_active());
+    assert(access(FIRMWARE_IMAGE, F_OK) != 0);
+    iot_edge_v1_FirmwareUpdateResult failure;
+    assert(edge_firmware_read_status(platform_a, &failure));
+    assert(failure.state == iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED);
+    assert(failure.downloaded_bytes == 4U && strstr(failure.message, "space"));
+    edge_firmware_ack_status(platform_a);
+    const int saved = open("outbox-record", O_RDONLY);
+    char data[4];
+    assert(saved >= 0 && read(saved, data, sizeof(data)) == 4 && !memcmp(data, "keep", 4));
+    close(saved);
+    assert(unlink("outbox-record") == 0);
+    available = 100U;
     assert(edge_firmware_start(platform_a, &a, error, sizeof(error)));
     assert(!edge_firmware_start(platform_b, &b, error, sizeof(error)));
     iot_edge_v1_FirmwareChunk first = chunk(1U, 0U);
@@ -70,6 +113,9 @@ int main(void) {
     iot_edge_v1_FirmwareChunkRequest pull;
     assert(edge_firmware_chunk_request(platform_a, &pull, true) && pull.offset == 4U);
     assert(!edge_firmware_chunk_request(platform_a, &pull, false));
+    assert(edge_firmware_deadline(platform_a, true) == fixture_now_ms + FIRMWARE_CHUNK_RETRY_MS);
+    assert(edge_firmware_deadline(platform_a, false) ==
+           fixture_now_ms + FIRMWARE_TRANSFER_TIMEOUT_MS);
 
     /* Re-enrollment reuses the real partial file, rather than restarting or deadlocking. */
     fixture_now_ms += FIRMWARE_CHUNK_RETRY_MS;
@@ -141,21 +187,20 @@ int main(void) {
         assert(edge_firmware_receive_chunk(platform_b, &value, error, sizeof(error)) ==
                (offset == 8U ? EDGE_FIRMWARE_CHUNK_COMPLETE : EDGE_FIRMWARE_CHUNK_NEXT));
     }
-    bool verified = false;
-    for (unsigned tick = 0U; tick < 1000U; ++tick) {
-        iot_edge_v1_FirmwareUpdateResult status = iot_edge_v1_FirmwareUpdateResult_init_zero;
-        if (edge_firmware_read_status(platform_b, &status)) {
-            if (status.state == iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED) {
-                assert(!strcmp(status.message, "firmware sha256 mismatch"));
-                assert(status.downloaded_bytes == 12U);
-                verified = true;
-            }
-            edge_firmware_ack_status(platform_b);
-        }
-        if (verified && !edge_firmware_active()) break;
-        usleep(5000);
+    const pid_t worker = edge_firmware_verifier(platform_b, NULL);
+    if (worker > 0) {
+        const int pidfd = edge_process_pidfd_open(worker);
+        assert(pidfd >= 0 && edge_process_wait_readable(pidfd, fixture_now_ms + 2000U) == 1);
+        close(pidfd);
     }
-    assert(verified && !edge_firmware_active());
+    assert(!edge_firmware_active());
+    assert(edge_firmware_read_status(platform_b, &failure));
+    assert(failure.state == iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED);
+    assert(!strcmp(failure.message, "firmware sha256 mismatch"));
+    assert(failure.downloaded_bytes == 12U);
+    edge_firmware_ack_status(platform_b);
+    assert(!edge_firmware_read_status(platform_b, &failure));
+    (void)waitpid(-1, NULL, WNOHANG);
     assert(access(FIRMWARE_IMAGE, F_OK) != 0);
     assert(unlink(FIRMWARE_LOCK) == 0);
     assert(fchdir(original) == 0);

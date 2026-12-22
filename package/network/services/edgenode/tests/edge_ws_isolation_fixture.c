@@ -180,16 +180,11 @@ int main(int argc, char **argv) {
     edge_ws_transport_destroy(&state.good);
     edge_ws_transport_destroy(&state.bad);
     /* Cleanup must reap even a SIGSTOP'd or resolver-stuck child, asynchronously. */
-    const ev_tstamp deadline = ev_time() + 2;
-    while (ev_time() < deadline) {
-        ev_run(state.loop, EVRUN_NOWAIT);
-        usleep(10000);
-        int status;
-        if (waitpid(-1, &status, WNOHANG) < 0 && errno == ECHILD) break;
-    }
-    ev_run(state.loop, EVRUN_NOWAIT);
-    assert(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
     ev_child_stop(state.loop, &child);
+    const ev_tstamp deadline = ev_time() + 2;
+    ev_run(state.loop, 0);
+    assert(ev_time() < deadline);
+    assert(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
     ev_loop_destroy(state.loop);
     printf("%s: healthy replies=%u max_gap=%.3f bad_messages=%u\n",
            state.mode, state.received, state.max_gap, state.bad_received);

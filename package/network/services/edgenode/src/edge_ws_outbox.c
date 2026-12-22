@@ -7,6 +7,51 @@
 
 #define EDGE_OUTBOX_WINDOW 16U
 
+static void retry_timer(struct ev_loop *loop, ev_timer *timer, int events) {
+    (void)loop;
+    (void)events;
+    edge_ws_send_outbox_window(timer->data);
+}
+
+static void retry_later(edge_session *session) {
+    const uint32_t previous = session->outbox_backoff_ms;
+    session->outbox_backoff_ms = !previous ? 250U : previous >= 15000U ? 30000U : previous * 2U;
+    edge_timer_once(edge_ws_loop(session), &session->outbox_retry,
+                    (ev_tstamp)session->outbox_backoff_ms / 1000.0);
+}
+
+static void schedule_maintenance(void *context) {
+    edge_session *session = context;
+    if (!ev_is_active(&session->outbox_maintenance))
+        edge_timer_once(edge_ws_loop(session), &session->outbox_maintenance, 0.0);
+}
+
+static void maintenance_timer(struct ev_loop *loop, ev_timer *timer, int events) {
+    (void)loop;
+    (void)events;
+    edge_session *session = timer->data;
+    edge_spool *spool = &session->platform.spool;
+    edge_spool_maintenance_step(spool);
+    if (spool->resume_delivery) {
+        spool->resume_delivery = false;
+        edge_ws_send_outbox_window(session);
+    }
+}
+
+void edge_ws_outbox_start(edge_session *session) {
+    ev_timer_init(&session->outbox_retry, retry_timer, 0.0, 0.0);
+    session->outbox_retry.data = session;
+    ev_timer_init(&session->outbox_maintenance, maintenance_timer, 0.0, 0.0);
+    session->outbox_maintenance.data = session;
+    edge_spool_set_maintenance(&session->platform.spool, schedule_maintenance, session);
+}
+
+void edge_ws_outbox_stop(edge_session *session) {
+    edge_spool_set_maintenance(&session->platform.spool, NULL, NULL);
+    ev_timer_stop(edge_ws_loop(session), &session->outbox_maintenance);
+    ev_timer_stop(edge_ws_loop(session), &session->outbox_retry);
+}
+
 static void log_send_failure(const edge_session *session, const iot_edge_v1_Envelope *envelope) {
     const iot_edge_v1_TelemetryRecord *record =
         envelope->which_payload == iot_edge_v1_Envelope_telemetry_batch_tag &&
@@ -21,15 +66,21 @@ static void log_send_failure(const edge_session *session, const iot_edge_v1_Enve
 
 static void send_window(edge_session *session, const uint8_t *fresh_id,
                         const iot_edge_v1_Envelope *fresh) {
-    if (!session->identity.enrolled || !session->websocket_open)
+    if (!session->identity.enrolled || !session->websocket_open ||
+        ev_is_active(&session->outbox_retry))
         return;
-    while (session->platform.spool.outbox.in_flight < EDGE_OUTBOX_WINDOW) {
+    edge_spool *spool = &session->platform.spool;
+    /* Invalid files do not fill slots, but must still consume this turn's budget. */
+    for (unsigned i = 0; i < EDGE_OUTBOX_WINDOW && spool->outbox.in_flight < EDGE_OUTBOX_WINDOW; ++i) {
         /* Do not start ACK deadlines for an unbounded local socket backlog. */
         if (edge_ws_transport_queued_bytes(&session->transport) >= EDGE_WS_SEND_HIGH_WATER) return;
         const edge_memory_message *message =
-            edge_spool_outbox_next(&session->platform.spool, edge_monotonic_ms());
-        if (message == NULL)
+            edge_spool_outbox_next(spool, edge_monotonic_ms());
+        if (message == NULL) {
+            if (!spool->resume_delivery && spool->outbox.count > spool->outbox.in_flight)
+                retry_later(session);
             return;
+        }
         /* Only this enqueue can borrow the producer's envelope. An earlier
          * delivery consumes a newer sequence, so queued items must replay. */
         bool sent;
@@ -45,12 +96,23 @@ static void send_window(edge_session *session, const uint8_t *fresh_id,
         } else {
             iot_edge_v1_Envelope *envelope = &edge_ws_workspace(session)->outbox;
             const char *error = NULL;
-            if (!edge_protocol_decode(message->payload, message->payload_size, envelope, &error)) {
+            const edge_outbox_decode_result result = edge_protocol_decode_outbox(
+                message->payload, message->payload_size, envelope, &error);
+            if (result == EDGE_OUTBOX_DECODE_RETRY) {
+                (void)edge_spool_outbox_retry(spool, message->message_id);
+                retry_later(session);
+                return;
+            }
+            if (result == EDGE_OUTBOX_DECODE_INVALID) {
                 syslog(LOG_ERR, "cannot decode tmpfs outbox envelope: %s",
                        error != NULL ? error : "unknown error");
                 edge_log_local_fault(session->platform.config->id, NULL, 0U,
                                      EDGE_LOCAL_FAULT_OUTBOX_CORRUPT, 1U);
-                (void)edge_spool_outbox_ack(&session->platform.spool, message->message_id);
+                if (!edge_spool_outbox_ack(spool, message->message_id)) {
+                    (void)edge_spool_outbox_retry(spool, message->message_id);
+                    retry_later(session);
+                    return;
+                }
                 continue;
             }
             edge_protocol_set_id(&envelope->node_id, session->identity.node_id);
@@ -62,10 +124,18 @@ static void send_window(edge_session *session, const uint8_t *fresh_id,
             edge_protocol_release(envelope);
         }
         if (!sent) {
-            (void)edge_spool_outbox_retry(&session->platform.spool, message->message_id);
+            (void)edge_spool_outbox_retry(spool, message->message_id);
+            /* A nonempty socket queue wakes us on credit. With no queued
+             * bytes (e.g. malloc failure) there will be no writable edge. */
+            if (!edge_ws_transport_queued_bytes(&session->transport)) retry_later(session);
             return;
         }
+        session->outbox_backoff_ms = 0U;
+        if (spool->outbox.in_flight == 1U) edge_ws_outbox_sent(session);
     }
+    if (spool->outbox.in_flight < EDGE_OUTBOX_WINDOW &&
+        spool->outbox.count > spool->outbox.in_flight)
+        edge_timer_once(edge_ws_loop(session), &session->outbox_retry, 0.0);
 }
 
 void edge_ws_send_outbox_window(edge_session *session) {

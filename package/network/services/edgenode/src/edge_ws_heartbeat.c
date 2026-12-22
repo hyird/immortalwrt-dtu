@@ -182,6 +182,11 @@ failed:
     return false;
 }
 
+void edge_ws_traffic_ready(edge_session *session) {
+    session->heartbeat.awaiting_traffic = false;
+    (void)send_heartbeat(session);
+}
+
 void edge_ws_start_status_reports(edge_session *session, unsigned interval, bool immediate) {
     session->heartbeat.interval_sec = (uint16_t)interval;
     session->heartbeat.initial_pending = immediate;
@@ -189,12 +194,12 @@ void edge_ws_start_status_reports(edge_session *session, unsigned interval, bool
     ev_timer_set(&session->heartbeat.timer, (ev_tstamp)interval, (ev_tstamp)interval);
     /* Keep the regular timer as a fallback even if enqueue failed without
      * outstanding transport credit. HelloAck already handles outbox/rollback. */
-    if (!immediate || !send_heartbeat(session))
+    if (!immediate || edge_app_request_traffic(session) || !send_heartbeat(session))
         ev_timer_start(edge_ws_loop(session), &session->heartbeat.timer);
 }
 
 bool edge_ws_send_status_report(edge_session *session) {
-    if (!send_heartbeat(session))
+    if (!edge_app_request_traffic(session) && !send_heartbeat(session))
         return false;
     edge_ws_send_outbox_window(session);
     (void)edge_ws_report_network_rollback(session->app, NULL);
@@ -217,9 +222,12 @@ void edge_ws_report_transport_writable(void *context) {
     edge_ws_capability_transport_writable(session);
     if (session->terminal.open && session->terminal.on_writable != NULL)
         session->terminal.on_writable(session);
-    if (session->heartbeat.initial_pending)
+    if (session->heartbeat.initial_pending && !session->heartbeat.awaiting_traffic)
         (void)send_heartbeat(session);
     edge_ws_send_pending_modem_result(session);
+    edge_ws_firmware_writable(session);
+    edge_ws_send_outbox_window(session);
+    edge_ws_send_dtu_status(session);
 }
 
 void edge_ws_handle_hello_ack(edge_session *session, const iot_edge_v1_HelloAck *ack) {
@@ -272,6 +280,7 @@ void edge_ws_handle_hello_ack(edge_session *session, const iot_edge_v1_HelloAck 
     edge_ws_start_status_reports(session, heartbeat, true);
     edge_ws_send_outbox_window(session);
     edge_ws_send_pending_modem_result(session);
+    edge_ws_firmware_resume(session);
 }
 
 void edge_ws_handle_heartbeat_ack(edge_session *session,

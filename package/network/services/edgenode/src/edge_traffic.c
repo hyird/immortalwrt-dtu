@@ -8,14 +8,10 @@
 #include <linux/netfilter_ipv4.h>
 #include <linux/netfilter_ipv6/ip6_tables.h>
 #include <linux/netlink.h>
-#include <poll.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <time.h>
 #include <unistd.h>
-
-#include "edge_util.h"
 
 /* No packet contents, process-wide endpoint guesses, firewall rules or NAT changes. */
 static void incomplete(edge_traffic *traffic) {
@@ -252,6 +248,8 @@ void edge_traffic_register(edge_traffic *traffic, size_t platform, int socket_fd
     binding.family = (uint8_t)address.ss_family;
     binding.platform = platform;
     binding.used = true;
+    /* A registration during a dump need not appear until the next dump. */
+    binding.seen = true;
     if (address.ss_family == AF_INET) {
         const struct sockaddr_in *ip = (const struct sockaddr_in *)&address;
         memcpy(binding.source, &ip->sin_addr, 4);
@@ -307,7 +305,9 @@ failure:
     traffic->windows[platform].complete = false;
 }
 
-static bool refresh(edge_traffic *traffic) {
+bool edge_traffic_query_start(edge_traffic *traffic) {
+    if (traffic->event_fd < 0) return false;
+    if (traffic->query_fd < 0) traffic->query_fd = open_netlink(0);
     if (traffic->query_fd < 0) return false;
     edge_traffic_drain(traffic);
     struct {
@@ -325,19 +325,22 @@ static bool refresh(edge_traffic *traffic) {
     if (sendto(traffic->query_fd, &request, sizeof(request), 0,
                (struct sockaddr *)&kernel, sizeof(kernel)) != (ssize_t)sizeof(request)) return false;
     for (size_t i = 0; i < EDGE_TRAFFIC_MAX_FLOWS; ++i) traffic->flows[i].seen = false;
-    uint64_t started = edge_monotonic_ms();
-    if (!started) return false;
+    return true;
+}
+
+void edge_traffic_query_abort(edge_traffic *traffic) {
+    incomplete(traffic);
+    if (traffic->query_fd >= 0) close(traffic->query_fd);
+    traffic->query_fd = -1;
+}
+
+int edge_traffic_query_read(edge_traffic *traffic) {
     bool done = false;
-    while (!done) {
-        uint64_t now = edge_monotonic_ms();
-        if (!now || now - started >= 100U) return false;
-        struct pollfd fd = {.fd = traffic->query_fd, .events = POLLIN};
-        int ready = poll(&fd, 1, (int)(100U - (now - started)));
-        if (ready < 0 && errno == EINTR) continue;
-        if (ready <= 0 || (fd.revents & (POLLERR | POLLHUP | POLLNVAL))) return false;
-        if (receive_messages(traffic, traffic->query_fd, traffic->query_sequence, &done) < 0)
-            return false;
+    for (unsigned i = 0; i < 8 && !done; ++i) {
+        int result = receive_messages(traffic, traffic->query_fd, traffic->query_sequence, &done);
+        if (result <= 0) return result;
     }
+    if (!done) return 0;
     edge_traffic_drain(traffic);
     for (size_t i = 0; i < EDGE_TRAFFIC_MAX_FLOWS; ++i) {
         edge_traffic_flow *flow = &traffic->flows[i];
@@ -354,14 +357,6 @@ void edge_traffic_sample(edge_traffic *traffic, size_t platform, uint64_t now_ms
     if (platform >= traffic->platform_count) {
         memset(report, 0, sizeof(*report));
         return;
-    }
-    if (!refresh(traffic)) {
-        incomplete(traffic);
-        /* Abort an interrupted multipart dump before the next sample. */
-        if (traffic->query_fd >= 0) {
-            close(traffic->query_fd);
-            traffic->query_fd = open_netlink(0);
-        }
     }
     edge_traffic_window *window = &traffic->windows[platform];
     if (!window->pending) {

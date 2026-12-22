@@ -27,5 +27,6 @@ edge_ws_vpn_worker *edge_app_vpn_worker(const edge_app *app);
 void edge_app_set_vpn_worker(edge_app *app, edge_ws_vpn_worker *worker);
 void edge_app_refresh_gateway(edge_app *app);
 void edge_app_register_traffic(edge_session *session);
+bool edge_app_request_traffic(edge_session *session);
 void edge_app_sample_traffic(edge_session *session, iot_edge_v1_TcpTraffic *report);
 void edge_app_ack_traffic(edge_session *session, uint64_t sample_id);

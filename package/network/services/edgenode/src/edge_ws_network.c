@@ -3,6 +3,7 @@
 #include "edge_ws_system.h"
 #include "edge_ws_reports.h"
 #include "edge_network.h"
+#include "edge_network_internal.h"
 #include "edge_util.h"
 #include "log.h"
 #include <stdlib.h>
@@ -46,24 +47,51 @@ static bool edge_ws_broadcast_network_result(edge_app *app,
     return queued;
 }
 
-void edge_ws_arm_network_probe(edge_session *session) {
+void edge_ws_network_disarm(edge_session *session) {
     session->network_probe.nonce = 0U;
     ev_timer_stop(edge_ws_loop(session), &session->network_probe.timer);
-    ev_timer_set(&session->network_probe.timer, 0., 1.);
-    ev_timer_start(edge_ws_loop(session), &session->network_probe.timer);
+    edge_network_check_cancel(edge_ws_loop(session), &session->network_probe.check);
+}
+
+void edge_ws_arm_network_probe(edge_session *session) {
+    edge_ws_network_disarm(session);
+    edge_timer_once(edge_ws_loop(session), &session->network_probe.timer, 0.);
+}
+
+static void network_checked(void *context, const uint8_t *request_id, bool confirmed) {
+    edge_session *session = context;
+    if (request_id && confirmed) {
+        edge_ws_network_disarm(session);
+        edge_ws_broadcast_network_result(session->app, request_id, true, false,
+                                         "network configuration confirmed");
+        edge_ws_network_inventory_changed(session->app);
+        return;
+    }
+    /* Retransmit a protocol ping after one second, or retry a failed
+     * lookup. A pending reload or missing lease waits for a change event. */
+    edge_timer_once(edge_ws_loop(session), &session->network_probe.timer, 1.);
+    if (!request_id)
+        return;
+    iot_edge_v1_Envelope *envelope = edge_ws_begin_message(session,
+        iot_edge_v1_Envelope_ping_tag);
+    if (!envelope)
+        return;
+    if (!session->network_probe.nonce ||
+        memcmp(session->network_probe.request_id, request_id, 16U) != 0) {
+        session->network_probe.nonce = session->sequence;
+        memcpy(session->network_probe.request_id, request_id, 16U);
+    }
+    envelope->payload.ping.nonce = session->network_probe.nonce;
+    (void)edge_ws_send_envelope(session, envelope);
 }
 
 void edge_ws_network_pong(edge_session *session, uint64_t nonce) {
     if (!nonce || nonce != session->network_probe.nonce)
         return;
-    const uint8_t *request_id = session->network_probe.request_id;
-    if (!edge_network_confirm(session->platform.config->id, request_id))
-        return;
-    session->network_probe.nonce = 0U;
-    ev_timer_stop(edge_ws_loop(session), &session->network_probe.timer);
-    edge_ws_broadcast_network_result(session->app, request_id, true, false,
-                                     "network configuration confirmed");
-    edge_ws_network_inventory_changed(session->app);
+    /* The lease must still be valid at pong, not merely at ping. */
+    edge_ws_network_disarm(session);
+    edge_network_check_start(edge_ws_loop(session), &session->network_probe.check,
+        session->platform.config->id, session->network_probe.request_id, network_checked, session);
 }
 
 bool edge_ws_report_network_rollback(edge_app *app, const uint8_t *expected_id) {
@@ -87,42 +115,48 @@ bool edge_ws_report_network_rollback(edge_app *app, const uint8_t *expected_id) 
 static void network_timer(struct ev_loop *loop, struct ev_timer *timer, int events) {
     (void)events;
     edge_session *session = timer->data;
-    if (!session->websocket_open || !session->identity.enrolled) {
-        session->network_probe.nonce = 0U;
-        ev_timer_stop(loop, timer);
+    if (!session->websocket_open || !session->identity.enrolled)
         return;
-    }
-    if (!edge_network_pending()) {
-        session->network_probe.nonce = 0U;
-        ev_timer_stop(loop, timer);
-        (void)edge_ws_report_network_rollback(session->app, NULL);
-        return;
-    }
-    uint8_t request_id[16];
-    if (!edge_network_probe_ready(session->platform.config->id, request_id))
-        return;
-    iot_edge_v1_Envelope *envelope = edge_ws_begin_message(session,
-        iot_edge_v1_Envelope_ping_tag);
-    if (!envelope)
-        return;
-    if (session->network_probe.nonce == 0U ||
-        memcmp(session->network_probe.request_id, request_id, sizeof(request_id)) != 0) {
-        session->network_probe.nonce = session->sequence;
-        memcpy(session->network_probe.request_id, request_id, sizeof(request_id));
-    }
-    envelope->payload.ping.nonce = session->network_probe.nonce;
-    (void)edge_ws_send_envelope(session, envelope);
+    edge_network_check_start(loop, &session->network_probe.check, session->platform.config->id,
+                             NULL, network_checked, session);
 }
 
 void edge_ws_network_probe_init(edge_session *session) {
-    ev_timer_init(&session->network_probe.timer, network_timer, 0., 1.);
+    ev_timer_init(&session->network_probe.timer, network_timer, 0., 0.);
     session->network_probe.timer.data = session;
+}
+
+static void transaction_changed(void *context) {
+    edge_app *app = context;
+    const bool pending = edge_network_pending();
+    for (size_t i = 0; i < edge_app_settings(app)->platform_count; ++i) {
+        edge_session *session = &edge_app_sessions(app)[i];
+        if (!pending)
+            edge_ws_network_disarm(session);
+        else if (session->websocket_open && session->identity.enrolled &&
+                 !ev_is_active(&session->network_probe.timer))
+            edge_timer_once(edge_app_loop(app), &session->network_probe.timer, 0.);
+    }
+    if (!pending)
+        (void)edge_ws_report_network_rollback(app, NULL);
+}
+
+void edge_ws_network_start(edge_app *app) {
+    edge_network_guard_notify(transaction_changed, app);
+}
+
+void edge_ws_network_changed(void *context) {
+    edge_ws_network_inventory_changed(context);
+    if (edge_network_pending())
+        transaction_changed(context);
 }
 
 static void finish_network_job(edge_ws_network_job *job, const edge_network_job_reply *reply) {
     edge_session *session = job->session;
     edge_app *app = session->app;
     edge_app_set_network_job(app, NULL);
+    if (edge_app_vpn_worker(app))
+        edge_ws_vpn_start(app);
     const bool connected = session->websocket_open && session->identity.enrolled;
     const bool rolled_back = edge_ws_report_network_rollback(app, job->request_id);
     const bool success = reply->activated && !rolled_back;
@@ -206,6 +240,9 @@ rejected:
 }
 
 void edge_ws_network_stop(edge_app *app) {
+    edge_network_guard_notify(NULL, NULL);
+    for (size_t i = 0; i < edge_app_settings(app)->platform_count; ++i)
+        edge_ws_network_disarm(&edge_app_sessions(app)[i]);
     edge_ws_network_job *job = edge_app_network_job(app);
     if (!job)
         return;

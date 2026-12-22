@@ -9,8 +9,6 @@
 #include "log.h"
 
 #include <errno.h>
-#include <fcntl.h>
-#include <poll.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,6 +29,7 @@ edge_acquisition *edge_acquisition_create(const edge_acquisition_options *option
         return NULL;
     }
     atomic_init(&value->shared->worker_progress_ms, 0U);
+    atomic_init(&value->shared->resume_token, 0U);
     if (!atomic_is_lock_free(&value->shared->worker_progress_ms)) {
         edge_log_write("error", "acquisition",
                        "shared 32-bit worker state is not lock-free",
@@ -147,6 +146,7 @@ static void supervise_dtu(edge_acquisition *acquisition, uint64_t now) {
         pid_t parent = getpid();
         channel->pid = fork();
         if (channel->pid == 0) {
+            edge_process_reset_signals();
             if (!edge_process_bind_parent(parent, SIGKILL, NULL)) _exit(1);
             (void)munmap(acquisition->shared, sizeof(*acquisition->shared));
             acquisition->shared = NULL;
@@ -184,7 +184,8 @@ void edge_acq_worker_progress(edge_acquisition *acquisition) {
 }
 
 static void acquisition_worker(edge_acquisition *acquisition, int worker_fd, pid_t parent) {
-    if (!edge_process_bind_parent(parent, SIGTERM, NULL))
+    edge_process_reset_signals();
+    if (!edge_process_bind_parent(parent, SIGKILL, NULL))
         _exit(1);
     edge_process_close_inherited_fds(worker_fd);
     acquisition->worker_child = true;
@@ -198,10 +199,12 @@ static void acquisition_worker(edge_acquisition *acquisition, int worker_fd, pid
 
 static bool start_worker(edge_acquisition *acquisition,
                          char *error, size_t error_size) {
+    acquisition->swap_state = EDGE_ACQ_RUNNING;
+    acquisition->swap_deadline_ms = 0;
     if (!acquisition->worker_required)
         return true;
     int sockets[2];
-    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets) != 0) {
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, sockets) != 0) {
         edge_set_error(error, error_size, "cannot create acquisition worker channel");
         return false;
     }
@@ -212,7 +215,6 @@ static bool start_worker(edge_acquisition *acquisition,
      * new generation before fork so the parent cannot overwrite its progress. */
     acquisition->worker_last_progress_ms = edge_monotonic_ms();
     acquisition->worker_progress_sent_ms = 0U;
-    acquisition->swap_state = EDGE_ACQ_RUNNING;
     atomic_store_explicit(&acquisition->shared->worker_progress_ms,
                           (uint32_t)acquisition->worker_last_progress_ms, memory_order_relaxed);
     const pid_t parent = getpid();
@@ -228,13 +230,6 @@ static bool start_worker(edge_acquisition *acquisition,
         acquisition_worker(acquisition, sockets[1], parent);
     }
     close(sockets[1]);
-    const int flags = fcntl(sockets[0], F_GETFL, 0);
-    if (flags < 0 || fcntl(sockets[0], F_SETFL, flags | O_NONBLOCK) != 0) {
-        close(sockets[0]);
-        edge_process_stop_child(&child, 0U, 0U);
-        edge_set_error(error, error_size, "cannot configure acquisition worker channel");
-        return false;
-    }
     acquisition->worker_pid = child;
     acquisition->worker_fd = sockets[0];
     acquisition->worker_restart_at_ms = 0U;
@@ -247,7 +242,10 @@ bool edge_acquisition_start(edge_acquisition *acquisition,
         edge_set_error(error, error_size, "invalid acquisition worker state");
         return false;
     }
-    return start_worker(acquisition, error, error_size);
+    if (start_worker(acquisition, error, error_size))
+        return true;
+    acquisition->worker_restart_at_ms = edge_monotonic_ms() + EDGE_ACQUISITION_RESTART_MS;
+    return false;
 }
 
 int edge_acquisition_event_fd(const edge_acquisition *acquisition) {
@@ -257,6 +255,8 @@ int edge_acquisition_event_fd(const edge_acquisition *acquisition) {
 }
 
 static void worker_reaped(edge_acquisition *acquisition, uint64_t now_ms) {
+    acquisition->swap_deadline_ms = 0;
+    acquisition->swap_state = EDGE_ACQ_RUNNING;
     edge_log_local_fault(NULL, NULL, 0U, EDGE_LOCAL_FAULT_NETWORK, 5U);
     if (acquisition->worker_fd >= 0)
         close(acquisition->worker_fd);
@@ -302,16 +302,36 @@ static void edge_acq_drain_worker(edge_acquisition *acquisition, uint64_t now_ms
 void edge_acquisition_tick(edge_acquisition *acquisition, uint64_t now_ms) {
     if (acquisition == NULL || acquisition->worker_child)
         return;
+    if (acquisition->swap_state == EDGE_ACQ_STOPPING) {
+        if (edge_process_reap_nonblock(&acquisition->worker_pid)) {
+            acquisition->swap_deadline_ms = 0;
+        } else if (acquisition->swap_deadline_ms && now_ms >= acquisition->swap_deadline_ms) {
+            (void)kill(acquisition->worker_pid, SIGKILL);
+            acquisition->swap_deadline_ms = 0;
+        }
+        return;
+    }
     edge_acq_drain_worker(acquisition, now_ms);
+    if (acquisition->swap_state == EDGE_ACQ_DRAINING && now_ms >= acquisition->swap_deadline_ms) {
+        /* The wake packet may encounter EAGAIN. Then an earlier packet is
+         * already readable; either way the dispatcher sees the shared token. */
+        acquisition->swap_state = EDGE_ACQ_RESUMING;
+        acquisition->swap_deadline_ms = now_ms + EDGE_ACQUISITION_RESTART_MS;
+        atomic_store_explicit(&acquisition->shared->resume_token,
+                              acquisition->io_quiesce_token, memory_order_release);
+        (void)edge_acq_ipc_quiesce(acquisition, false);
+    }
     if (acquisition->worker_pid > 0 && acquisition->worker_fd >= 0 &&
-        now_ms >= acquisition->worker_last_progress_ms &&
-        now_ms - acquisition->worker_last_progress_ms >= EDGE_ACQUISITION_WATCHDOG_MS) {
-        edge_log_write("error", "acquisition", "acquisition worker stalled",
-                       "watchdog=120s action=restart");
+        ((acquisition->swap_state == EDGE_ACQ_RESUMING && now_ms >= acquisition->swap_deadline_ms) ||
+         (now_ms >= acquisition->worker_last_progress_ms &&
+          now_ms - acquisition->worker_last_progress_ms >= EDGE_ACQUISITION_WATCHDOG_MS))) {
+        if (!edge_process_reap_nonblock(&acquisition->worker_pid))
+            (void)kill(acquisition->worker_pid, SIGKILL);
+        else
+            worker_reaped(acquisition, now_ms);
+        close_fd(&acquisition->worker_fd);
+        edge_log_write("error", "acquisition", "acquisition worker stalled", "action=restart");
         edge_log_local_fault(NULL, NULL, 0U, EDGE_LOCAL_FAULT_NETWORK, 6U);
-        (void)kill(acquisition->worker_pid, SIGKILL);
-        close(acquisition->worker_fd);
-        acquisition->worker_fd = -1;
     }
     if (acquisition->worker_pid > 0 && acquisition->worker_fd < 0 &&
         edge_process_reap_nonblock(&acquisition->worker_pid))
@@ -324,28 +344,55 @@ void edge_acquisition_tick(edge_acquisition *acquisition, uint64_t now_ms) {
     }
 }
 
-bool edge_acquisition_prepare_io_swap(edge_acquisition *acquisition) {
-    if (!acquisition || acquisition->worker_pid <= 0 || acquisition->worker_fd < 0) return acquisition != NULL;
-    /* All platforms share this ordered channel. Even without external IO,
-     * the worker's reply fences ordinary command results still in transit. */
-    ++acquisition->io_quiesce_token;
-    if (!acquisition->io_quiesce_token) ++acquisition->io_quiesce_token;
-    if (!edge_acq_ipc_quiesce(acquisition, true)) return false;
-    /* A gateway completion callback can submit another write while draining. */
-    acquisition->swap_state = EDGE_ACQ_DRAINING;
-    /* Allow the current bounded I/O exchange and one outbox retry to finish. */
-    const uint64_t deadline = edge_monotonic_ms() + EDGE_IO_TIMEOUT_MS + 1200U;
-    while (edge_monotonic_ms() < deadline) {
-        struct pollfd event = {.fd = acquisition->worker_fd, .events = POLLIN};
-        (void)poll(&event, 1U, 10);
-        edge_acq_drain_worker(acquisition, edge_monotonic_ms());
-        if (acquisition->swap_state == EDGE_ACQ_QUIESCED) return true;
-        if (acquisition->worker_fd < 0) break;
+bool edge_acquisition_begin_swap(edge_acquisition *acquisition, uint64_t now_ms) {
+    if (!acquisition || acquisition->swap_state != EDGE_ACQ_RUNNING)
+        return false;
+    if (!acquisition->worker_pid) {
+        acquisition->swap_state = EDGE_ACQ_QUIESCED;
+        return true;
     }
-    acquisition->swap_state = EDGE_ACQ_RUNNING;
-    if (acquisition->worker_fd >= 0)
-        (void)edge_acq_ipc_quiesce(acquisition, false);
-    return false;
+    if (acquisition->worker_fd < 0)
+        return false;
+    if (!++acquisition->io_quiesce_token)
+        ++acquisition->io_quiesce_token;
+    if (!edge_acq_ipc_quiesce(acquisition, true))
+        return false;
+    acquisition->swap_state = EDGE_ACQ_DRAINING;
+    acquisition->swap_deadline_ms = now_ms + EDGE_IO_TIMEOUT_MS + 1200U;
+    return true;
+}
+
+bool edge_acquisition_draining(const edge_acquisition *acquisition) {
+    return acquisition->swap_state == EDGE_ACQ_DRAINING;
+}
+
+bool edge_acquisition_drained(const edge_acquisition *acquisition) {
+    return acquisition->swap_state == EDGE_ACQ_QUIESCED;
+}
+
+void edge_acquisition_retire(edge_acquisition *acquisition, uint64_t now_ms) {
+    acquisition->swap_state = EDGE_ACQ_STOPPING;
+    if (acquisition->worker_fd >= 0) {
+        edge_acq_ipc_stop(acquisition);
+        close_fd(&acquisition->worker_fd);
+        acquisition->swap_deadline_ms = now_ms + 1000U;
+    }
+}
+
+uint64_t edge_acquisition_deadline(const edge_acquisition *acquisition) {
+    if (acquisition->swap_state == EDGE_ACQ_STOPPING)
+        return acquisition->swap_deadline_ms;
+    if (!acquisition->worker_pid)
+        return acquisition->worker_required ? acquisition->worker_restart_at_ms : 0;
+    if (acquisition->worker_fd < 0)
+        return 0;
+    const uint64_t watchdog = acquisition->worker_last_progress_ms + EDGE_ACQUISITION_WATCHDOG_MS;
+    return acquisition->swap_deadline_ms && acquisition->swap_deadline_ms < watchdog
+        ? acquisition->swap_deadline_ms : watchdog;
+}
+
+int edge_acquisition_child(const edge_acquisition *acquisition) {
+    return acquisition->worker_pid;
 }
 
 void edge_acquisition_stop(edge_acquisition *acquisition) {
@@ -355,7 +402,7 @@ void edge_acquisition_stop(edge_acquisition *acquisition) {
         return;
     if (acquisition->worker_fd >= 0)
         edge_acq_ipc_stop(acquisition);
-    edge_process_stop_child(&acquisition->worker_pid, 100U, 100U);
+    edge_process_stop_child(&acquisition->worker_pid, 0U, 0U);
     close_fd(&acquisition->worker_fd);
 }
 

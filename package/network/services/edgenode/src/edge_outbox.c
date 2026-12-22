@@ -134,41 +134,70 @@ const edge_memory_message *edge_memory_outbox_next(edge_memory_outbox *outbox,
             continue;
         item->in_flight = true;
         item->sent_at_ms = now_ms;
+        item->flight_next = outbox->flights;
+        outbox->flights = item;
         ++outbox->in_flight;
         return item;
     }
     return NULL;
 }
 
+uint64_t edge_memory_outbox_deadline(const edge_memory_outbox *outbox, uint32_t timeout_ms) {
+    if (!outbox || !outbox->flights || !timeout_ms)
+        return 0U;
+    uint64_t oldest = outbox->flights->sent_at_ms;
+    for (const edge_memory_message *item = outbox->flights->flight_next; item;
+         item = item->flight_next)
+        if (item->sent_at_ms < oldest)
+            oldest = item->sent_at_ms;
+    return oldest > UINT64_MAX - timeout_ms ? UINT64_MAX : oldest + timeout_ms;
+}
+
 bool edge_memory_outbox_timed_out(const edge_memory_outbox *outbox,
                                   uint64_t now_ms, uint32_t timeout_ms) {
-    if (outbox == NULL || timeout_ms == 0U)
+    if (!outbox || !timeout_ms)
         return false;
-    for (const edge_memory_message *item = outbox->head; item != NULL;
-         item = item->next) {
-        if (item->in_flight && now_ms >= item->sent_at_ms &&
-            now_ms - item->sent_at_ms >= timeout_ms)
+    for (const edge_memory_message *item = outbox->flights; item; item = item->flight_next)
+        if (now_ms >= item->sent_at_ms && now_ms - item->sent_at_ms >= timeout_ms)
             return true;
-    }
     return false;
+}
+
+static void release_slot(edge_memory_outbox *outbox, edge_memory_message **slot) {
+    edge_memory_message *item = *slot;
+    *slot = item->flight_next;
+    item->in_flight = false;
+    item->sent_at_ms = 0U;
+    --outbox->in_flight;
+}
+
+static void release_delivery(edge_memory_outbox *outbox, edge_memory_message *item) {
+    if (!item->in_flight)
+        return;
+    edge_memory_message **slot = &outbox->flights;
+    while (*slot != item)
+        slot = &(*slot)->flight_next;
+    release_slot(outbox, slot);
 }
 
 size_t edge_memory_outbox_retry_expired(edge_memory_outbox *outbox,
     uint64_t now_ms, uint32_t timeout_ms, uint8_t retry_limit) {
     if (outbox == NULL || timeout_ms == 0U) return 0U;
-    for (edge_memory_message *item = outbox->head; item != NULL; item = item->next) {
-        if (item->in_flight && now_ms >= item->sent_at_ms &&
-            now_ms - item->sent_at_ms >= timeout_ms && item->timeout_retries >= retry_limit)
+    for (const edge_memory_message *item = outbox->flights; item; item = item->flight_next) {
+        if (now_ms >= item->sent_at_ms && now_ms - item->sent_at_ms >= timeout_ms &&
+            item->timeout_retries >= retry_limit)
             return SIZE_MAX;
     }
     size_t retried = 0U;
-    for (edge_memory_message *item = outbox->head; item != NULL; item = item->next) {
-        if (!item->in_flight || now_ms < item->sent_at_ms ||
-            now_ms - item->sent_at_ms < timeout_ms) continue;
-        item->in_flight = false;
-        item->sent_at_ms = 0U;
+    edge_memory_message **slot = &outbox->flights;
+    while (*slot) {
+        edge_memory_message *item = *slot;
+        if (now_ms < item->sent_at_ms || now_ms - item->sent_at_ms < timeout_ms) {
+            slot = &item->flight_next;
+            continue;
+        }
+        release_slot(outbox, slot);
         ++item->timeout_retries;
-        --outbox->in_flight;
         ++retried;
     }
     return retried;
@@ -179,11 +208,7 @@ bool edge_memory_outbox_retry(edge_memory_outbox *outbox,
     edge_memory_message *item = find_message(outbox, message_id);
     if (item == NULL)
         return false;
-    if (item->in_flight) {
-        item->in_flight = false;
-        item->sent_at_ms = 0U;
-        --outbox->in_flight;
-    }
+    release_delivery(outbox, item);
     return true;
 }
 
@@ -196,6 +221,7 @@ void edge_memory_outbox_reset(edge_memory_outbox *outbox) {
         item->timeout_retries = 0U;
     }
     outbox->in_flight = 0U;
+    outbox->flights = NULL;
 }
 
 bool edge_memory_outbox_ack(edge_memory_outbox *outbox, const uint8_t message_id[16]) {
@@ -227,8 +253,7 @@ bool edge_memory_outbox_ack(edge_memory_outbox *outbox, const uint8_t message_id
         outbox->tail = current->prev;
     outbox->bytes -= current->payload_size;
     --outbox->count;
-    if (current->in_flight)
-        --outbox->in_flight;
+    release_delivery(outbox, current);
     free(current);
     return true;
 }

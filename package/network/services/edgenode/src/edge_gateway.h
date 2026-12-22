@@ -2,6 +2,7 @@
 
 #include "edge_app.h"
 #include "edge_modbus_gateway.h"
+#include "edge_network.h"
 #include "edge_platform.h"
 
 typedef struct {
@@ -10,10 +11,21 @@ typedef struct {
     uint8_t command_id[16], platform_id[16], device_id[16];
 } edge_gateway_command;
 
+/* Do not retain a decoded request (its optional order alone is 13 KiB). */
+typedef struct {
+    bool pending, stale, include_points;
+    uint64_t epoch;
+    iot_edge_v1_ModbusGatewayRequest_request_id_t id;
+    iot_edge_v1_ModbusGatewaySettings settings;
+    uint32_t offset, limit;
+} edge_gateway_change;
+
 typedef struct {
     edge_modbus_gateway *map;
     edge_modbus_gateway_server *server;
-    bool network_available;
+    bool network_available, refreshing, refresh_again;
+    unsigned ifindex;
+    edge_gateway_change change;
     char device[33], error[257];
     edge_gateway_command pending;
 } edge_gateway;
@@ -28,8 +40,13 @@ bool edge_gateway_publish(edge_modbus_gateway *map, edge_map_change *change);
 void edge_gateway_finish(edge_map_change change, bool committed);
 void edge_gateway_activate(edge_gateway *gateway, edge_modbus_gateway *map);
 void edge_gateway_close(edge_gateway *gateway);
+bool edge_gateway_busy(const edge_app *app);
+bool edge_gateway_begin_change(edge_app *app, const iot_edge_v1_ModbusGatewayRequest *request,
+                               uint64_t epoch, edge_network_resolved callback, void *context,
+                               char *error, size_t error_size);
+const edge_gateway_change *edge_gateway_end_change(edge_app *app);
 bool edge_gateway_settings(edge_app *app, const iot_edge_v1_ModbusGatewaySettings *settings,
-                           char *error, size_t error_size);
+                           const edge_network_binding *binding, char *error, size_t error_size);
 
 bool edge_gateway_order(edge_app *app, const uint8_t platform_id[16],
                         const iot_edge_v1_ModbusGatewayRequest *request,

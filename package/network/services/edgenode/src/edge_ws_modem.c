@@ -67,7 +67,7 @@ typedef struct {
 static void modem_worker(edge_session *session, pid_t parent, int worker_fd,
                          const iot_edge_v1_ModemControlRequest *request) {
     edge_process_reset_signals();
-    if (!edge_process_bind_parent(parent, SIGTERM, "edgenode-modem"))
+    if (!edge_process_bind_parent(parent, SIGKILL, "edgenode-modem"))
         _exit(EXIT_FAILURE);
     edge_process_close_inherited_fds(worker_fd);
     edge_modem_worker_result result = {0};
@@ -129,8 +129,6 @@ void edge_ws_handle_modem_control(edge_session *session,
     (void)send_modem_result(session, request_id, request->action,
                             iot_edge_v1_ModemControlState_MODEM_CONTROL_ACCEPTED,
                             "modem control accepted", request->apn);
-    ev_child_set(&session->modem.child, child, 0);
-    ev_child_start(loop, &session->modem.child);
     edge_timer_once(loop, &job->timer, 60.0);
 }
 
@@ -167,31 +165,25 @@ static void edge_ws_modem_io(struct ev_loop *loop, struct ev_io *watcher, int ev
 
 static void edge_ws_modem_child(struct ev_loop *loop, struct ev_child *watcher, int events) {
     (void)events;
-    ev_child_stop(loop, watcher);
     read_modem_worker_result(loop, watcher->data, true);
 }
 
 static void edge_ws_modem_timer(struct ev_loop *loop, struct ev_timer *timer, int events) {
-    (void)loop;
     (void)events;
     edge_session *session = timer->data;
-    if (session->modem.job.pid > 0) {
-        edge_copy_text(session->modem.result_message,
-                  sizeof(session->modem.result_message),
-                  "modem operation timed out");
-        (void)kill(session->modem.job.pid, SIGKILL);
-    }
+    edge_ws_modem_state *modem = &session->modem;
+    edge_job_kill(&modem->job);
+    if (!modem->job.received)
+        edge_copy_text(modem->result_message, sizeof(modem->result_message),
+                       "modem operation timed out");
+    read_modem_worker_result(loop, session, true);
 }
 
 void edge_ws_modem_init(edge_session *session) {
-    edge_job_init(&session->modem.job, session, edge_ws_modem_io, edge_ws_modem_timer);
-    ev_child_init(&session->modem.child, edge_ws_modem_child, 0, 0);
-    session->modem.child.data = session;
+    edge_job_init(&session->modem.job, session, edge_ws_modem_io, edge_ws_modem_timer,
+                  edge_ws_modem_child);
 }
 
 void edge_ws_modem_stop(edge_session *session) {
-    struct ev_loop *loop = edge_ws_loop(session);
-    ev_child_stop(loop, &session->modem.child);
-    edge_process_stop_child(&session->modem.job.pid, 0U, 25U);
-    edge_job_stop_watchers(loop, &session->modem.job);
+    edge_job_cancel(edge_ws_loop(session), &session->modem.job);
 }

@@ -93,6 +93,7 @@ EDGENODE_ACQ_SRCS := \
 	edge_acquisition_codec.c \
 	edge_acquisition_sl651.c \
 	edge_acquisition_extio.c \
+	edge_external_io_job.c \
 	edge_acquisition_serial.c \
 	edge_device_runtime.c \
 	edge_modbus.c \

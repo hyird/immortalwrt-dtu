@@ -125,11 +125,14 @@ bool edge_external_io_write(const char *socket_path, const char *channel, bool v
     uint32_t id = 0;
     if (ubus_lookup_id(bus, "dtu.io", &id)) { ubus_free(bus); return false; }
     struct blob_buf request = {0};
-    blob_buf_init(&request, 0);
-    blobmsg_add_string(&request, "channel", channel);
-    blobmsg_add_u8(&request, "value", value);
+    if (blob_buf_init(&request, 0) != 0 ||
+        blobmsg_add_string(&request, "channel", channel) != 0 ||
+        blobmsg_add_u8(&request, "value", value) != 0 || !permit(context)) {
+        blob_buf_free(&request);
+        ubus_free(bus);
+        return false;
+    }
     write_result result = {0};
-    if (!permit(context)) { blob_buf_free(&request); ubus_free(bus); return false; }
     *started = true;
     const int status = ubus_invoke(bus, id, "set_output", request.head, write_reply, &result, 1000);
     blob_buf_free(&request);

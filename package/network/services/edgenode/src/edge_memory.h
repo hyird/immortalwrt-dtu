@@ -29,6 +29,7 @@ typedef struct edge_memory_message {
     struct edge_memory_message *next;
     struct edge_memory_message *prev;
     struct edge_memory_message *hash_next;
+    struct edge_memory_message *flight_next;
     uint8_t message_id[16];
     size_t payload_size;
     uint64_t sent_at_ms;
@@ -46,6 +47,7 @@ typedef struct {
     edge_memory_message *head;
     edge_memory_message *tail;
     edge_memory_message *priority_tail;
+    edge_memory_message *flights;
     edge_memory_message *buckets[EDGE_OUTBOX_HASH_BUCKETS];
 } edge_memory_outbox;
 
@@ -79,6 +81,8 @@ const edge_memory_message *edge_memory_outbox_oldest_regular(
     const edge_memory_outbox *outbox);
 const edge_memory_message *edge_memory_outbox_next(edge_memory_outbox *outbox,
                                                    uint64_t now_ms);
+/* Earliest pending ACK, or zero for an idle window. */
+uint64_t edge_memory_outbox_deadline(const edge_memory_outbox *outbox, uint32_t timeout_ms);
 bool edge_memory_outbox_timed_out(const edge_memory_outbox *outbox,
                                   uint64_t now_ms, uint32_t timeout_ms);
 /* Returns the number requeued, or SIZE_MAX when a bounded retry is exhausted. */

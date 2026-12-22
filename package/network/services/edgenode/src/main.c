@@ -4,11 +4,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <syslog.h>
+#include <sys/inotify.h>
+#include <unistd.h>
 
 #include <ev.h>
 
 #include "edge_config.h"
-#include "edge_modem.h"
+#include "edge_network_internal.h"
 #include "edge_process.h"
 #include "edge_app.h"
 #include "log.h"
@@ -21,19 +23,73 @@ static void signal_received(struct ev_loop *loop, ev_signal *watcher, int events
     ev_break(loop, EVBREAK_ALL);
 }
 
+#ifndef EDGE_IDENTITY_DIRECTORY
+#define EDGE_IDENTITY_DIRECTORY "/etc/config"
+#endif
+
 static void identity_ready(struct ev_loop *loop, ev_timer *watcher, int events) {
-    (void)watcher;
     (void)events;
     edge_app_config candidate;
     char error[256];
     edge_process_report_progress();
-    /* 4GINFO persists the identity asynchronously. Read it again before
-     * starting any platform session, without blocking the init service. */
-    if (!edge_config_load(&candidate, error, sizeof(error)) || !candidate.imei[0])
-        return;
-    syslog(LOG_INFO, "modem identity is ready; loading configuration");
-    reload_requested = true;
-    ev_break(loop, EVBREAK_ALL);
+    if (!edge_config_load(&candidate, error, sizeof(error))) {
+        /* A transient UCI failure need not produce another filesystem event. */
+        ev_timer_set(watcher, 1., 0.);
+        ev_timer_start(loop, watcher);
+    } else if (candidate.imei[0]) {
+        reload_requested = true;
+        ev_break(loop, EVBREAK_ALL);
+    }
+}
+
+static void identity_changed(struct ev_loop *loop, ev_io *io, int events) {
+    (void)events;
+    union { struct inotify_event align; char bytes[4096]; } buffer;
+    const ssize_t size = read(io->fd, buffer.bytes, sizeof(buffer.bytes));
+    for (ssize_t n = 0; n < size;) {
+        const struct inotify_event *event = (const void *)(buffer.bytes + n);
+        n += sizeof(*event) + event->len;
+        if ((event->mask & IN_Q_OVERFLOW) || (event->len && !strcmp(event->name, "edgenode"))) {
+            ev_timer *check = io->data;
+            ev_timer_stop(loop, check);
+            ev_timer_set(check, 0., 0.);
+            ev_timer_start(loop, check);
+            break;
+        }
+    }
+}
+
+static void waiting_progress(struct ev_loop *loop, ev_timer *timer, int events) {
+    (void)loop;
+    (void)timer;
+    (void)events;
+    edge_process_report_progress();
+}
+
+static bool wait_for_identity(struct ev_loop *loop) {
+    const int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (fd < 0)
+        return false;
+    if (inotify_add_watch(fd, EDGE_IDENTITY_DIRECTORY, IN_CLOSE_WRITE | IN_MOVED_TO) < 0) {
+        close(fd);
+        return false;
+    }
+    ev_io changes;
+    ev_timer check, progress;
+    ev_io_init(&changes, identity_changed, fd, EV_READ);
+    changes.data = &check;
+    ev_io_start(loop, &changes);
+    /* Close the load/subscribe race before waiting for 4GINFO's UCI rename. */
+    ev_timer_init(&check, identity_ready, 0., 0.);
+    ev_timer_start(loop, &check);
+    ev_timer_init(&progress, waiting_progress, 0., 30.);
+    ev_timer_start(loop, &progress);
+    ev_run(loop, 0);
+    ev_timer_stop(loop, &progress);
+    ev_timer_stop(loop, &check);
+    ev_io_stop(loop, &changes);
+    close(fd);
+    return true;
 }
 
 int main(int argc, char **argv) {
@@ -61,6 +117,11 @@ int main(int argc, char **argv) {
     ev_signal_start(loop, &reload);
 
     int exit_code = EXIT_SUCCESS;
+    if (!edge_network_guard_start(loop)) {
+        syslog(LOG_ERR, "cannot supervise network rollback");
+        exit_code = EXIT_FAILURE;
+        goto done;
+    }
     do {
         reload_requested = false;
         edge_app_config config;
@@ -72,13 +133,12 @@ int main(int argc, char **argv) {
             break;
         }
         if (!config.imei[0]) {
-            ev_timer identity;
             syslog(LOG_INFO, "waiting for modem IMEI before starting platform sessions");
-            edge_process_report_progress();
-            ev_timer_init(&identity, identity_ready, 1.0, 1.0);
-            ev_timer_start(loop, &identity);
-            ev_run(loop, 0);
-            ev_timer_stop(loop, &identity);
+            if (!wait_for_identity(loop)) {
+                syslog(LOG_ERR, "cannot watch modem identity");
+                exit_code = EXIT_FAILURE;
+                break;
+            }
             if (reload_requested)
                 continue;
             break;
@@ -97,6 +157,8 @@ int main(int argc, char **argv) {
         edge_app_destroy(app);
     } while (reload_requested);
 
+    edge_network_guard_stop(loop);
+done:
     ev_signal_stop(loop, &reload);
     ev_signal_stop(loop, &interrupt);
     ev_signal_stop(loop, &terminate);

@@ -19,13 +19,13 @@ static bool send_bytes(void *context, const uint8_t *bytes, size_t size,
     sent_size = size;
     return true;
 }
-static bool report(void *context, uint64_t value, const edge_sl651_frame *frame) {
+static edge_sl651_report_result report(void *context, uint64_t value, const edge_sl651_frame *frame) {
     (void)context;
     assert(frame->body_size >= 8);
     memcpy(reported_acquisition, frame->acquisition_id, 16);
     token = value;
     ++reports;
-    return true;
+    return EDGE_SL651_REPORT_QUEUED;
 }
 static void trace_packet(void *context, const uint8_t *bytes, size_t size,
                          uint8_t packet_id[16], uint8_t acquisition_id[16]) {
@@ -78,9 +78,12 @@ static size_t packet(uint8_t *out, unsigned total, unsigned sequence, uint8_t en
     out[19 + size] = (uint8_t)crc;
     return 20 + size;
 }
+static const edge_sl651_callbacks callbacks = {
+    send_bytes, report, command, trace_packet, record_fault, NULL,
+};
+
 static void test_control_request_classification(void) {
     const uint8_t station[5] = {0, 0, 0, 0, 1}, time[6] = {0x24, 1, 2, 3, 4, 5};
-    edge_sl651_callbacks callbacks = {send_bytes, report, command, trace_packet, record_fault};
     edge_sl651_session *s = edge_sl651_create(2, station, callbacks, NULL);
     uint8_t input[64], response[64];
     const size_t input_size = upstream(input, 0x32, 3, 1);
@@ -106,7 +109,6 @@ static void test_control_request_classification(void) {
 
 static void test_missing_packets_and_timeout(void) {
     const uint8_t station[5] = {0, 0, 0, 0, 1}, time[6] = {0x24, 1, 2, 3, 4, 5};
-    edge_sl651_callbacks callbacks = {send_bytes, report, command, trace_packet, record_fault};
     edge_sl651_session *s = edge_sl651_create(3, station, callbacks, NULL);
     uint8_t input[64], body[12] = {0, 1, 0x24, 1, 2, 3, 4, 5, 0xAB, 0x12, 0x12, 0x34};
     reports = commands = failures = 0;
@@ -172,7 +174,6 @@ static void test_missing_packets_and_timeout(void) {
 static void test_disconnected_query(void) {
     const uint8_t station[5] = {0, 0, 0, 0, 1}, time[6] = {0x24, 1, 2, 3, 4, 5};
     const uint8_t id[16] = {7}, body[10] = {0, 2, 0x24, 1, 2, 3, 4, 5, 0x12, 0x34};
-    edge_sl651_callbacks callbacks = {send_bytes, report, command, trace_packet, record_fault};
     edge_sl651_session *s = edge_sl651_create(3, station, callbacks, NULL);
     uint8_t input[64], frames[2][64], ids[2][16];
     size_t n = upstream(input, 0x32, 3, 1);
@@ -221,15 +222,114 @@ static void test_disconnected_query(void) {
     assert(failures == 1 && commands == 1 && !sent_size && edge_sl651_ready(s));
     edge_sl651_destroy(s);
 }
+typedef struct {
+    edge_sl651_report_result outcome;
+    uint8_t acquisition[16], packet[16];
+    uint64_t token;
+    unsigned attempts;
+} submission;
+
+static edge_sl651_report_result attempt(void *context, uint64_t value, const edge_sl651_frame *frame) {
+    submission *state = context;
+    if (state->token == value) {
+        assert(!memcmp(state->acquisition, frame->acquisition_id, 16));
+        assert(!memcmp(state->packet, frame->packet_id, 16));
+    } else {
+        state->token = value;
+        memcpy(state->acquisition, frame->acquisition_id, 16);
+        memcpy(state->packet, frame->packet_id, 16);
+    }
+    ++state->attempts;
+    return state->outcome;
+}
+
+static void test_rejected_query(void) {
+    const uint8_t station[5] = {0, 0, 0, 0, 1}, time[6] = {0x24, 1, 2, 3, 4, 5};
+    const uint8_t id[16] = {9};
+    edge_sl651_callbacks cb = callbacks;
+    cb.report = attempt;
+    submission state = {.outcome = EDGE_SL651_REPORT_INVALID};
+    edge_sl651_session *s = edge_sl651_create(3, station, cb, &state);
+    uint8_t input[64], body[10] = {0, 1, 0x24, 1, 2, 3, 4, 5, 0x1F, 0x34};
+    size_t n = upstream(input, 0x31, 3, 1);
+    edge_sl651_receive(s, input, n, 1000, time);
+    assert(edge_sl651_ready(s) && edge_sl651_query(s, id, 0x32, NULL, 0, 1001, 100, time));
+    sent_size = commands = failures = 0;
+    state.outcome = EDGE_SL651_REPORT_RETRY;
+    n = packet(input, 2, 1, 0x17, body, 8);
+    edge_sl651_receive(s, input, n, 1002, time);
+    n = packet(input, 2, 2, 3, body + 8, 2);
+    edge_sl651_receive(s, input, n, 1003, time);
+    assert(!edge_sl651_ready(s) && !memcmp(id, state.acquisition, 16));
+    uint64_t retry = edge_sl651_deadline(s);
+    assert(retry > 1003 && retry < UINT64_MAX);
+    edge_sl651_tick(s, retry - 1, time);
+    assert(state.attempts == 2 && !commands && !failures && !sent_size);
+    state.outcome = EDGE_SL651_REPORT_INVALID;
+    edge_sl651_tick(s, retry, time);
+    assert(state.attempts == 3 && failures == 1 && !commands && !sent_size);
+    assert(edge_sl651_ready(s) && edge_sl651_deadline(s) == UINT64_MAX);
+    assert(!edge_sl651_query(s, id, 0x32, NULL, 0, retry, 100, time));
+    /* Corrected retransmission has the same first packet and serial. */
+    body[8] = 0x12;
+    state.outcome = EDGE_SL651_REPORT_QUEUED;
+    n = packet(input, 2, 1, 0x17, body, 8);
+    edge_sl651_receive(s, input, n, retry + 1, time);
+    assert(state.attempts == 3 && !sent_size);
+    n = packet(input, 2, 2, 3, body + 8, 2);
+    edge_sl651_receive(s, input, n, retry + 2, time);
+    assert(state.attempts == 4 && !sent_size);
+    edge_sl651_commit(s, state.token, retry + 3, time);
+    assert(sent_size == 28 && sent[sent_size - 3] == 4 && failures == 1 && !commands);
+    edge_sl651_destroy(s);
+}
+
+static void test_shared_rejection(void) {
+    const uint8_t station[5] = {0, 0, 0, 0, 1}, time[6] = {0x24, 1, 2, 3, 4, 5};
+    const uint8_t id[16] = {8};
+    edge_sl651_callbacks cb = callbacks;
+    cb.report = attempt;
+    submission a = {.outcome = EDGE_SL651_REPORT_QUEUED};
+    submission b = {.outcome = EDGE_SL651_REPORT_INVALID};
+    edge_sl651_session *left = edge_sl651_create(2, station, cb, &a);
+    edge_sl651_session *right = edge_sl651_create(2, station, cb, &b);
+    edge_sl651_share(right, left);
+    uint8_t input[64];
+    size_t n = upstream(input, 0x32, 3, 1);
+    edge_sl651_receive(left, input, n, 1000, time);
+    edge_sl651_receive(right, input, n, 1000, time);
+    edge_sl651_commit(left, a.token, 1001, time);
+    assert(edge_sl651_query(left, id, 0x37, NULL, 0, 1002, 100, time));
+    sent_size = commands = failures = 0;
+    n = upstream(input, 0x37, 0x17, 2);
+    n += upstream(input + n, 0x32, 3, 3);
+    edge_sl651_receive(right, input, n, 1003, time);
+    edge_sl651_receive(left, input, n, 1003, time);
+    uint64_t old = a.token;
+    assert(a.attempts == 2 && b.attempts == 2 && !sent_size);
+    b.outcome = EDGE_SL651_REPORT_QUEUED;
+    edge_sl651_commit(left, old, 1004, time);
+    assert(!sent_size && failures == 1 && !commands);
+    assert(a.attempts == 3 && b.attempts == 3 && old != a.token);
+    edge_sl651_commit(left, old, 1005, time);
+    edge_sl651_commit(right, b.token, 1006, time);
+    assert(!sent_size && !edge_sl651_ready(left) && !edge_sl651_ready(right));
+    edge_sl651_commit(left, a.token, 1007, time);
+    assert(sent_size == 25 && sent[15] == 3 && sent[22] == 4);
+    assert(edge_sl651_ready(left) && edge_sl651_ready(right));
+    edge_sl651_destroy(left);
+    edge_sl651_destroy(right);
+}
 int main(void) {
     test_control_request_classification();
     test_missing_packets_and_timeout();
     test_disconnected_query();
+    test_rejected_query();
+    test_shared_rejection();
     const uint8_t station[5] = {0, 0, 0, 0, 1}, time[6] = {0x24, 1, 2, 3, 4, 5};
     for (unsigned mode = 1; mode <= 4; ++mode) {
         reports = commands = 0;
         sent_size = 0;
-        edge_sl651_callbacks callbacks = {send_bytes, report, command, trace_packet, record_fault};
         edge_sl651_session *s = edge_sl651_create(mode, station, callbacks, NULL);
         assert(s);
         uint8_t input[64];

@@ -101,7 +101,7 @@ uint8_t *spool_read_file(const char *path, size_t maximum, size_t *size, bool *i
     uint8_t *data = malloc((size_t)info.st_size);
     if (data == NULL)
         return NULL;
-    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) {
         free(data);
         return NULL;

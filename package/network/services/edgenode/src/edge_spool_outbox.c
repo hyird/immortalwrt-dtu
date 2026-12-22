@@ -13,7 +13,7 @@
 #include "edge_util.h"
 #include "log.h"
 
-static void id_name(const uint8_t id[16], char output[36]) {
+void edge_spool_id_name(const uint8_t id[16], char output[36]) {
     edge_bytes_to_hex(id, 16U, output, 33U);
     memcpy(output + 32U, ".pb", 4U);
 }
@@ -48,13 +48,11 @@ static bool load_outbox(edge_spool *spool, const char *directory) {
         bool invalid;
         uint8_t *data = spool_read_file(path, EDGENODE_MAX_WS_MESSAGE, &size, &invalid);
         iot_edge_v1_Envelope envelope;
-        const char *error = NULL;
-        errno = 0;
-        const bool decoded = data && edge_protocol_decode(data, size, &envelope, &error);
-        /* Nanopb 0.4.9.1 reports pointer-field allocation failures through
-         * the decode stream, even for allocators that don't set errno. */
-        bool preserve = data == NULL ? !invalid :
-            !decoded && (errno == ENOMEM || (error && strcmp(error, "realloc failed") == 0));
+        const edge_outbox_decode_result result = data
+            ? edge_protocol_decode_outbox(data, size, &envelope, NULL)
+            : (invalid ? EDGE_OUTBOX_DECODE_INVALID : EDGE_OUTBOX_DECODE_RETRY);
+        const bool decoded = result == EDGE_OUTBOX_DECODE_OK;
+        bool preserve = result == EDGE_OUTBOX_DECODE_RETRY;
         bool entry_ok = decoded && edge_protocol_same_id(&envelope.platform_id, spool->platform_id);
         if (entry_ok) {
             const uint8_t *ack_id = envelope.message_id.bytes;
@@ -160,6 +158,28 @@ done:
     return same;
 }
 
+bool edge_spool_make_room(edge_spool *spool, size_t size) {
+    const size_t limit = spool->outbox.maximum_bytes - size;
+    spool->pending_room = 0U;
+    for (unsigned i = 0; spool->outbox.bytes > limit; ++i) {
+        const edge_memory_message *oldest = edge_memory_outbox_oldest_regular(&spool->outbox);
+        if (!oldest) return false;
+        if (i == EDGE_SPOOL_EVICTION_BUDGET) {
+            spool->pending_room = size;
+            if (spool->schedule) spool->schedule(spool->context);
+            return false;
+        }
+        const bool released = oldest->in_flight;
+        if (!edge_spool_outbox_ack(spool, oldest->message_id)) return false;
+        if (released) edge_spool_resume_delivery(spool);
+        if (i == 0U) {
+            syslog(LOG_WARNING, "platform outbox limit reached; evicting oldest regular messages");
+            edge_log_local_fault(spool->platform_id, NULL, 0U, EDGE_LOCAL_FAULT_OUTBOX_EVICT, 1U);
+        }
+    }
+    return true;
+}
+
 edge_spool_put_result edge_spool_outbox_put_priority(edge_spool *spool,
     const uint8_t message_id[16], const uint8_t *envelope, size_t envelope_size,
     bool priority) {
@@ -173,24 +193,18 @@ edge_spool_put_result edge_spool_outbox_put_priority(edge_spool *spool,
             ? EDGE_SPOOL_DUPLICATE : EDGE_SPOOL_REJECTED;
     if (envelope_size > spool->outbox.maximum_bytes)
         return EDGE_SPOOL_REJECTED;
-    (void)edge_spool_outbox_first(spool);
-    while (spool->outbox.bytes > spool->outbox.maximum_bytes - envelope_size) {
-        const edge_memory_message *oldest =
-            edge_memory_outbox_oldest_regular(&spool->outbox);
-        if (oldest == NULL || !edge_spool_outbox_ack(spool, oldest->message_id))
-            return EDGE_SPOOL_REJECTED;
-        syslog(LOG_WARNING, "platform outbox limit reached; removed oldest nanopb message");
-        edge_log_local_fault(spool->platform_id, NULL, 0U,
-                             EDGE_LOCAL_FAULT_OUTBOX_EVICT, 1U);
+    if (spool->pending_room && spool->schedule) {
+        if (envelope_size > spool->pending_room) spool->pending_room = envelope_size;
+        return EDGE_SPOOL_REJECTED;
     }
+    if (!edge_spool_make_room(spool, envelope_size)) return EDGE_SPOOL_REJECTED;
     char outbox[192];
     char name[36];
     if (!spool_path(outbox, sizeof(outbox), spool->directory, "outbox"))
         return EDGE_SPOOL_REJECTED;
-    id_name(message_id, name);
+    edge_spool_id_name(message_id, name);
     if (!edge_spool_write(outbox, name, envelope, envelope_size))
         return EDGE_SPOOL_REJECTED;
-    (void)edge_spool_outbox_first(spool);
     if (!edge_memory_outbox_put_priority(&spool->outbox, message_id, envelope,
                                          envelope_size, priority)) {
         char path[232];
@@ -198,35 +212,38 @@ edge_spool_put_result edge_spool_outbox_put_priority(edge_spool *spool,
             unlink(path);
         return EDGE_SPOOL_REJECTED;
     }
+    if (!priority) edge_spool_regular_added();
     return EDGE_SPOOL_INSERTED;
 }
 
 const edge_memory_message *edge_spool_outbox_first(edge_spool *spool) {
     if (spool == NULL)
         return NULL;
-    for (;;) {
+    for (unsigned i = 0; i < EDGE_SPOOL_EVICTION_BUDGET; ++i) {
         const edge_memory_message *message = edge_memory_outbox_first(&spool->outbox);
         if (message == NULL)
             return NULL;
         char outbox[192];
         char name[36];
         char path[232];
-        id_name(message->message_id, name);
+        edge_spool_id_name(message->message_id, name);
         if (!spool_path(outbox, sizeof(outbox), spool->directory, "outbox") ||
             !spool_path(path, sizeof(path), outbox, name))
             return NULL;
         if (access(path, F_OK) == 0)
             return message;
-        /* A global 15% cleanup may have removed another session's oldest file. */
+        if (errno != ENOENT) return NULL;
         edge_memory_outbox_ack(&spool->outbox, message->message_id);
     }
+    edge_spool_resume_delivery(spool);
+    return NULL;
 }
 
 const edge_memory_message *edge_spool_outbox_next(edge_spool *spool,
                                                   uint64_t now_ms) {
     if (spool == NULL)
         return NULL;
-    for (;;) {
+    for (unsigned i = 0; i < EDGE_SPOOL_EVICTION_BUDGET; ++i) {
         const edge_memory_message *message =
             edge_memory_outbox_next(&spool->outbox, now_ms);
         if (message == NULL)
@@ -234,7 +251,7 @@ const edge_memory_message *edge_spool_outbox_next(edge_spool *spool,
         char outbox[192];
         char name[36];
         char path[232];
-        id_name(message->message_id, name);
+        edge_spool_id_name(message->message_id, name);
         if (!spool_path(outbox, sizeof(outbox), spool->directory, "outbox") ||
             !spool_path(path, sizeof(path), outbox, name)) {
             (void)edge_memory_outbox_retry(&spool->outbox, message->message_id);
@@ -242,8 +259,14 @@ const edge_memory_message *edge_spool_outbox_next(edge_spool *spool,
         }
         if (access(path, F_OK) == 0)
             return message;
+        if (errno != ENOENT) {
+            (void)edge_memory_outbox_retry(&spool->outbox, message->message_id);
+            return NULL;
+        }
         edge_memory_outbox_ack(&spool->outbox, message->message_id);
     }
+    edge_spool_resume_delivery(spool);
+    return NULL;
 }
 
 bool edge_spool_outbox_timed_out(const edge_spool *spool,
@@ -267,7 +290,7 @@ bool edge_spool_outbox_ack(edge_spool *spool, const uint8_t message_id[16]) {
     char outbox[192];
     char name[36];
     char path[232];
-    id_name(message_id, name);
+    edge_spool_id_name(message_id, name);
     if (!spool_path(outbox, sizeof(outbox), spool->directory, "outbox") ||
         !spool_path(path, sizeof(path), outbox, name))
         return false;

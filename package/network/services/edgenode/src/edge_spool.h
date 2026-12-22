@@ -14,6 +14,10 @@ typedef struct {
     edge_memory_config_set staging_config;
     edge_memory_config_set active_config;
     edge_memory_outbox outbox;
+    size_t pending_room;
+    bool resume_delivery;
+    void (*schedule)(void *context);
+    void *context;
 } edge_spool;
 
 /* Loads active config and unacknowledged Envelope files left by a process restart. */
@@ -53,5 +57,8 @@ bool edge_spool_outbox_timed_out(const edge_spool *spool,
 bool edge_spool_outbox_retry(edge_spool *spool, const uint8_t message_id[16]);
 void edge_spool_outbox_reset(edge_spool *spool);
 bool edge_spool_outbox_ack(edge_spool *spool, const uint8_t message_id[16]);
-/* Enforces the global 15% tmpfs reserve and reconciles files removed by rolling cleanup. */
+/* Reserve checks never walk the filesystem. The owner schedules one bounded
+ * step on the next loop turn for each coalesced maintenance notification. */
+void edge_spool_set_maintenance(edge_spool *spool, void (*schedule)(void *), void *context);
 bool edge_spool_maintain(edge_spool *spool);
+void edge_spool_maintenance_step(edge_spool *spool);

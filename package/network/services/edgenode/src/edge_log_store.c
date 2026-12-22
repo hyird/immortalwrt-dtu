@@ -108,7 +108,8 @@ static void rotate_logs(const edge_log_store *store) {
 
 int edge_log_store_lock(const edge_log_store *store, int operation) {
   const int lock = open(store->lock_path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-  if (lock >= 0 && flock(lock, operation) != 0) {
+  /* A stopped writer must never stall the watchdog or platform sessions. */
+  if (lock >= 0 && flock(lock, operation | LOCK_NB) != 0) {
     (void)close(lock);
     return -1;
   }

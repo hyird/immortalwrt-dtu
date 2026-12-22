@@ -45,9 +45,17 @@ static const char *rejection_code(edge_apply_result result) {
     case EDGE_APPLY_GATEWAY: return "modbus_gateway_invalid";
     case EDGE_APPLY_IO_BUSY: return "io_outbox_busy";
     case EDGE_APPLY_CONFIG: return "config_commit_invalid";
+    case EDGE_APPLY_PENDING:
     case EDGE_APPLY_OK: return NULL;
     }
     return NULL;
+}
+
+void edge_ws_config_complete(edge_session *session, uint64_t revision,
+                             edge_apply_result result, const char *error) {
+    send_config_result(session, revision, result == EDGE_APPLY_OK, rejection_code(result), error);
+    if (result == EDGE_APPLY_OK)
+        edge_ws_config_applied(session);
 }
 
 void edge_ws_handle_config(edge_session *session,
@@ -61,6 +69,15 @@ void edge_ws_handle_config(edge_session *session,
         send_config_result(session, active->revision, replay == EDGE_CONFIG_REPLAY_ACK,
                            "config_replay_conflict",
                            "same revision has a different digest");
+        return;
+    }
+    if (edge_app_commit_pending(session)) {
+        const uint64_t revision = envelope->which_payload == iot_edge_v1_Envelope_config_begin_tag
+            ? envelope->payload.config_begin.revision
+            : envelope->which_payload == iot_edge_v1_Envelope_config_item_tag
+                ? envelope->payload.config_item.revision : envelope->payload.config_commit.revision;
+        if (revision != session->platform.spool.staging_config.revision)
+            send_config_result(session, revision, false, "io_outbox_busy", "configuration change in progress");
         return;
     }
     if (envelope->which_payload == iot_edge_v1_Envelope_config_begin_tag) {
@@ -90,7 +107,6 @@ void edge_ws_handle_config(edge_session *session,
     const edge_apply_result result = commit->sha256.size == 32U
         ? edge_app_apply(session->app, session, commit->revision, commit->sha256.bytes, error, sizeof(error))
         : EDGE_APPLY_CONFIG;
-    send_config_result(session, commit->revision, result == EDGE_APPLY_OK, rejection_code(result), error);
-    if (result == EDGE_APPLY_OK)
-        edge_ws_config_applied(session);
+    if (result != EDGE_APPLY_PENDING)
+        edge_ws_config_complete(session, commit->revision, result, error);
 }

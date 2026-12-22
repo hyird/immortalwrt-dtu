@@ -27,14 +27,21 @@ typedef enum {
     EDGE_SL651_FAULT_SEND = 5,
     EDGE_SL651_FAULT_TIMEOUT = 6,
 } edge_sl651_fault_reason;
+typedef enum {
+    EDGE_SL651_REPORT_QUEUED,
+    EDGE_SL651_REPORT_RETRY,
+    EDGE_SL651_REPORT_INVALID,
+} edge_sl651_report_result;
 typedef struct {
     bool (*send)(void *context, const uint8_t *bytes, size_t size,
                  const uint8_t acquisition_id[16], const uint8_t *reply_to_packet_id);
     /* A report token is committed only after all its records reach the node outbox. */
-    bool (*report)(void *context, uint64_t token, const edge_sl651_frame *frame);
+    edge_sl651_report_result (*report)(void *context, uint64_t token, const edge_sl651_frame *frame);
     void (*command)(void *context, const uint8_t id[16], bool success, const char *reason);
     void (*trace)(void *context, const uint8_t *bytes, size_t size, uint8_t packet_id[16], uint8_t acquisition_id[16]);
     void (*fault)(void *context, edge_sl651_fault_reason reason);
+    /* A peer's commit may release this station long after its last receipt. */
+    void (*clock)(void *context, uint8_t time[6]);
 } edge_sl651_callbacks;
 
 uint16_t edge_sl651_crc(const uint8_t *bytes, size_t size);
@@ -48,6 +55,9 @@ bool edge_sl651_field(const uint8_t *body, size_t size, bool fixed, size_t offse
 bool edge_sl651_bcd(const uint8_t *bytes, size_t size, unsigned digits, double *value);
 edge_sl651_session *edge_sl651_create(unsigned mode, const uint8_t station[5],
                                       edge_sl651_callbacks callbacks, void *context);
+/* Join a newly created session to a station on the same physical link. */
+void edge_sl651_share(edge_sl651_session *session, edge_sl651_session *station);
+uint64_t edge_sl651_deadline(const edge_sl651_session *session);
 void edge_sl651_destroy(edge_sl651_session *session);
 /* Drop the transport, not a complete report waiting for the outbox. */
 void edge_sl651_disconnect(edge_sl651_session *session);

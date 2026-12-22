@@ -22,7 +22,7 @@ typedef struct {
     uint8_t output[4096];
     size_t output_size;
     uint64_t output_sequence;
-    uint64_t output_deadline_ms;
+    uint64_t output_deadline_ms, input_deadline_ms;
     uint64_t input_ack_sequence;
     bool open;
     bool output_sent;
@@ -30,7 +30,6 @@ typedef struct {
 
 typedef struct {
     edge_async_job job;
-    struct ev_child child;
     uint8_t result_request_id[16];
     iot_edge_v1_ModemControlAction result_action;
     iot_edge_v1_ModemControlState result_state;
@@ -54,6 +53,7 @@ typedef struct {
 
 typedef struct {
     struct ev_timer timer;
+    struct edge_network_check *check;
     uint64_t nonce;
     uint8_t request_id[16];
 } edge_ws_network_probe_state;
@@ -77,6 +77,7 @@ typedef struct {
     uint64_t last_report_ms, last_inbound_ms, hello_sent_monotonic_ms;
     uint16_t interval_sec;
     bool initial_pending;
+    bool awaiting_traffic;
 } edge_ws_heartbeat;
 
 typedef struct {
@@ -87,11 +88,10 @@ typedef struct {
 } edge_ws_reporting;
 
 typedef struct {
-    ev_timer timer;
-    uint8_t request_id[16];
-    uint64_t total_bytes;
-    bool operation_active;
+    ev_timer timer, progress;
+    ev_io notify, worker;
     uint8_t traffic_reports_left;
+    bool delivery_pending;
 } edge_ws_firmware;
 
 struct edge_session {
@@ -99,6 +99,8 @@ struct edge_session {
     edge_platform platform;
     edge_ws_transport transport;
     ev_timer reconnect_timer, liveness_timer;
+    ev_timer outbox_retry, outbox_maintenance;
+    uint32_t outbox_backoff_ms;
     edge_retry retry;
     char transport_url[EDGE_URL_MAX + 32U];
     uint64_t sequence;

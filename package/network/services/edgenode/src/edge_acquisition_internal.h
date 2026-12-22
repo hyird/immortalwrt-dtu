@@ -14,6 +14,7 @@
 typedef struct {
     _Atomic uint32_t command_clock_generations[EDGE_MAX_PLATFORMS];
     _Atomic uint32_t worker_progress_ms;
+    _Atomic uint32_t resume_token;
 } edge_acquisition_shared;
 
 typedef struct {
@@ -38,6 +39,8 @@ typedef enum {
     EDGE_ACQ_RUNNING,
     EDGE_ACQ_DRAINING,
     EDGE_ACQ_QUIESCED,
+    EDGE_ACQ_RESUMING,
+    EDGE_ACQ_STOPPING,
 } edge_acq_swap_state;
 
 struct edge_acquisition {
@@ -54,9 +57,13 @@ struct edge_acquisition {
     } node_io[EDGE_MAX_PLATFORMS];
     bool io_connected;
     bool io_enabled;
+    bool platform_io[EDGE_MAX_PLATFORMS];
+    struct edge_acq_events *events;
+    struct edge_acq_local_job *local_job;
     uint64_t io_reconnect_ms;
     edge_acq_swap_state swap_state;
-    uint64_t io_quiesce_token;
+    uint32_t io_quiesce_token;
+    uint64_t swap_deadline_ms;
     edge_dtu_channel dtu[EDGE_DTU_MAX_CHANNELS];
     size_t dtu_count;
     char serial_path[97];
@@ -88,6 +95,7 @@ size_t edge_acq_platform_index(const edge_acquisition *acquisition, const uint8_
 uint32_t command_clock_current_generation(const edge_acquisition *acquisition,
                                            const uint8_t platform_id[16]);
 void edge_acq_run_scheduler(edge_acquisition *acquisition);
+void edge_acq_check_resume(edge_acquisition *acquisition);
 void edge_acq_execute_command(edge_acquisition *acquisition, const edge_acq_command *input);
 /* Worker-scoped channels share ownership, not device polling semantics. */
 typedef struct {

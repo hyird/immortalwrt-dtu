@@ -41,4 +41,5 @@ bool edge_ws_send_envelope(edge_session *session,
                            iot_edge_v1_Envelope *envelope);
 bool edge_ws_send_wire(edge_session *session, const uint8_t *wire, size_t size, pb_size_t tag);
 bool edge_ws_admit(const edge_session *session, const iot_edge_v1_Envelope *envelope);
+void edge_ws_outbox_sent(edge_session *session);
 void edge_ws_receive(void *user, void *data, size_t size, bool binary);

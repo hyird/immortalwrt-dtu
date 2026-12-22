@@ -42,7 +42,11 @@ Linux 主机测试在 CMake 配置时增加 `-DEDGENODE_GATEWAY_NETWORK_TESTS=ON
 
 修复回归另覆盖真实 libuci 的网络备份覆盖恢复、导入/提交/reload 失败保留备份，工程值逆换算及真实南向写后回读、批量非法值零执行、TCP 半关闭和 RST 取消。`edge_runtime` 使用可控单调时钟模拟确定性的 I/O/入队耗时，检查默认和显式读取周期不会丢掉本应上报的新样本。
 
-## 可用性与故障恢复（0.3.92）
+## 可用性与故障恢复
+
+- 平台心跳、网络确认和网关设置不再同步等待 ubus 或连接流量查询。ubus 重启后自动重新订阅并核对网关绑定；查询期间接口变化时拒绝旧设置，请重新提交。
+- 采集切换先排空已接收的写任务和待提交样本。超时则恢复原任务；禁用外部 IO 不丢弃待提交样本。SL651 内容无效的报文不予确认，也不阻止同链路后续报文。
+- 日志被占用时跳过本次写入，查询返回忙。升级前检查临时空间，空间不足则拒绝升级，不靠批量删除遥测腾出空间。服务重载后重新跟踪正在校验的升级。
 
 完整主机恢复回归启用 `EDGENODE_WS_TRANSPORT_TESTS=ON` 和 `EDGENODE_GATEWAY_NETWORK_TESTS=ON`，
 需要 libev、libwebsockets、libuci、libubus、libubox、mbedTLS 开发文件及与生成版本一致的 nanopb。

@@ -240,8 +240,12 @@ void edge_log_query(const iot_edge_v1_LogRequest *request,
     return;
   }
 
-  /* As before, return a best-effort snapshot if the read lock is unavailable. */
   const int lock = edge_log_store_lock(&edge_log_current, LOCK_SH);
+  if (lock < 0) {
+    result->success = false;
+    edge_copy_text(result->message, sizeof(result->message), "log busy or unavailable");
+    return;
+  }
   const uint32_t limit =
       request->limit == 0U || request->limit > EDGE_LOG_RESULT_LIMIT
           ? EDGE_LOG_RESULT_LIMIT
@@ -252,8 +256,5 @@ void edge_log_query(const iot_edge_v1_LogRequest *request,
     edge_log_store_path(&edge_log_current, index, path, sizeof(path));
     read_reverse_file(path, request, result, limit);
   }
-  if (lock >= 0) {
-    (void)flock(lock, LOCK_UN);
-    (void)close(lock);
-  }
+  (void)close(lock);
 }

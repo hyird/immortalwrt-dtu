@@ -5,13 +5,14 @@
 
 #include <string.h>
 
-/* Borrow the device's shared link for one exchange. Only a poll timeout on the
- * current read is retryable for S7, not EOF, a short frame or a bad length. */
+/* Borrow the device's shared link for one exchange. Only a response deadline
+ * is retryable for S7, not EOF, a short frame or a bad length. */
 typedef struct edge_acq_stream {
     edge_acquisition_device *device;
     const uint8_t *request;
     size_t request_size;
     bool timed_out;
+    uint64_t deadline_us;
 } edge_acq_stream;
 
 static inline edge_modbus_transport edge_acq_modbus_transport(const edge_acquisition_device *device) {

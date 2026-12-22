@@ -2,6 +2,7 @@
 #include "edge_capability.h"
 #include "edge_config.h"
 #include "edge_network.h"
+#include "edge_network_internal.h"
 #include "edge_process.h"
 #include <arpa/inet.h>
 #include <assert.h>
@@ -29,8 +30,10 @@
 static char directory[] = "/tmp/edge-gateway-config-XXXXXX";
 static char savedir[256];
 static bool fail_pending, corrupt_backup, restoring;
-static unsigned restore_commit_failures, restore_reload_failures, restore_attempts, sleeps;
-static int detach_result = -1, apply_reload_result, apply_dhcp_reload_result;
+static unsigned restore_commit_failures, restore_reload_failures, restore_attempts, freeze_ubus;
+static bool owner_here, fail_fork;
+static unsigned forks;
+static int apply_reload_result, apply_dhcp_reload_result;
 static int apply_mwan_reload_result;
 static bool simulate_mwan_topology;
 static const char *lan_status_proto, *lan_status_address;
@@ -126,6 +129,8 @@ DIR *__wrap_opendir(const char *path) {
 
 struct ubus_context *__wrap_ubus_connect(const char *path) {
     assert(!path);
+    if (freeze_ubus == 1)
+        raise(SIGSTOP);
     return &lan_status_bus;
 }
 
@@ -133,6 +138,8 @@ void __wrap_ubus_free(struct ubus_context *bus) { assert(bus == &lan_status_bus)
 
 int __wrap_ubus_lookup_id(struct ubus_context *bus, const char *path, uint32_t *id) {
     assert(bus == &lan_status_bus && !strcmp(path, "network.interface.lan"));
+    if (freeze_ubus == 2)
+        raise(SIGSTOP);
     *id = 1;
     return 0;
 }
@@ -141,6 +148,8 @@ int __wrap_ubus_invoke_fd(struct ubus_context *bus, uint32_t id, const char *met
     struct blob_attr *message, ubus_data_handler_t reply, void *context, int timeout, int fd) {
     assert(bus == &lan_status_bus && id == 1 && !strcmp(method, "status") && !message &&
            timeout > 0 && fd == -1);
+    if (freeze_ubus == 3)
+        raise(SIGSTOP);
     struct blob_buf result = {0};
     struct ubus_request request = {.priv = context};
     assert(!blob_buf_init(&result, 0));
@@ -169,13 +178,18 @@ int __wrap_open(const char *path, int flags, ...) {
         mode = va_arg(args, int);
         va_end(args);
     }
-    if (fail_pending && !strcmp(path, "/tmp/edgenode/network.pending") &&
-        (flags & O_CREAT)) {
+    char mapped[512];
+    return __real_open(sandbox_path(path, mapped), flags, mode);
+}
+
+int __real_link(const char *from, const char *to);
+int __wrap_link(const char *from, const char *to) {
+    if (fail_pending && !strcmp(to, "/tmp/edgenode/network.pending")) {
         errno = EACCES;
         return -1;
     }
-    char mapped[512];
-    return __real_open(sandbox_path(path, mapped), flags, mode);
+    char source[512], target[512];
+    return __real_link(sandbox_path(from, source), sandbox_path(to, target));
 }
 
 FILE *__real_fopen(const char *path, const char *mode);
@@ -252,13 +266,37 @@ int __wrap_edge_process_run(const char *const argv[], int input, int output) {
     return 0;
 }
 
-int __wrap_edge_process_detach(void) { return detach_result; }
+pid_t __real_fork(void);
+pid_t __wrap_fork(void) {
+    ++forks;
+    if (owner_here) {
+        owner_here = false;
+        return 0;
+    }
+    if (fail_fork) {
+        errno = EAGAIN;
+        return -1;
+    }
+    return __real_fork();
+}
+
 void __wrap_edge_process_close_inherited_fds(int keep) { (void)keep; }
-unsigned __wrap_sleep(unsigned seconds) {
-    assert(seconds == 1U);
-    if (++sleeps == 2U)
+
+int __real_edge_process_wait_readable(int fd, uint64_t deadline);
+int __wrap_edge_process_wait_readable(int fd, uint64_t deadline) {
+    if (fd >= 0 && deadline == now_ms + 120000U)
+        return __real_edge_process_wait_readable(fd, deadline); /* actual writer pidfd */
+    if (fd >= 0) {
+        assert(deadline == now_ms + 30000U);
         checkpoint(PAUSE_WINDOW, 'C');
-    now_ms += seconds * 1000U;
+        char events[128];
+        if (read(fd, events, sizeof(events)) > 0)
+            return 1;
+        assert(errno == EAGAIN);
+    } else {
+        assert(deadline == now_ms + 1000U);
+    }
+    now_ms = deadline;
     return 0;
 }
 
@@ -326,6 +364,9 @@ int __wrap_inotify_add_watch(int fd, const char *path, uint32_t mask) {
         path = mapped;
     } else if (!strcmp(path, "/tmp/edgenode")) {
         path = directory;
+    } else if (!strcmp(path, "/tmp/edgenode/network.pending")) {
+        snprintf(mapped, sizeof(mapped), "%s/network.pending", directory);
+        path = mapped;
     }
     return __real_inotify_add_watch(fd, path, mask);
 }
@@ -345,7 +386,7 @@ static void network_file_events(void) {
     snprintf(config_path, sizeof(config_path), "%s/watched-config", directory);
     snprintf(pending_path, sizeof(pending_path), "%s/network.pending", directory);
     assert(!mkdir(config_path, 0700));
-    struct ev_loop *loop = ev_loop_new(0);
+    struct ev_loop *loop = EV_DEFAULT;
     assert(loop);
     unsigned changes = 0U;
     bool ubus_available;
@@ -443,13 +484,13 @@ static unsigned reload_count(void) {
 static void reset_network(void) {
     fail_pending = corrupt_backup = restoring = false;
     simulate_mwan_topology = false;
-    restore_commit_failures = restore_reload_failures = restore_attempts = sleeps = 0U;
+    restore_commit_failures = restore_reload_failures = restore_attempts = 0U;
     now_ms = 1000U;
-    detach_result = -1;
+    fail_fork = false;
     apply_reload_result = apply_dhcp_reload_result = apply_mwan_reload_result = 0;
     lan_status_proto = "dhcp";
     lan_status_address = NULL;
-    const char *files[] = {"network.backup", "network.pending",
+    const char *files[] = {"network.backup", "network.pending", "network.owner",
         "network.rolled-back", "network.rollback-failed", "reloads", "delta/network",
         "dhcp", "dhcp.backup", "dhcp-reloads", "delta/dhcp", "malformed-backup",
         "mwan3", "mwan3.backup", "mwan-reloads", "delta/mwan3"};
@@ -503,7 +544,7 @@ static pid_t start_network_worker(const uint8_t platform[16], const uint8_t requ
             resume_read = resume[0];
             pause_stages = stages;
         }
-        detach_result = 0;
+        owner_here = true;
         (void)edge_network_activate(30U, switch_mode, platform, request);
         _exit(99);
     }
@@ -554,20 +595,101 @@ static void expect_rollback(const uint8_t platform[16], const uint8_t request[16
     assert(!edge_network_read_rollback(&marker, &restored));
 }
 
+typedef struct {
+    bool ready, failed, confirmed;
+    uint8_t id[16];
+} check_result;
+
+static void checked(void *context, const uint8_t *request_id, bool confirmed) {
+    check_result *result = context;
+    result->confirmed = confirmed;
+    result->failed = !request_id;
+    result->ready = request_id != NULL;
+    if (request_id)
+        memcpy(result->id, request_id, 16U);
+}
+
+static check_result check_network(const uint8_t owner[16], const uint8_t *confirmation) {
+    check_result result = {0};
+    struct edge_network_check *check = NULL;
+    struct ev_loop *loop = EV_DEFAULT;
+    ev_now_update(loop);
+    edge_network_check_start(loop, &check, owner, confirmation, checked, &result);
+    if (check) {
+        ev_run(loop, 0);
+        assert(!check);
+    }
+    if (result.ready)
+        assert(result.confirmed == (confirmation != NULL));
+    return result;
+}
+
+static bool probe_network(const uint8_t owner[16], uint8_t id[16]) {
+    const check_result result = check_network(owner, NULL);
+    if (result.ready)
+        memcpy(id, result.id, 16U);
+    return result.ready;
+}
+
+static bool confirm_probe(const uint8_t owner[16], const uint8_t request[16]) {
+    return check_network(owner, request).ready;
+}
+
+static void pending_changed(void *context) {
+    if (!edge_network_pending())
+        ev_break(context, EVBREAK_ALL);
+}
+
+static void recovery_timeout(struct ev_loop *loop, ev_timer *timer, int events) {
+    (void)loop;
+    (void)timer;
+    (void)events;
+    assert(!"orphan transaction not recovered");
+}
+
+static void owner_lost(pid_t owner, bool restart, const uint8_t platform[16],
+                       const uint8_t request[16]) {
+    struct ev_loop *loop = EV_DEFAULT;
+    const unsigned before = forks;
+    assert(edge_network_guard_start(loop));
+    ev_run(loop, EVRUN_NOWAIT);
+    assert(forks == before && edge_network_pending());
+    if (restart)
+        edge_network_guard_stop(loop);
+    assert(!kill(owner, SIGKILL));
+    int status;
+    assert(waitpid(owner, &status, 0) == owner && WIFSIGNALED(status));
+    assert(!confirm_probe(platform, request));
+    assert(!close(event_read) && !close(resume_write));
+    event_read = -1;
+    if (restart)
+        assert(edge_network_guard_start(loop));
+    edge_network_guard_notify(pending_changed, loop);
+    ev_timer deadline;
+    ev_timer_init(&deadline, recovery_timeout, 2., 0.);
+    ev_timer_start(loop, &deadline);
+    ev_run(loop, 0);
+    ev_timer_stop(loop, &deadline);
+    edge_network_guard_stop(loop);
+    assert(!edge_network_pending() && !fixture_exists("network.backup"));
+}
+
 static void supervised_network_checks(void) {
     const uint8_t owner[16] = {1, 2, 3};
     iot_edge_v1_NetworkConfigRequest request = network_request();
     reset_network();
     char *baseline = network_snapshot();
     char error[257] = {0};
+    fail_fork = true;
     assert(!edge_network_start(&request, "protected-test", owner, -1, error, sizeof(error)));
     assert(!edge_network_pending() && !fixture_exists("network.backup"));
     expect_network(baseline);
 
     /* Stop observing after reservation, after commit, or after activation.
      * In the fourth case the writer itself dies immediately after commit. */
-    const unsigned stages[] = {PAUSE_PREPARE, PAUSE_COMMIT, PAUSE_WINDOW, PAUSE_COMMIT};
-    const char checkpoints[] = {'P', 'W', 'C', 'W'};
+    const unsigned stages[] = {PAUSE_PREPARE, PAUSE_COMMIT, PAUSE_WINDOW, PAUSE_COMMIT,
+                               PAUSE_PREPARE, PAUSE_COMMIT, PAUSE_WINDOW, PAUSE_WINDOW};
+    const char checkpoints[] = {'P', 'W', 'C', 'W', 'P', 'W', 'C', 'C'};
     for (size_t index = 0; index < sizeof(stages) / sizeof(stages[0]); ++index) {
         reset_network();
         int sockets[2], events[2], resume[2];
@@ -583,7 +705,7 @@ static void supervised_network_checks(void) {
             resume_read = resume[0];
             pause_stages = stages[index];
             interrupt_commit = index == 3;
-            detach_result = 0;
+            owner_here = true;
             (void)edge_network_start(&request, "protected-test", owner, sockets[1], error, sizeof(error));
             _exit(99);
         }
@@ -596,7 +718,26 @@ static void supervised_network_checks(void) {
         assert(edge_network_pending());
         uint8_t id[16];
         if (stages[index] != PAUSE_WINDOW)
-            assert(!edge_network_probe_ready(owner, id));
+            assert(!probe_network(owner, id));
+        if (index >= 4U) {
+            /* Kill the owner before save, while committing, while awaiting a
+             * pong or after durable confirmation but before cleanup. */
+            char *saved = NULL;
+            if (index == 7U) {
+                assert(probe_network(owner, id) && confirm_probe(owner, id));
+                saved = network_snapshot();
+            }
+            close(sockets[0]);
+            owner_lost(worker, index >= 6U, owner, request.request_id.bytes);
+            expect_network(saved ? saved : baseline);
+            free(saved);
+            if (index == 5U || index == 6U)
+                expect_rollback(owner, request.request_id.bytes, true);
+            else
+                assert(!fixture_exists("network.rolled-back"));
+            assert(reload_count() == (index == 4U ? 0U : index == 6U ? 2U : 1U));
+            continue;
+        }
         if (index != 3)
             close(sockets[0]);
         resume_worker();
@@ -628,18 +769,18 @@ static void network_confirmation_checks(iot_edge_v1_NetworkConfigRequest request
     pid_t worker = start_worker(owner, request.request_id.bytes, PAUSE_RELOAD | PAUSE_WINDOW);
     expect_checkpoint('A');
     assert(edge_network_pending());
-    assert(!edge_network_probe_ready(owner, id));
-    assert(!edge_network_confirm(owner, request.request_id.bytes));
+    assert(!probe_network(owner, id));
+    assert(!confirm_probe(owner, request.request_id.bytes));
     now_ms += 35000U; /* The apply reload has already outlasted the confirmation window. */
-    assert(!edge_network_probe_ready(owner, id));
+    assert(!probe_network(owner, id));
     resume_worker();
     expect_checkpoint('C');
-    assert(!edge_network_probe_ready(unrelated, id));
-    assert(!edge_network_confirm(unrelated, request.request_id.bytes));
-    assert(edge_network_probe_ready(owner, id));
+    assert(!probe_network(unrelated, id));
+    assert(!confirm_probe(unrelated, request.request_id.bytes));
+    assert(probe_network(owner, id));
     assert(!memcmp(id, request.request_id.bytes, sizeof(id)));
-    assert(edge_network_confirm(owner, id));
-    assert(!edge_network_probe_ready(owner, id) && !edge_network_confirm(owner, id));
+    assert(confirm_probe(owner, id));
+    assert(!probe_network(owner, id) && !confirm_probe(owner, id));
     resume_worker();
     finish_worker(worker, 0);
     expect_network(staged);
@@ -654,13 +795,13 @@ static void network_confirmation_checks(iot_edge_v1_NetworkConfigRequest request
     prepare_network(&request);
     worker = start_worker(owner, request.request_id.bytes, PAUSE_WINDOW);
     expect_checkpoint('C');
-    assert(edge_network_probe_ready(owner, id));
-    assert(!edge_network_confirm(owner, prior_request));
+    assert(probe_network(owner, id));
+    assert(!confirm_probe(owner, prior_request));
     /* Confirmation must close at the deadline even if the worker has not
      * yet woken up to begin restoring. */
     now_ms += 31000U;
-    assert(!edge_network_probe_ready(owner, id));
-    assert(!edge_network_confirm(owner, request.request_id.bytes));
+    assert(!probe_network(owner, id));
+    assert(!confirm_probe(owner, request.request_id.bytes));
     resume_worker();
     finish_worker(worker, 0);
     expect_network(baseline);
@@ -674,8 +815,8 @@ static void network_confirmation_checks(iot_edge_v1_NetworkConfigRequest request
     worker = start_worker(owner, request.request_id.bytes, PAUSE_WINDOW | PAUSE_RESTORE);
     expect_checkpoint('R'); /* A failed apply must never wait for a pong. */
     assert(edge_network_pending());
-    assert(!edge_network_probe_ready(owner, id));
-    assert(!edge_network_confirm(owner, request.request_id.bytes));
+    assert(!probe_network(owner, id));
+    assert(!confirm_probe(owner, request.request_id.bytes));
     resume_worker();
     finish_worker(worker, 0);
     expect_network(baseline);
@@ -756,8 +897,8 @@ static void confirm_network(const iot_edge_v1_NetworkConfigRequest *request) {
     const pid_t worker = start_network_worker(platform, request->request_id.bytes, PAUSE_WINDOW,
                                                request->switch_mode);
     expect_checkpoint('C');
-    assert(edge_network_probe_ready(platform, id));
-    assert(edge_network_confirm(platform, id));
+    assert(probe_network(platform, id));
+    assert(confirm_probe(platform, id));
     resume_worker();
     finish_worker(worker, 0);
 }
@@ -1327,7 +1468,7 @@ static void managed_network_checks(void) {
     apply_mwan_reload_result = 7;
     pid_t worker = start_network_worker(owner, request.request_id.bytes, PAUSE_RESTORE, true);
     expect_checkpoint('R');
-    assert(!edge_network_probe_ready(owner, id));
+    assert(!probe_network(owner, id));
     resume_worker();
     finish_worker(worker, 0);
     expect_rollback(owner, request.request_id.bytes, true);
@@ -1344,16 +1485,33 @@ static void managed_network_checks(void) {
     expect_checkpoint('C');
     lan_status_proto = "static";
     lan_status_address = "192.0.2.1";
-    assert(!edge_network_probe_ready(owner, id));
+    assert(!probe_network(owner, id));
     lan_status_proto = "dhcp";
     lan_status_address = "169.254.1.1";
-    assert(!edge_network_probe_ready(owner, id));
+    assert(!probe_network(owner, id));
     lan_status_address = "192.0.2.22";
-    assert(edge_network_probe_ready(owner, id));
+    for (freeze_ubus = 1; freeze_ubus <= 3U; ++freeze_ubus) {
+        const check_result stalled = check_network(owner, freeze_ubus == 3U
+                                                         ? request.request_id.bytes : NULL);
+        assert(stalled.failed && !stalled.ready);
+    }
+    freeze_ubus = 0U;
+    assert(probe_network(owner, id));
     lan_status_address = NULL;
-    assert(!edge_network_confirm(owner, id)); /* Lease lost between ping and pong. */
+    assert(!confirm_probe(owner, id)); /* Lease lost between ping and pong. */
+
+    /* Hold a valid result in flight. The independent owner must be able
+     * to restore without waiting for the main loop or the ubus worker,
+     * and a late success must not resurrect the unlinked transaction. */
+    lan_status_address = "192.0.2.22";
+    struct edge_network_check *inflight = NULL;
+    check_result late = {0};
+    edge_network_check_start(EV_DEFAULT, &inflight, owner, id, checked, &late);
+    assert(inflight);
     resume_worker();
     finish_worker(worker, 0);
+    ev_run(EV_DEFAULT, 0);
+    assert(!inflight && !late.ready);
     expect_rollback(owner, request.request_id.bytes, true);
     expect_network(network);
     expect_snapshot("dhcp", dhcp);
@@ -1470,6 +1628,7 @@ static void network_rollback_checks(void) {
         config_file("delta/network",
             "network.lan.proto='dhcp'\nnetwork.injected='interface'\n");
         fail_pending = pending_failure != 0U;
+        fail_fork = !fail_pending;
         assert(!edge_network_activate(30U, false, platform, request.request_id.bytes));
         expect_network(baseline);
         assert(reload_count() == 1U && !edge_network_pending());
@@ -1483,6 +1642,7 @@ static void network_rollback_checks(void) {
             reset_network();
             prepare_network(&request);
             fail_pending = pending_failure != 0U;
+            fail_fork = !fail_pending;
             corrupt_backup = failure == 0U;
             restore_commit_failures = failure == 1U ? 100U : 0U;
             restore_reload_failures = failure == 2U ? 100U : 0U;
@@ -1542,16 +1702,16 @@ int main(void) {
         "config interface 'guest'\n option proto 'dhcp'\n option device 'eth2'\n";
     config_file("network", network);
     char device[33], logical[33], error[257] = {0};
-    assert(edge_network_gateway_resolve("lan", false, device, error, sizeof(error)));
+    assert(edge_network_gateway_resolve("lan", NULL, device, error, sizeof(error)));
     assert(!strcmp(device, "br-lan"));
-    assert(edge_network_gateway_resolve("guest", false, device, error, sizeof(error)));
+    assert(edge_network_gateway_resolve("guest", NULL, device, error, sizeof(error)));
     assert(!strcmp(device, "eth2"));
     /* Disabled settings use the same configured-identity validation: no live
      * device is required, but physical and unknown logical names are rejected. */
-    assert(!edge_network_gateway_resolve("br-lan", false, device, error, sizeof(error)));
-    assert(!edge_network_gateway_resolve("eth0", false, device, error, sizeof(error)));
-    assert(!edge_network_gateway_resolve("missing", false, device, error, sizeof(error)));
-    assert(!edge_network_gateway_resolve("loopback", false, device, error, sizeof(error)));
+    assert(!edge_network_gateway_resolve("br-lan", NULL, device, error, sizeof(error)));
+    assert(!edge_network_gateway_resolve("eth0", NULL, device, error, sizeof(error)));
+    assert(!edge_network_gateway_resolve("missing", NULL, device, error, sizeof(error)));
+    assert(!edge_network_gateway_resolve("loopback", NULL, device, error, sizeof(error)));
     assert(edge_network_gateway_migrate("br-lan", logical, error, sizeof(error)));
     assert(!strcmp(logical, "lan"));
     assert(edge_network_gateway_migrate("lan", logical, error, sizeof(error)));
@@ -1587,9 +1747,9 @@ int main(void) {
     assert(!logical[0] && strstr(error, "ambiguous"));
     /* Logical deletion/rename cannot silently select another interface. */
     config_file("network", "config interface 'renamed'\n option proto 'static'\n option device 'br-lan'\n");
-    assert(!edge_network_gateway_resolve("lan", false, device, error, sizeof(error)));
+    assert(!edge_network_gateway_resolve("lan", NULL, device, error, sizeof(error)));
     config_file("network", "config interface 'lan'\n option proto 'static'\n option device 'new-device'\n");
-    assert(edge_network_gateway_resolve("lan", false, device, error, sizeof(error)));
+    assert(edge_network_gateway_resolve("lan", NULL, device, error, sizeof(error)));
     assert(!strcmp(device, "new-device"));
     network_bridge_checks();
     network_address_checks();

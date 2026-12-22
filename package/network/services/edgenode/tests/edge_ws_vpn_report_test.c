@@ -10,6 +10,7 @@
 #include "edge_ws_reports.h"
 #include "edge_ws_system.h"
 #include "edge_network.h"
+#include "edge_network_internal.h"
 #include "edge_capability.h"
 #include "log.h"
 
@@ -120,12 +121,27 @@ bool edge_network_ack_rollback(const edge_network_marker *marker, bool success) 
     rollback_ready = false;
     return true;
 }
-bool edge_network_probe_ready(const uint8_t owner[16], uint8_t id[16]) {
-    if (!transaction_pending || owner[0] != 1)
-        return false;
-    memcpy(id, change_id, 16);
-    return true;
+void edge_network_check_start(struct ev_loop *loop, struct edge_network_check **slot,
+                              const uint8_t owner[16], const uint8_t *confirm_id,
+                              edge_network_checked done, void *context) {
+    (void)loop;
+    assert(!*slot);
+    if (transaction_pending && owner[0] == 1 &&
+        (!confirm_id || !memcmp(confirm_id, change_id, sizeof(change_id))))
+        done(context, change_id, confirm_id != NULL);
 }
+
+void edge_network_check_cancel(struct ev_loop *loop, struct edge_network_check **slot) {
+    (void)loop;
+    assert(!*slot);
+}
+
+void edge_network_guard_notify(void (*changed)(void *), void *context) {
+    (void)changed;
+    (void)context;
+}
+
+void edge_ws_vpn_start(edge_app *app) { (void)app; }
 void edge_log_local_fault(const uint8_t platform[16], const uint8_t device[16], unsigned protocol,
                            edge_local_fault fault, unsigned reason) {
     (void)platform; (void)device; (void)protocol; (void)fault; (void)reason;
@@ -209,8 +225,14 @@ static void network_job_checks(edge_app *app) {
     ev_run(app->loop, EVRUN_NOWAIT);
     assert(applied[0] == 1 && applied[1] == 1);
     assert(probes[0] == 1 && probes[1] == 0);
+    const uint64_t nonce = owner->network_probe.nonce;
+    edge_ws_network_pong(peer, nonce);
+    edge_ws_network_pong(owner, nonce + 1U);
+    assert(applied[0] == 1 && applied[1] == 1);
+    edge_ws_network_pong(owner, nonce);
+    assert(applied[0] == 2 && applied[1] == 2 && !owner->network_probe.nonce);
     transaction_pending = false;
-    ev_timer_stop(app->loop, &owner->network_probe.timer);
+    ev_timer_stop(app->loop, &app->capabilities.timer);
 
     /* Stopping must release the parent endpoint without reporting failure
      * or taking ownership of the detached worker. */

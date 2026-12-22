@@ -191,6 +191,7 @@ struct edge_sl651_session {
     uint8_t station[5];
     bool bound, quarantined;
     edge_sl651_callbacks callbacks;
+    edge_sl651_session *next;
     void *context;
     edge_sl651_frame header, report;
     uint8_t receive[EDGE_SL651_FRAME_MAX * 2];
@@ -200,9 +201,12 @@ struct edge_sl651_session {
     size_t assembled_size;
     uint64_t packet_deadline;
     uint8_t *report_body;
-    uint8_t *report_raw;
-    size_t report_raw_size;
-    bool awaiting_commit, report_submitted;
+    size_t held_size;
+    edge_sl651_frame deferred;
+    uint64_t input_deadline;
+    bool detach_after_input;
+    unsigned allocation_backoff, publication_backoff;
+    bool awaiting_commit, resolved, rejected;
     uint64_t token, next_token, publication_deadline;
     uint64_t now;
     uint8_t time[6];
@@ -224,10 +228,8 @@ static void sl651_fault(edge_sl651_session *s, edge_sl651_fault_reason reason) {
 }
 static void packets_free(edge_sl651_session *s) {
     if (s->packets)
-        for (size_t i = 0; i < s->total; ++i) {
-            free(s->packets[i].bytes);
+        for (size_t i = 0; i < s->total; ++i)
             free(s->packets[i].raw);
-        }
     free(s->packets);
     s->packets = NULL;
     s->total = 0;
@@ -255,21 +257,41 @@ edge_sl651_session *edge_sl651_create(unsigned mode, const uint8_t station[5],
     s->callbacks = cb;
     s->context = context;
     s->next_token = 1;
+    s->next = s;
     return s;
+}
+void edge_sl651_share(edge_sl651_session *s, edge_sl651_session *station) {
+    s->next = station->next;
+    station->next = s;
+}
+static void discard_input(edge_sl651_session *s, size_t n) {
+    s->receive_size -= n;
+    if (s->receive_size)
+        memmove(s->receive, s->receive + n, s->receive_size);
 }
 static bool report_final(const edge_sl651_session *s) {
     return s->report.total || s->report.ending == 3;
 }
 static void report_free(edge_sl651_session *s) {
     free(s->report_body);
-    free(s->report_raw);
-    s->report_body = s->report_raw = NULL;
-    s->report_raw_size = 0;
-    s->awaiting_commit = s->report_submitted = s->command_requested = false;
+    s->report_body = NULL;
+    if (s->held_size) {
+        discard_input(s, s->held_size);
+        s->held_size = 0;
+    }
+    s->awaiting_commit = s->resolved = s->rejected = s->command_requested = false;
+    s->report_matches = false;
 }
 void edge_sl651_disconnect(edge_sl651_session *s) {
     if (!s)
         return;
+    /* The other platforms may already have assembled this very report.
+     * Finish processing the bytes we have before discarding the old stream. */
+    if (s->input_deadline) {
+        s->detach_after_input = true;
+        return;
+    }
+    s->detach_after_input = false;
     /* A final response needs only local commits. A continuation still needs
      * the old station connection and cannot be completed on a new one. */
     if (!s->awaiting_commit || !s->report_matches || !report_final(s)) {
@@ -279,7 +301,7 @@ void edge_sl651_disconnect(edge_sl651_session *s) {
     if (!s->awaiting_commit || !s->report.total)
         packets_free(s);
     s->bound = s->quarantined = false;
-    s->receive_size = 0;
+    s->receive_size = s->held_size;
     s->seen_count = s->seen_next = 0;
 }
 void edge_sl651_reset(edge_sl651_session *s) {
@@ -287,17 +309,25 @@ void edge_sl651_reset(edge_sl651_session *s) {
         return;
     if (s->command_requested)
         s->querying = false;
+    s->input_deadline = 0;
+    s->allocation_backoff = 0;
     report_free(s);
     edge_sl651_disconnect(s);
 }
 void edge_sl651_destroy(edge_sl651_session *s) {
     if (s) {
+        edge_sl651_session *previous = s;
+        while (previous->next != s)
+            previous = previous->next;
+        previous->next = s->next;
         edge_sl651_reset(s);
         free(s);
     }
 }
 static bool confirm(edge_sl651_session *s, const edge_sl651_frame *f, uint8_t ending,
                     uint16_t seq) {
+    if (s->detach_after_input)
+        return false;
     uint8_t out[32];
     size_t n = edge_sl651_confirm(f, ending, seq, s->time, out, sizeof(out));
     const bool sent = n && s->callbacks.send(s->context, out, n,
@@ -322,10 +352,28 @@ static bool missing(edge_sl651_session *s) {
         }
     return false;
 }
-static void submit(edge_sl651_session *s, const edge_sl651_frame *f, uint8_t *body, size_t n) {
+static unsigned backoff(unsigned delay) {
+    return !delay ? 100U : delay < 1500U ? 2 * delay : 3000U;
+}
+static void publish(edge_sl651_session *s) {
+    edge_sl651_report_result result = s->callbacks.report(s->context, s->token, &s->report);
+    if (result == EDGE_SL651_REPORT_INVALID) {
+        sl651_fault(s, EDGE_SL651_FAULT_BODY);
+        s->rejected = s->resolved = true;
+    } else {
+        /* Lost receipts re-publish the same token; pressure never expires it. */
+        s->publication_backoff = result == EDGE_SL651_REPORT_RETRY ? backoff(s->publication_backoff) : 0;
+        s->publication_deadline = s->now + (s->publication_backoff ? s->publication_backoff : 3000U);
+    }
+}
+static void submit(edge_sl651_session *s, const edge_sl651_frame *f, const uint8_t *body, size_t n) {
     if (!report_body(body, n)) {
         sl651_fault(s, EDGE_SL651_FAULT_BODY);
-        free(body);
+        if (s->query_function == f->function)
+            query_finish(s, false, "SL651 invalid response body");
+        packets_free(s);
+        free(s->report_body);
+        s->report_body = NULL;
         return;
     }
     uint8_t identity[9];
@@ -338,32 +386,20 @@ static void submit(edge_sl651_session *s, const edge_sl651_frame *f, uint8_t *bo
         previous.body_size = n;
         if ((s->mode == 2 || f->total || s->seen_confirm[i]) && f->function != 0x2F)
             (void)confirm(s, &previous, f->total || f->ending == 3 ? 4 : 6, 0);
-        free(body);
+        free(s->report_body);
+        s->report_body = NULL;
         return;
     }
     s->report = *f;
-    s->report.raw = NULL;
-    s->report.raw_size = 0;
-    if (!f->total) {
-        uint8_t *raw = malloc(f->raw_size);
-        if (!raw) {
-            sl651_fault(s, EDGE_SL651_FAULT_ALLOCATION);
-            free(body);
-            return;
-        }
-        memcpy(raw, f->raw, f->raw_size);
-        free(s->report_raw);
-        s->report_raw = raw;
-        s->report_raw_size = f->raw_size;
-    }
+    if (!f->total)
+        s->held_size = f->raw_size; /* Pin the input instead of copying it twice. */
     s->report.body = body;
     s->report.body_size = n;
-    s->report_body = body;
     s->awaiting_commit = true;
     s->token = s->next_token++;
-    s->publication_deadline = s->now + 3000;
     s->report_matches = s->querying && s->query_function == f->function;
-    s->report_submitted = s->callbacks.report(s->context, s->token, &s->report);
+    s->publication_backoff = 0;
+    publish(s);
 }
 static void consume_frame(edge_sl651_session *s, const edge_sl651_frame *f) {
     if (memcmp(f->station, s->station, 5) || (s->mode == 1 && (f->total || f->ending != 3)))
@@ -377,13 +413,7 @@ static void consume_frame(edge_sl651_session *s, const edge_sl651_frame *f) {
         s->bound = true;
     }
     if (!f->total) {
-        uint8_t *body = malloc(f->body_size);
-        if (!body) {
-            sl651_fault(s, EDGE_SL651_FAULT_ALLOCATION);
-            return;
-        }
-        memcpy(body, f->body, f->body_size);
-        submit(s, f, body, f->body_size);
+        submit(s, f, f->body, f->body_size);
         return;
     }
     if (s->packets && (s->header.function != f->function || s->total != f->total ||
@@ -393,10 +423,8 @@ static void consume_frame(edge_sl651_session *s, const edge_sl651_frame *f) {
         packets_free(s);
     if (!s->packets) {
         s->packets = calloc(f->total, sizeof(*s->packets));
-        if (!s->packets) {
-            sl651_fault(s, EDGE_SL651_FAULT_ALLOCATION);
-            return;
-        }
+        if (!s->packets)
+            goto deferred;
         s->total = f->total;
         s->header = *f;
         s->header.body = NULL;
@@ -409,26 +437,18 @@ static void consume_frame(edge_sl651_session *s, const edge_sl651_frame *f) {
     } else {
         if (!f->body_size || f->body_size > EDGE_SL651_BODY_MAX - s->assembled_size) {
             sl651_fault(s, EDGE_SL651_FAULT_BODY);
-            query_finish(s, false, "SL651 body limit");
+            if (s->query_function == f->function)
+                query_finish(s, false, "SL651 body limit");
             packets_free(s);
             return;
         }
-        packet->bytes = malloc(f->body_size);
-        if (!packet->bytes) {
-            sl651_fault(s, EDGE_SL651_FAULT_ALLOCATION);
-            return;
-        }
         packet->raw = malloc(f->raw_size);
-        if (!packet->raw) {
-            sl651_fault(s, EDGE_SL651_FAULT_ALLOCATION);
-            free(packet->bytes);
-            packet->bytes = NULL;
-            return;
-        }
+        if (!packet->raw)
+            goto deferred;
         memcpy(packet->raw, f->raw, f->raw_size);
         packet->raw_size = f->raw_size;
         memcpy(packet->packet_id, f->packet_id, 16);
-        memcpy(packet->bytes, f->body, f->body_size);
+        packet->bytes = packet->raw + (f->body - f->raw);
         packet->size = f->body_size;
         s->assembled_size += f->body_size;
     }
@@ -450,22 +470,29 @@ static void consume_frame(edge_sl651_session *s, const edge_sl651_frame *f) {
         return;
     }
     uint8_t *body = malloc(s->assembled_size);
-    if (!body) {
-        sl651_fault(s, EDGE_SL651_FAULT_ALLOCATION);
-        return;
-    }
+    if (!body)
+        goto deferred;
     size_t offset = 0;
     for (size_t i = 0; i < s->total; ++i) {
         memcpy(body + offset, s->packets[i].bytes, s->packets[i].size);
         offset += s->packets[i].size;
     }
     edge_sl651_frame report = s->header;
+    report.raw = NULL;
+    report.raw_size = 0;
     report.ending = 3;
     s->packet_deadline = 0;
+    s->report_body = body;
     submit(s, &report, body, offset);
+    return;
+deferred:
+    sl651_fault(s, EDGE_SL651_FAULT_ALLOCATION);
+    s->deferred = *f;
+    s->allocation_backoff = backoff(s->allocation_backoff);
+    s->input_deadline = s->now + s->allocation_backoff;
 }
 static void drain(edge_sl651_session *s) {
-    while (!s->awaiting_commit && s->receive_size >= 17) {
+    while (!s->awaiting_commit && !s->input_deadline && s->receive_size >= 17) {
         if (s->receive[0] != 0x7E || s->receive[1] != 0x7E) {
             memmove(s->receive, s->receive + 1, --s->receive_size);
             continue;
@@ -500,10 +527,11 @@ static void drain(edge_sl651_session *s) {
             memcpy(frame.acquisition_id, acquisition_id, 16);
             consume_frame(s, &frame);
         }
-        s->receive_size -= n;
-        memmove(s->receive, s->receive + n, s->receive_size);
+        if (!s->held_size && !s->input_deadline)
+            discard_input(s, n);
     }
 }
+static void resolve_station(edge_sl651_session *s);
 void edge_sl651_receive(edge_sl651_session *s, const uint8_t *p, size_t n, uint64_t now,
                         const uint8_t time[6]) {
     if (!s || !p || !time)
@@ -518,6 +546,7 @@ void edge_sl651_receive(edge_sl651_session *s, const uint8_t *p, size_t n, uint6
     memcpy(s->receive + s->receive_size, p, n);
     s->receive_size += n;
     drain(s);
+    resolve_station(s);
 }
 static void acknowledge_report(edge_sl651_session *s, bool final) {
     if ((s->mode == 2 || s->report.total || s->report_matches) &&
@@ -538,40 +567,103 @@ static void acknowledge_report(edge_sl651_session *s, bool final) {
     if (s->seen_count < 64)
         ++s->seen_count;
 }
+/* Members consume the same stream in order. Keep each one on this report
+ * until all have committed or rejected it, even across a retry or a query
+ * result commit. A rejection vetoes the wire ACK and the duplicate cache. */
+static void resolve_station(edge_sl651_session *s) {
+    while (s->awaiting_commit) {
+        bool rejected = false, complete = true;
+        edge_sl651_session *peer = s, *query = NULL;
+        do {
+            if (!peer->awaiting_commit)
+                return;
+            complete &= peer->resolved;
+            rejected |= peer->rejected;
+            if (peer->report_matches)
+                query = peer;
+            peer = peer->next;
+        } while (peer != s);
+        if (query && rejected) {
+            query_finish(query, false, "SL651 invalid response");
+            query->report_matches = false;
+        }
+        if (!complete)
+            return;
+        if (!rejected && query && report_final(query)) {
+            if (!query->command_persisted) {
+                if (!query->command_requested && query->callbacks.command) {
+                    query->command_requested = true;
+                    query->callbacks.command(query->context, query->command_id, true,
+                                             "SL651 response accepted");
+                }
+                return;
+            }
+            query->querying = false;
+        }
+        do {
+            peer->now = s->now;
+            if (!rejected && peer->bound) {
+                if (peer != s && peer->callbacks.clock)
+                    peer->callbacks.clock(peer->context, peer->time);
+                acknowledge_report(peer, report_final(peer));
+            } else if (peer->report.total)
+                packets_free(peer);
+            report_free(peer);
+            peer = peer->next;
+        } while (peer != s);
+        do {
+            drain(peer);
+            peer = peer->next;
+        } while (peer != s);
+    }
+}
 void edge_sl651_commit(edge_sl651_session *s, uint64_t token, uint64_t now, const uint8_t time[6]) {
     if (!s || !s->awaiting_commit || s->token != token)
         return;
     s->now = now;
     memcpy(s->time, time, 6);
-    const bool final = report_final(s);
-    if (s->report_matches && final && !s->command_persisted) {
-        if (!s->command_requested && s->callbacks.command) {
-            s->command_requested = true;
-            s->callbacks.command(s->context, s->command_id, true, "SL651 response accepted");
-        }
-        return;
-    }
-    if (s->report_matches && final)
-        s->querying = false;
-    /* No frame can rebind the session while this report blocks drain(). */
-    if (s->bound)
-        acknowledge_report(s, final);
-    else
-        packets_free(s);
-    report_free(s);
-    drain(s);
+    s->resolved = true;
+    resolve_station(s);
+}
+uint64_t edge_sl651_deadline(const edge_sl651_session *s) {
+    if (s->input_deadline)
+        return s->input_deadline;
+    if (s->command_requested)
+        return UINT64_MAX;
+    uint64_t deadline = UINT64_MAX;
+    if (s->awaiting_commit && !s->resolved)
+        deadline = s->publication_deadline;
+    if (s->packet_deadline && s->packet_deadline < deadline)
+        deadline = s->packet_deadline;
+    if (s->querying && !s->awaiting_commit && s->query_deadline < deadline)
+        deadline = s->query_deadline;
+    return deadline;
 }
 void edge_sl651_tick(edge_sl651_session *s, uint64_t now, const uint8_t time[6]) {
     if (!s || s->command_requested)
         return;
     s->now = now;
     memcpy(s->time, time, 6);
-    if (s->awaiting_commit && now >= s->publication_deadline) {
-        s->report_submitted = false;
-        s->publication_deadline = now + 3000;
+    if (s->input_deadline) {
+        if (now < s->input_deadline)
+            return;
+        s->input_deadline = 0;
+        consume_frame(s, &s->deferred);
+        if (s->input_deadline)
+            return;
+        s->allocation_backoff = 0;
+        discard_input(s, s->deferred.raw_size);
+        drain(s);
+        if (s->input_deadline)
+            return;
+        if (s->detach_after_input)
+            edge_sl651_disconnect(s);
     }
-    if (s->awaiting_commit && !s->report_submitted)
-        s->report_submitted = s->callbacks.report(s->context, s->token, &s->report);
+    if (s->awaiting_commit && !s->resolved && now >= s->publication_deadline)
+        publish(s);
+    resolve_station(s);
+    if (s->input_deadline)
+        return;
     if (s->packet_deadline && now >= s->packet_deadline)
         (void)missing(s);
     if (s->querying && !s->awaiting_commit && now >= s->query_deadline) {
@@ -597,8 +689,8 @@ bool edge_sl651_report_frame(const edge_sl651_session *s, size_t index,
                               const uint8_t **bytes, size_t *size) {
     if (!bytes || !size || index >= edge_sl651_report_frame_count(s))
         return false;
-    *bytes = s->report.total ? s->packets[index].raw : s->report_raw;
-    *size = s->report.total ? s->packets[index].raw_size : s->report_raw_size;
+    *bytes = s->report.total ? s->packets[index].raw : s->report.raw;
+    *size = s->report.total ? s->packets[index].raw_size : s->report.raw_size;
     return *bytes != NULL && *size != 0;
 }
 
@@ -609,7 +701,7 @@ const uint8_t *edge_sl651_report_packet_id(const edge_sl651_session *s, size_t i
 bool edge_sl651_query(edge_sl651_session *s, const uint8_t id[16], uint8_t function,
                       const uint8_t *body, size_t size, uint64_t now, uint32_t timeout,
                       const uint8_t time[6]) {
-    if (!s || !id || !time || !s->bound || s->mode == 1 || s->querying || s->awaiting_commit ||
+    if (!s || !id || !time || !s->bound || s->mode == 1 || s->querying || !edge_sl651_ready(s) ||
         s->quarantined || size > (s->mode == 3 ? 4084U : 4087U) || (!body && size))
         return false;
     uint8_t content[4095] = {0};
@@ -635,7 +727,9 @@ bool edge_sl651_query(edge_sl651_session *s, const uint8_t id[16], uint8_t funct
     return true;
 }
 
-bool edge_sl651_ready(const edge_sl651_session *s) { return s && !s->awaiting_commit; }
+bool edge_sl651_ready(const edge_sl651_session *s) {
+    return s && !s->awaiting_commit && !s->input_deadline;
+}
 void edge_sl651_command_committed(edge_sl651_session *s, const uint8_t id[16], uint64_t now,
                                   const uint8_t time[6]) {
     if (!s || !s->querying || !s->command_requested || memcmp(s->command_id, id, 16))

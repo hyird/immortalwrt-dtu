@@ -12,7 +12,6 @@
 #define EDGE_CONNECT_TIMEOUT_SEC 30U
 #define EDGE_APPLICATION_HANDSHAKE_TIMEOUT_MS 30000U
 #define EDGE_OUTBOX_ACK_TIMEOUT_MS 60000U
-#define EDGE_LIVENESS_CHECK_INTERVAL_SEC 1.0
 
 void edge_ws_log_uuid_task(const edge_session *session, const char *type,
                            const uint8_t id[16], edge_task_state state,
@@ -118,13 +117,14 @@ static void clear_connection(edge_session *session) {
     edge_ws_clear_report_snapshots(session);
     ev_timer_stop(edge_ws_loop(session), &session->liveness_timer);
     ev_timer_stop(edge_ws_loop(session), &session->heartbeat.timer);
-    ev_timer_stop(edge_ws_loop(session), &session->network_probe.timer);
+    edge_ws_network_disarm(session);
     edge_ws_reset_terminal_flow(session);
     session->websocket_open = false;
     session->identity.enrolled = false;
     session->identity.epoch = 0U;
     session->heartbeat.last_report_ms = 0U;
     session->heartbeat.initial_pending = false;
+    session->heartbeat.awaiting_traffic = false;
     session->network_probe.nonce = 0U;
     session->heartbeat.hello_sent_monotonic_ms = 0U;
 }
@@ -149,10 +149,8 @@ static void websocket_open(void *user) {
     edge_retry_transport_connected(&session->retry, edge_monotonic_ms(),
                                    EDGE_APPLICATION_HANDSHAKE_TIMEOUT_MS);
     ev_timer_stop(edge_ws_loop(session), &session->reconnect_timer);
-    ev_timer_stop(edge_ws_loop(session), &session->liveness_timer);
-    ev_timer_set(&session->liveness_timer, EDGE_LIVENESS_CHECK_INTERVAL_SEC,
-                 EDGE_LIVENESS_CHECK_INTERVAL_SEC);
-    ev_timer_start(edge_ws_loop(session), &session->liveness_timer);
+    edge_timer_once(edge_ws_loop(session), &session->liveness_timer,
+                    EDGE_APPLICATION_HANDSHAKE_TIMEOUT_MS / 1000.0);
     if (!edge_ws_send_hello(session)) {
         edge_ws_transport_close(&session->transport, 1011, "hello failed");
         return;
@@ -228,6 +226,16 @@ static void reconnect_timer(struct ev_loop *loop, struct ev_timer *timer, int ev
     start_connection(session);
 }
 
+void edge_ws_outbox_sent(edge_session *session) {
+    const uint64_t deadline = edge_memory_outbox_deadline(&session->platform.spool.outbox,
+                                                          EDGE_OUTBOX_ACK_TIMEOUT_MS);
+    if (deadline && !ev_is_active(&session->liveness_timer)) {
+        const uint64_t now = edge_monotonic_ms();
+        edge_timer_once(edge_ws_loop(session), &session->liveness_timer,
+                        deadline > now ? (deadline - now) / 1000.0 : 0);
+    }
+}
+
 static void liveness_timer(struct ev_loop *loop, struct ev_timer *timer, int events) {
     (void)loop;
     (void)events;
@@ -251,8 +259,13 @@ static void liveness_timer(struct ev_loop *loop, struct ev_timer *timer, int eve
             edge_ws_send_outbox_window(session);
         }
     }
-    if (!application_stalled && !acknowledgement_stalled)
+    if (!application_stalled && !acknowledgement_stalled) {
+        if (session->retry.phase == EDGE_RETRY_AWAITING_APPLICATION)
+            edge_timer_once(loop, timer, (session->retry.deadline_ms - current_ms) / 1000.0);
+        else
+            edge_ws_outbox_sent(session);
         return;
+    }
     const char *reason = application_stalled
                              ? "application handshake timed out"
                              : "outbox acknowledgement timed out";
@@ -290,13 +303,15 @@ bool edge_ws_init(edge_session *session, edge_app *app, size_t index) {
 }
 
 void edge_ws_start(edge_session *session) {
+    edge_ws_outbox_start(session);
     edge_ws_firmware_resume(session);
     start_connection(session);
 }
 
 void edge_ws_stop(edge_session *session) {
     ev_timer_stop(edge_ws_loop(session), &session->reconnect_timer);
-    ev_timer_stop(edge_ws_loop(session), &session->firmware.timer);
+    edge_ws_outbox_stop(session);
+    edge_ws_firmware_stop(session);
     edge_ws_modem_stop(session);
     clear_connection(session);
     edge_ws_transport_destroy(&session->transport);

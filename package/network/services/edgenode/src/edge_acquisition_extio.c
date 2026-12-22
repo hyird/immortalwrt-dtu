@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 
-#include "edge_acquisition_internal.h"
+#include "edge_acquisition_events.h"
 #include "edge_acquisition_driver.h"
 #include "edge_acquisition_ipc.h"
 #include "edge_protocol.h"
@@ -154,50 +154,92 @@ static bool local_prepare(edge_acquisition *acquisition, edge_acquisition_device
     return false;
 }
 
-typedef struct {
-    edge_acquisition *acquisition;
-    const edge_acq_command *input;
-} external_io_write_guard;
+/* Keep only the immutable command fields needed after the IPC buffer is reused.
+ * One physical bus runs one operation at a time, including readback. */
+typedef struct edge_acq_output {
+    struct edge_acq_output *next;
+    edge_acquisition *owner;
+    edge_acquisition_device *device;
+    const iot_edge_v1_ExternalIoPointConfig *point;
+    iot_edge_v1_CommandResult *result;
+    size_t platform;
+    uint64_t deadline;
+    uint32_t generation;
+    bool expected;
+} edge_acq_output;
 
 static bool external_io_write_permitted(void *context) {
-    const external_io_write_guard *guard = context;
-    const edge_acq_command *input = guard->input;
-    const char *channel = input->request->node_io_channel;
+    const edge_acq_output *output = context;
+    const edge_acquisition *owner = output->owner;
     const uint64_t now = edge_monotonic_ms();
-    return (!channel[0] || node_io_channel_unbound(guard->acquisition, channel)) &&
-        now && now < input->start_before_monotonic_ms && now < input->mapping_valid_until_monotonic_ms &&
-        command_clock_generation_is_current(guard->acquisition, input->platform_id, input->command_clock_generation);
+    return now && now < output->deadline &&
+        command_clock_generation_is_current(owner, owner->platform_ids[output->platform],
+                                            output->generation);
 }
 
 static bool edge_acq_external_io_command(edge_acquisition *acquisition, edge_acquisition_device *device,
                                   const edge_acq_command *input) {
     const iot_edge_v1_CommandRequest *request = input->request;
     const bool node_command = request->node_io_channel[0] != 0;
-    const size_t platform = node_command ? edge_acq_platform_index(acquisition, input->platform_id) : SIZE_MAX;
+    const size_t platform = edge_acq_platform_index(acquisition, input->platform_id);
     const iot_edge_v1_ExternalIoPointConfig *point = node_command ? NULL : edge_acq_external_io_command_point(device, request);
-    if (platform != SIZE_MAX && acquisition->node_io[platform].pending &&
-        !memcmp(acquisition->node_io[platform].result.command_id.bytes, request->command_id.bytes, 16U))
-        return true;
-    if (acquisition->swap_state != EDGE_ACQ_RUNNING ||
-        (node_command ? platform == SIZE_MAX || acquisition->node_io[platform].pending ||
-                        !edge_acq_node_io_request_valid(acquisition, request)
-                      : !point || device->extio->result))
+    if (platform == SIZE_MAX || (!node_command && !point))
         return false;
-    external_io_write_guard guard = {acquisition, input};
-    if (!external_io_write_permitted(&guard)) return false;
-    iot_edge_v1_CommandResult *result = calloc(1, sizeof(*result));
-    if (!result) return false;
+    struct edge_acq_local_job *jobs = acquisition->local_job;
+    for (const edge_acq_output *it = jobs->head; it; it = it->next)
+        if (it->platform == platform && it->device == device)
+            return !memcmp(it->result->command_id.bytes, request->command_id.bytes, 16U);
+    const iot_edge_v1_CommandResult *pending = node_command
+        ? (acquisition->node_io[platform].pending ? &acquisition->node_io[platform].result : NULL)
+        : device->extio->result;
+    if (pending)
+        return !memcmp(pending->command_id.bytes, request->command_id.bytes, 16U);
+    if (acquisition->swap_state != EDGE_ACQ_RUNNING ||
+        (node_command && !edge_acq_node_io_request_valid(acquisition, request)))
+        return false;
+    edge_acq_output *output = calloc(1, sizeof(*output));
+    if (!output) return false;
+    output->owner = acquisition;
+    output->platform = platform;
+    output->device = device;
+    output->point = point;
+    output->generation = input->command_clock_generation;
+    output->deadline = input->start_before_monotonic_ms < input->mapping_valid_until_monotonic_ms
+        ? input->start_before_monotonic_ms : input->mapping_valid_until_monotonic_ms;
+    output->expected = !strcmp(request->values[0].expected.value.string_value, "1");
     edge_device_runtime *commands = node_command ? &acquisition->node_io[platform].commands : &device->runtime;
-    if (!edge_device_runtime_claim_command_id(commands, request->command_id.bytes)) { free(result); return false; }
-    edge_protocol_set_id(&result->command_id, request->command_id.bytes);
-    if (node_command) edge_copy_text(result->node_io_channel, sizeof(result->node_io_channel), request->node_io_channel);
-    else {
+    iot_edge_v1_CommandResult *result = node_command ?
+        &acquisition->node_io[platform].result : calloc(1, sizeof(*result));
+    if (!result || !external_io_write_permitted(output) ||
+        !edge_device_runtime_claim_command_id(commands, request->command_id.bytes)) {
+        if (!node_command) free(result);
+        free(output);
+        return false;
+    }
+    output->result = result;
+    if (node_command) {
+        memset(result, 0, sizeof(*result));
+        edge_copy_text(result->node_io_channel, sizeof(result->node_io_channel), request->node_io_channel);
+    } else {
         edge_protocol_set_id(&result->device_id, request->device_id.bytes);
     }
-    const char *channel = node_command ? request->node_io_channel : point->channel;
-    const bool expected = !strcmp(request->values[0].expected.value.string_value, "1");
-    bool started = false, actual = false;
-    const bool success = edge_external_io_write(NULL, channel, expected, external_io_write_permitted, &guard, &started, &actual);
+    edge_protocol_set_id(&result->command_id, request->command_id.bytes);
+    if (jobs->tail) jobs->tail->next = output;
+    else jobs->head = output;
+    jobs->tail = output;
+    return true;
+}
+
+static void finish_output(edge_acquisition *acquisition, const edge_external_io_reply *reply) {
+    struct edge_acq_local_job *jobs = acquisition->local_job;
+    edge_acq_output *output = jobs->head;
+    iot_edge_v1_CommandResult *result = output->result;
+    const iot_edge_v1_ExternalIoPointConfig *point = output->point;
+    const bool node_command = !point;
+    const char *channel = result->node_io_channel;
+    const size_t platform = output->platform;
+    edge_acquisition_device *device = output->device;
+    const bool started = reply->started, actual = reply->actual, success = reply->success;
     result->state = success ? iot_edge_v1_CommandState_COMMAND_STATE_SUCCEEDED :
         started ? iot_edge_v1_CommandState_COMMAND_STATE_FAILED : iot_edge_v1_CommandState_COMMAND_STATE_REJECTED;
     result->write_ack_missing = started && !success;
@@ -217,16 +259,16 @@ static bool edge_acq_external_io_command(edge_acquisition *acquisition, edge_acq
             (void)edge_acq_update_derived(device, value, 1U, result->completed_at_ms);
     }
     if (node_command) {
-        acquisition->node_io[platform].result = *result;
         acquisition->node_io[platform].pending = true;
         acquisition->node_io[platform].retry_ms = 0;
-        free(result);
     } else {
         device->extio->result = result;
         device->extio->result_retry_ms = 0;
     }
+    jobs->head = output->next;
+    if (!jobs->head) jobs->tail = NULL;
+    free(output);
     acquisition->io_next_read_ms = 0;
-    return true;
 }
 
 static bool io_capability_changed(const edge_external_io_snapshot *left, const edge_external_io_snapshot *right) {
@@ -238,8 +280,8 @@ static bool io_capability_changed(const edge_external_io_snapshot *left, const e
     return false;
 }
 
-static bool read_external_io(edge_acquisition *acquisition, uint64_t now, edge_external_io_snapshot *snapshot) {
-    const bool connected = edge_external_io_read(NULL, snapshot);
+static void update_capability(edge_acquisition *acquisition, uint64_t now,
+                              edge_external_io_snapshot *snapshot, bool connected) {
     if (!connected) {
         *snapshot = acquisition->io_capability;
         for (size_t i = 0; i < snapshot->count; ++i) {
@@ -256,7 +298,6 @@ static bool read_external_io(edge_acquisition *acquisition, uint64_t now, edge_e
         if (acquisition->platform_count)
             edge_acq_ipc_capability(acquisition, snapshot);
     }
-    return connected;
 }
 
 static bool prepare_external_io(edge_acquisition_device *device, const edge_external_io_snapshot *snapshot, uint64_t now) {
@@ -320,20 +361,91 @@ static bool local_due(const edge_acquisition_device *device, uint64_t now) {
            io && io->count && !io->pending && now >= io->next_ms;
 }
 
-static void local_tick_shared(edge_acquisition *acquisition, uint64_t now) {
-    bool due = false;
+static void finish_operation(edge_acquisition *acquisition, edge_external_io_reply *reply) {
+    if (acquisition->local_job->writing) {
+        finish_output(acquisition, reply);
+        return;
+    }
+    const uint64_t now = edge_monotonic_ms();
+    update_capability(acquisition, now, &reply->snapshot, reply->success);
     for (size_t i = 0; i < acquisition->device_count; ++i) {
         edge_acquisition_device *device = &acquisition->devices[i];
-        if (local_due(device, now)) { due = true; break; }
+        if (local_due(device, now) && !prepare_external_io(device, &reply->snapshot, now))
+            edge_log_local_fault(device->platform_id, device->config->device_id.bytes, 0U,
+                                 EDGE_LOCAL_FAULT_WORKER_ENCODE, 3U);
     }
-    if (due || (acquisition->swap_state == EDGE_ACQ_RUNNING && now >= acquisition->io_next_read_ms && (acquisition->io_connected || now >= acquisition->io_reconnect_ms) && (acquisition->io_enabled || access("/etc/init.d/dtu-io", X_OK) == 0))) {
-        edge_external_io_snapshot snapshot = {0};
-        (void)read_external_io(acquisition, now, &snapshot);
-        for (size_t i = 0; i < acquisition->device_count; ++i) {
-            edge_acquisition_device *device = &acquisition->devices[i];
-            if (local_due(device, now) && !prepare_external_io(device, &snapshot, now)) {
-                edge_log_local_fault(device->platform_id, device->config->device_id.bytes, 0U, EDGE_LOCAL_FAULT_WORKER_ENCODE, 3U);
-            }
+}
+
+void edge_acq_local_exited(edge_acquisition *acquisition) {
+    edge_external_io_job *job = &acquisition->local_job->bus;
+    edge_external_io_reply reply;
+    if (job->pid && edge_external_io_collect(job, &reply))
+        finish_operation(acquisition, &reply);
+}
+
+void edge_acq_local_stop(edge_acquisition *acquisition) {
+    struct edge_acq_local_job *jobs = acquisition->local_job;
+    if (jobs->bus.pid) {
+        edge_external_io_cancel(&jobs->bus);
+        close_fd(&jobs->bus.fd);
+    }
+    while (jobs->head) {
+        edge_acq_output *output = jobs->head;
+        jobs->head = output->next;
+        if (output->point) free(output->result);
+        free(output);
+    }
+}
+
+static uint64_t next_operation(const edge_acquisition *acquisition) {
+    const struct edge_acq_local_job *jobs = acquisition->local_job;
+    if (jobs->bus.pid) return jobs->bus.deadline_ms;
+    if (jobs->head) return 0;
+    if (acquisition->swap_state != EDGE_ACQ_RUNNING) return UINT64_MAX;
+    uint64_t next = UINT64_MAX;
+    /* Discover advertised IO once before negotiation. Further status samples
+     * (including node-only channels) require at least one enabled platform. */
+    if (acquisition->io_enabled || (jobs->advertised && !acquisition->io_capability_seen)) {
+        next = acquisition->io_next_read_ms;
+        if (!acquisition->io_connected && next < acquisition->io_reconnect_ms)
+            next = acquisition->io_reconnect_ms;
+    }
+    for (size_t i = 0; i < acquisition->device_count; ++i) {
+        const edge_acquisition_device *device = &acquisition->devices[i];
+        if (local_due(device, next))
+            next = device->extio->next_ms;
+    }
+    return next;
+}
+
+uint64_t edge_acq_local_deadline(const edge_acquisition *acquisition) {
+    uint64_t next = next_operation(acquisition);
+    for (size_t i = 0; i < acquisition->device_count; ++i) {
+        const edge_acquisition_extio_state *io = acquisition->devices[i].extio;
+        if (!io) continue;
+        if (io->result && io->result_retry_ms < next) next = io->result_retry_ms;
+        if (io->pending && io->retry_ms < next) next = io->retry_ms;
+    }
+    for (size_t i = 0; i < acquisition->platform_count; ++i)
+        if (acquisition->node_io[i].pending && acquisition->node_io[i].retry_ms < next)
+            next = acquisition->node_io[i].retry_ms;
+    return next;
+}
+
+static void local_tick_shared(edge_acquisition *acquisition, uint64_t now) {
+    struct edge_acq_local_job *jobs = acquisition->local_job;
+    if (now >= next_operation(acquisition)) {
+        edge_acq_output *output = jobs->head;
+        if (jobs->bus.pid) {
+            edge_external_io_cancel(&jobs->bus);
+        } else {
+            jobs->writing = output != NULL;
+            const char *channel = !output ? NULL :
+                output->point ? output->point->channel : output->result->node_io_channel;
+            if ((output && !external_io_write_permitted(output)) ||
+                !edge_external_io_start(&jobs->bus, NULL, channel, output && output->expected,
+                                        external_io_write_permitted, output))
+                finish_operation(acquisition, &(edge_external_io_reply){0});
         }
     }
     for (size_t i = 0; i < acquisition->device_count; ++i) {
@@ -344,7 +456,9 @@ static void local_tick_shared(edge_acquisition *acquisition, uint64_t now) {
             edge_acq_ipc_io_result(acquisition, device->platform_id, extio->result);
             extio->result_retry_ms = now + 1000U;
         }
-        if (!device->external_io_enabled || !extio->pending || now < extio->retry_ms) continue;
+        /* Disabling IO only closes sampling admission. Retain the original
+         * encoded bytes and ID through drain until their actual commit. */
+        if (!extio->pending || now < extio->retry_ms) continue;
         edge_acq_ipc_io_record(acquisition, device->platform_id, extio->pending, extio->pending_size);
         extio->retry_ms = now + 1000U;
     }

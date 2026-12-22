@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 
-#include "edge_acquisition_internal.h"
+#include "edge_acquisition_events.h"
 #include "edge_acquisition_driver.h"
 #include "edge_acquisition_ipc.h"
 #include "edge_protocol.h"
@@ -227,36 +227,43 @@ static void serial_tick(edge_acquisition *acquisition, uint64_t now) {
             session->fd = edge_acq_open_serial(&session->settings);
             if (session->fd < 0) { serial_release(acquisition, session, 0, "cannot open serial port"); continue; }
         }
-        if (session->pending_size) {
-            const ssize_t count = write(session->fd, session->pending + session->pending_offset,
-                session->pending_size - session->pending_offset);
-            if (count > 0) {
-                edge_acq_serial_observe(acquisition, session->settings.channel, &session->settings, "TX",
-                    session->pending + session->pending_offset, (size_t)count);
-                session->pending_offset += (size_t)count;
-            } else if ((count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) ||
-                       now >= session->pending_deadline) {
-                serial_release(acquisition, session, session->pending_request,
-                    "serial write failed; some bytes may have been sent"); continue;
-            }
+        if (session->pending_size && now >= session->pending_deadline)
+            serial_release(acquisition, session, session->pending_request,
+                           "serial write timed out; some bytes may have been sent");
+    }
+}
+
+void edge_acq_serial_ready(edge_acquisition *acquisition, size_t index, short revents) {
+    edge_serial_session *session = &acquisition->serial_sessions[index];
+    if (revents & (POLLHUP | POLLERR | POLLNVAL)) {
+        serial_release(acquisition, session, 0, "serial device disconnected");
+        return;
+    }
+    if ((revents & POLLOUT) && session->pending_size) {
+        const ssize_t count = write(session->fd, session->pending + session->pending_offset,
+                                    session->pending_size - session->pending_offset);
+        if (count > 0) {
+            edge_acq_serial_observe(acquisition, session->settings.channel, &session->settings,
+                                    "TX", session->pending + session->pending_offset, (size_t)count);
+            session->pending_offset += (size_t)count;
             if (session->pending_offset == session->pending_size) {
                 session->pending_size = session->pending_offset = 0;
                 serial_emit(acquisition, session, session->pending_request, "sent", "", NULL, 0, "");
             }
+        } else if (!count || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+            serial_release(acquisition, session, session->pending_request,
+                           "serial write failed; some bytes may have been sent");
+            return;
         }
-        if (session->fd < 0) continue;
-        struct pollfd descriptor = {.fd = session->fd, .events = POLLIN};
-        if (poll(&descriptor, 1, 0) <= 0) continue;
-        if (descriptor.revents & (POLLHUP | POLLERR | POLLNVAL)) {
-            serial_release(acquisition, session, 0, "serial device disconnected"); continue;
-        }
-        if (descriptor.revents & POLLIN) {
-            uint8_t bytes[1024];
-            const ssize_t count = read(session->fd, bytes, sizeof(bytes));
-            if (count > 0) edge_acq_serial_observe(acquisition, session->settings.channel, &session->settings, "RX", bytes, (size_t)count);
-            else if (count < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)
-                serial_release(acquisition, session, 0, "serial read failed");
-        }
+    }
+    if (revents & POLLIN) {
+        uint8_t bytes[1024];
+        const ssize_t count = read(session->fd, bytes, sizeof(bytes));
+        if (count > 0)
+            edge_acq_serial_observe(acquisition, session->settings.channel, &session->settings,
+                                    "RX", bytes, (size_t)count);
+        else if (!count || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK))
+            serial_release(acquisition, session, 0, "serial read failed");
     }
 }
 

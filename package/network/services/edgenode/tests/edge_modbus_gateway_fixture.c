@@ -1,6 +1,9 @@
 #define _GNU_SOURCE
 #include "edge_modbus_gateway.h"
 #include "edge_derived.h"
+#include "edge_network.h"
+#include <libubus.h>
+#include <uci.h>
 #include <ev.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -12,6 +15,25 @@
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+
+/* Keep the real libubus handshake, subscription, request and event parsers.
+ * Only the paths point to the test's private socket and UCI directory. */
+int __real_ubus_connect_ctx(struct ubus_context *, const char *);
+int __wrap_ubus_connect_ctx(struct ubus_context *bus, const char *path) {
+    if (path)
+        abort();
+    return __real_ubus_connect_ctx(bus, "watch.sock");
+}
+
+struct uci_context *__real_uci_alloc_context(void);
+struct uci_context *__wrap_uci_alloc_context(void) {
+    struct uci_context *uci = __real_uci_alloc_context();
+    char path[1024];
+    if (!uci || !getcwd(path, sizeof(path)) || uci_set_confdir(uci, path) != UCI_OK ||
+        uci_set_conf2dir(uci, NULL) != UCI_OK)
+        abort();
+    return uci;
+}
 
 static int injected_accept_error;
 static int reserved_fds[64];
@@ -72,8 +94,52 @@ typedef struct {
     ev_io control;
     write_fixture *writer;
     edge_modbus_gateway *gateway;
+    edge_network_watch *watch;
+    unsigned inventories;
     uint16_t port;
 } recovery_fixture;
+
+static void resolved(void *context, const edge_network_binding *binding) {
+    recovery_fixture *fixture = context;
+    if (!binding)
+        return;
+    char device[33], error[257];
+    const bool usable = edge_network_gateway_resolve("testlan", binding, device, error, sizeof(error));
+    edge_modbus_gateway_close(fixture->writer->server);
+    fixture->writer->server = NULL;
+    if (usable) {
+        fixture->writer->server = edge_modbus_gateway_listen(
+            EV_DEFAULT, fixture->gateway, device, fixture->port);
+        if (!fixture->writer->server)
+            abort();
+    }
+    printf("%s %u\n", usable ? "BOUND" : "INVALID", fixture->inventories);
+    fflush(stdout);
+}
+
+static void logical_changed(void *context, bool available) {
+    recovery_fixture *fixture = context;
+    if (available) {
+        if (!edge_network_watch_resolve(fixture->watch, "testlan", resolved, fixture))
+            abort();
+        return;
+    }
+    edge_modbus_gateway_close(fixture->writer->server);
+    fixture->writer->server = NULL;
+    puts("LOST");
+    fflush(stdout);
+}
+
+static void inventory_changed(void *context) {
+    recovery_fixture *fixture = context;
+    ++fixture->inventories;
+}
+
+static void uplink_recovered(void *context) {
+    (void)context;
+    puts("UPLINK");
+    fflush(stdout);
+}
 
 static void recovery_control(struct ev_loop *loop, ev_io *watcher, int events) {
     (void)events;
@@ -84,6 +150,13 @@ static void recovery_control(struct ev_loop *loop, ev_io *watcher, int events) {
         return;
     }
     switch (command) {
+    case 'H':
+        puts("ALIVE");
+        break;
+    case 'Q':
+        puts("STOP");
+        ev_break(loop, EVBREAK_ALL);
+        break;
     case 'R':
         release_fds();
         printf("RELEASED %u\n", accept_failures);
@@ -146,6 +219,7 @@ int main(int argc, char **argv) {
         return 2;
     const char *mode = argc == 3 ? argv[2] : "normal";
     const bool recovering = !strncmp(mode, "recover-", 8);
+    const bool watching = !strcmp(mode, "watch");
     const bool duplicate = !strcmp(mode, "duplicate");
     const bool writable = recovering || duplicate || !strcmp(mode, "writable");
     iot_edge_v1_ConfigItem items[11] = {0};
@@ -253,9 +327,9 @@ int main(int argc, char **argv) {
         if (edge_modbus_gateway_reorder(gateway, sorted ? "network.map" : "missing/map", platform, &order) != sorted)
             return 6;
     }
-    edge_modbus_gateway_server *server =
+    edge_modbus_gateway_server *server = watching ? NULL :
         edge_modbus_gateway_listen(EV_DEFAULT, gateway, "lo", (uint16_t)strtoul(argv[1], NULL, 10));
-    if (!server) {
+    if (!watching && !server) {
         edge_modbus_gateway_free(gateway);
         return 4;
     }
@@ -273,11 +347,17 @@ int main(int argc, char **argv) {
     }
     recovery_fixture recovery = {.writer = &writer, .gateway = gateway,
         .port = (uint16_t)strtoul(argv[1], NULL, 10)};
-    if (recovering) {
+    if (recovering || watching) {
         ev_io_init(&recovery.control, recovery_control, STDIN_FILENO, EV_READ);
         recovery.control.data = &recovery;
         ev_io_start(EV_DEFAULT, &recovery.control);
-        if (!strcmp(mode, "recover-emfile")) {
+        if (watching) {
+            bool available;
+            recovery.watch = edge_network_watch_open(EV_DEFAULT, logical_changed, inventory_changed,
+                                                       uplink_recovered, &recovery, &available);
+            if (!recovery.watch || available)
+                abort();
+        } else if (!strcmp(mode, "recover-emfile")) {
             if (!exhaust_fds())
                 return 11;
         } else if (!strcmp(mode, "recover-enfile")) {
@@ -293,8 +373,9 @@ int main(int argc, char **argv) {
     puts("READY");
     fflush(stdout);
     ev_run(EV_DEFAULT, 0);
-    if (recovering)
+    if (recovering || watching)
         ev_io_stop(EV_DEFAULT, &recovery.control);
+    edge_network_watch_close(recovery.watch);
     release_fds();
     if (writer.journal) {
         ev_timer_stop(EV_DEFAULT, &writer.completion);

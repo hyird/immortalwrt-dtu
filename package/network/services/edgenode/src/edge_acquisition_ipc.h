@@ -1,6 +1,7 @@
 #pragma once
 
 #include "edge_acquisition_device.h"
+#include "log.h"
 
 #define EDGE_ACQUISITION_DRAIN_EVENTS 64U
 
@@ -8,6 +9,9 @@ struct edge_acq_ipc *edge_acq_ipc_create(void);
 void edge_acq_ipc_bind_worker(edge_acquisition *acquisition);
 /* Invalid controls end the worker; invalid events consume a drain slot only. */
 bool edge_acq_ipc_control(edge_acquisition *acquisition, bool *stop);
+bool edge_acq_ipc_controls(edge_acquisition *acquisition, bool *stop, unsigned limit);
+bool edge_acq_ipc_pending(edge_acquisition *acquisition);
+bool edge_acq_ipc_flush(edge_acquisition *acquisition);
 bool edge_acq_ipc_drain_events(edge_acquisition *acquisition);
 void edge_acq_ipc_stop(edge_acquisition *acquisition);
 bool edge_acq_ipc_quiesce(edge_acquisition *acquisition, bool quiesce);
@@ -22,7 +26,7 @@ iot_edge_v1_SerialDebugEvent *edge_acq_ipc_serial_buffer(edge_acquisition *acqui
 bool edge_acq_ipc_send_serial(edge_acquisition *acquisition, const uint8_t platform_id[16]);
 bool edge_acq_ipc_dtu(edge_acquisition *acquisition, const uint8_t platform_id[16],
                       const iot_edge_v1_DtuStatus *status);
-bool edge_acq_ipc_sl651(edge_acquisition_device *device,
+edge_local_report_result edge_acq_ipc_sl651(edge_acquisition_device *device,
                         const iot_edge_v1_TelemetryRecord *record, uint64_t token, uint32_t part);
 void edge_acq_ipc_capability(edge_acquisition *acquisition, const edge_external_io_snapshot *snapshot);
 void edge_acq_ipc_io_result(edge_acquisition *acquisition, const uint8_t platform_id[16],

@@ -199,6 +199,39 @@ class RelayTest(unittest.TestCase):
         clients[0].sendall(b'still-live')
         self.assertEqual(receive(north, 10), b'still-live')
 
+    def multi_address(self, stalled=False):
+        south_listener = self.track(listener())
+        refused = self.track(socket.socket())
+        refused.bind(('127.0.0.1', 0))
+        self.child = subprocess.Popen(
+            [FIXTURE, str(self.north_listener.getsockname()[1]), str(south_listener.getsockname()[1]),
+             'client', 'stalled' if stalled else 'both', str(refused.getsockname()[1])],
+            stdin=subprocess.PIPE if stalled else None, stdout=subprocess.PIPE if stalled else None)
+        if stalled:
+            self.addCleanup(self.child.stdout.close)
+            with self.child.stdin as actions:
+                actions.write(b'!+')  # Stop the first north resolver; let the replacement finish.
+            self.assertTrue(select.select([self.child.stdout], [], [], 5)[0])
+            resolver = int(self.child.stdout.readline())
+            self.assertNotEqual(resolver, self.child.pid)
+        south = self.track(south_listener.accept()[0])
+        payload = bytes(range(256)) * 16
+        south.sendall(payload)
+        if stalled:
+            self.assertTrue(os.path.exists(f'/proc/{resolver}'), 'south waited for north DNS')
+        north = self.track(self.north_listener.accept()[0])
+        self.assertEqual(receive(north, 4 + len(payload)), b'\0REG' + payload)
+        north.sendall(b'command')
+        self.assertEqual(receive(south, 7), b'command')
+        if stalled:
+            self.assertFalse(os.path.exists(f'/proc/{resolver}'), 'timed-out resolver was not reaped')
+
+    def test_both_clients_advance_after_async_refusal(self):
+        self.multi_address()
+
+    def test_stalled_dns_preserves_buffer_and_registration(self):
+        self.multi_address(stalled=True)
+
     def test_tcp_client(self):
         south_listener = self.track(listener())
         north = self.start(south_listener.getsockname()[1], 'client')

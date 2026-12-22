@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -16,6 +17,7 @@
 
 #include "edge_app_internal.h"
 #include "edge_firmware.h"
+#include "edge_firmware_internal.h"
 #include "edge_network.h"
 #include "edge_process.h"
 #include "edge_util.h"
@@ -24,7 +26,6 @@
 
 ssize_t __real_getrandom(void *output, size_t size, unsigned flags);
 ssize_t __real_write(int fd, const void *data, size_t size);
-int __real_clock_gettime(clockid_t clock, struct timespec *value);
 void __real_edge_process_close_inherited_fds(int keep_fd);
 edge_vpn_result __real_edge_vpn_apply(edge_vpn_session *session,
                                       const iot_edge_v1_VpnConfigRequest *request,
@@ -63,18 +64,18 @@ ssize_t __wrap_write(int fd, const void *data, size_t size) {
     return __real_write(fd, data, size);
 }
 
-static time_t elapsed_seconds;
-int __wrap_clock_gettime(clockid_t clock, struct timespec *value) {
-    int result = __real_clock_gettime(clock, value);
-    if (result == 0 && clock == CLOCK_MONOTONIC)
-        value->tv_sec += elapsed_seconds;
-    return result;
-}
-
 static bool delay_cleanup, require_cleanup;
-static bool network_pending, firmware_pending;
-bool edge_network_pending(void) { return network_pending; }
-bool edge_firmware_active(void) { return firmware_pending; }
+static int cleanup_gate[2];
+static bool network_checked, firmware_pending, firmware_checked;
+bool edge_network_pending(void) {
+    network_checked = true;
+    return access(EDGE_NETWORK_PENDING_PATH, F_OK) == 0;
+}
+bool edge_firmware_active(void) {
+    if (firmware_pending)
+        firmware_checked = true;
+    return firmware_pending;
+}
 bool edge_firmware_lock_active(void) { return firmware_pending; }
 bool __wrap_edge_vpn_recover_resources(void) {
     const char *path = delay_cleanup ? "cleanup-finished" :
@@ -87,9 +88,9 @@ bool __wrap_edge_vpn_recover_resources(void) {
     return true;
 }
 void __wrap_edge_process_close_inherited_fds(int keep_fd) {
-    __real_edge_process_close_inherited_fds(keep_fd);
     if (delay_cleanup)
-        usleep(400000U); /* Old cleanup has not acquired the mutation lock yet. */
+        assert(edge_process_wait_readable(cleanup_gate[0], edge_monotonic_ms() + 2000U) == 1);
+    __real_edge_process_close_inherited_fds(keep_fd);
 }
 bool __wrap_edge_vpn_collect_capability(edge_vpn_session *session,
                                         iot_edge_v1_VpnCapabilities *capability) {
@@ -113,7 +114,7 @@ edge_vpn_result __wrap_edge_vpn_apply(edge_vpn_session *session,
         return __real_edge_vpn_apply(session, request, error, capacity);
     const bool blocked = request->config_version == 2;
     const char *command = blocked ?
-        "echo started > blocked; sleep 1; touch escaped" : ": > applying; sleep .25";
+        "echo started > blocked; sleep 2; touch escaped" : ": > applying; sleep .25";
     const char *const argv[] = {"sh", "-c", command, NULL};
     if (edge_vpn_run_command(argv, -1, -1, 10000U) != 0)
         return EDGE_VPN_FAILED;
@@ -146,31 +147,34 @@ void edge_ws_vpn_capability_ready(edge_session *session) {
     assert(session->reporting.vpn_capability.supports_vpn);
 }
 static void business_tick(struct ev_loop *loop, ev_timer *timer, int events) {
-    (void)loop; (void)events;
-    edge_app *app = timer->data;
+    (void)loop; (void)timer; (void)events;
     ++ticks;
-    /* A marker from the running command proves the worker has already forked
-     * its session snapshot. Don't reach into worker state to force a timeout. */
-    if (!elapsed_seconds && access("blocked", F_OK) == 0) {
+}
+static void marker_event(struct ev_loop *loop, ev_io *watcher, int events) {
+    (void)loop; (void)events;
+    edge_app *app = watcher->data;
+    char buffer[1024];
+    assert(read(watcher->fd, buffer, sizeof(buffer)) > 0);
+    if (ack_during_job && access("applying", F_OK) == 0) {
         assert(edge_ws_vpn_mutating(app));
-        elapsed_seconds = 60;
-    }
-    if (access("applying", F_OK) != 0)
-        return;
-    assert(edge_ws_vpn_mutating(app));
-    if (ack_during_job) {
         edge_vpn_ack(&app->sessions[0].vpn, 1);
         ack_during_job = false;
     }
 }
-static void run_until(struct ev_loop *loop, bool (*done)(void)) {
-    const double deadline = ev_time() + 8;
-    while (!done() && ev_time() < deadline) {
-        ev_run(loop, EVRUN_NOWAIT);
-        usleep(1000);
-    }
-    assert(done());
+static void expired(struct ev_loop *loop, ev_timer *timer, int events) {
+    (void)loop; (void)timer; (void)events;
+    assert(!"VPN job did not finish before the test deadline");
 }
+static void run_until(struct ev_loop *loop, bool (*done)(void)) {
+    ev_timer deadline;
+    ev_timer_init(&deadline, expired, 8., 0.);
+    ev_timer_start(loop, &deadline);
+    while (!done())
+        ev_run(loop, EVRUN_ONCE);
+    ev_timer_stop(loop, &deadline);
+}
+static bool checked_network(void) { return network_checked; }
+static bool checked_firmware(void) { return firmware_checked; }
 static bool first_done(void) { return completed[0] >= 1; }
 static bool timeout_done(void) { return timed_out == 1; }
 static bool blocked_started(void) { return access("blocked", F_OK) == 0; }
@@ -217,8 +221,11 @@ static void test_key_publication(void) {
         (void)edge_vpn_load_key("interrupted/private.key", key);
         _exit(1);
     }
+    const int child_fd = edge_process_pidfd_open(child);
+    assert(child_fd >= 0 && edge_process_wait_readable(child_fd, edge_monotonic_ms() + 1000U) == 1);
+    close(child_fd);
     int status;
-    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 75);
+    assert(waitpid(child, &status, WNOHANG) == child && WIFEXITED(status) && WEXITSTATUS(status) == 75);
     assert(access("interrupted/private.key", F_OK) != 0);
     assert(edge_vpn_load_key("interrupted/private.key", key));
     assert((key[0] & 7U) == 0 && (key[31] & 192U) == 64U);
@@ -274,6 +281,12 @@ int main(void) {
     iot_edge_v1_TcpTraffic sample;
     assert(edge_vpn_sample(vpn, edge_monotonic_ms(), &sample) && sample.sample_id == 1);
     ack_during_job = true;
+    const int markers = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+    assert(markers >= 0 && inotify_add_watch(markers, ".", IN_CLOSE_WRITE) >= 0);
+    ev_io marker;
+    ev_io_init(&marker, marker_event, markers, EV_READ);
+    marker.data = app;
+    ev_io_start(app->loop, &marker);
     ev_timer business;
     ev_timer_init(&business, business_tick, 0, .01);
     business.data = app;
@@ -281,23 +294,20 @@ int main(void) {
     iot_edge_v1_VpnConfigRequest a = request(1);
     assert(edge_ws_vpn_submit(&app->sessions[0], &a));
     assert(!edge_ws_vpn_submit(&app->sessions[0], &a));
-    network_pending = true;
-    double queued_until = ev_time() + .2;
-    while (ev_time() < queued_until) {
-        ev_run(app->loop, EVRUN_NOWAIT);
-        usleep(1000);
-    }
+    const int pending = open(EDGE_NETWORK_PENDING_PATH, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    assert(pending >= 0 && close(pending) == 0);
+    run_until(app->loop, checked_network);
     assert(!completed[0] && !edge_ws_vpn_mutating(app));
-    network_pending = false;
+    const int lock = open(FIRMWARE_LOCK, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    assert(lock >= 0);
     firmware_pending = true;
-    queued_until = ev_time() + .2;
-    while (ev_time() < queued_until) {
-        ev_run(app->loop, EVRUN_NOWAIT);
-        usleep(1000);
-    }
+    assert(unlink(EDGE_NETWORK_PENDING_PATH) == 0);
+    run_until(app->loop, checked_firmware);
     assert(!completed[0] && !edge_ws_vpn_mutating(app));
     firmware_pending = false;
+    assert(close(lock) == 0);
     run_until(app->loop, first_done);
+    assert(unlink(FIRMWARE_LOCK) == 0);
     assert(ticks >= 10 && !ack_during_job);
     assert(vpn->traffic.ack_upload == 100 && vpn->traffic.ack_download == 200);
     assert(edge_vpn_sample(vpn, edge_monotonic_ms(), &sample));
@@ -329,12 +339,18 @@ int main(void) {
     assert(edge_ws_vpn_submit(&app->sessions[1], &b));
     run_until(app->loop, reconnected_done);
     assert(app->sessions[1].vpn.applied_version == 5 && completed[1] == 3);
+    assert(pipe2(cleanup_gate, O_NONBLOCK | O_CLOEXEC) == 0);
     delay_cleanup = true;
     edge_ws_vpn_stop(app);
     delay_cleanup = false;
     require_cleanup = true;
     b = request(6);
     assert(edge_ws_vpn_submit(&app->sessions[1], &b));
+    ev_run(app->loop, EVRUN_NOWAIT);
+    assert(edge_ws_vpn_mutating(app));
+    assert(write(cleanup_gate[1], "x", 1) == 1);
+    close(cleanup_gate[0]);
+    close(cleanup_gate[1]);
     run_until(app->loop, generation_done);
     assert(access("too-early", F_OK) != 0 && access("cleanup-finished", F_OK) == 0);
     ev_timer_stop(app->loop, &business);
@@ -346,10 +362,9 @@ int main(void) {
     assert(edge_ws_vpn_submit(&app->sessions[0], &a));
     run_until(app->loop, blocked_started);
     edge_ws_vpn_stop(app);
-    double deadline = ev_time() + 3;
-    while (ev_run(app->loop, EVRUN_NOWAIT) && ev_time() < deadline)
-        usleep(1000);
-    assert(!ev_run(app->loop, EVRUN_NOWAIT));
+    ev_io_stop(app->loop, &marker);
+    close(markers);
+    ev_run(app->loop, 0);
     assert(completed[0] == 2 && completed[1] == 4 && access("escaped", F_OK) != 0);
     ev_loop_destroy(app->loop);
     free(app);

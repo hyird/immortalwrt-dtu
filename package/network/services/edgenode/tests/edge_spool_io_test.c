@@ -1,5 +1,9 @@
 #include "edge_protocol.h"
 #include "edge_spool.h"
+#include "edge_util.h"
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -16,6 +20,49 @@ static void require(bool ok, const char *reason) {
 enum failure { NONE, OPEN_FILE, READ_FILE, FILE_BUFFER, DECODE_FIELD, CACHE_ENTRY };
 static enum failure fault;
 static size_t wire_size;
+
+static struct {
+    edge_spool *active;
+    size_t goal, reads;
+    char cold[232];
+    bool scheduled;
+} pressure;
+
+static size_t remaining(void) {
+    return pressure.active[0].outbox.count + pressure.active[1].outbox.count +
+        (access(pressure.cold, F_OK) == 0);
+}
+
+int __real_statvfs(const char *path, struct statvfs *usage);
+int __wrap_statvfs(const char *path, struct statvfs *usage) {
+    if (!pressure.active || strcmp(path, EDGE_SPOOL_ROOT)) return __real_statvfs(path, usage);
+    /* Each small file consumes a block. Leave exactly the required reserve
+     * once the target number of live records remains. */
+    *usage = (struct statvfs){.f_blocks = 1000, .f_frsize = 4096,
+                              .f_bavail = 150U + pressure.goal - remaining()};
+    return 0;
+}
+
+struct dirent *__real_readdir(DIR *dir);
+struct dirent *__wrap_readdir(DIR *dir) {
+    if (pressure.active) ++pressure.reads;
+    return __real_readdir(dir);
+}
+
+static void schedule(void *context) {
+    *(bool *)context = true;
+}
+
+static void drain_steps(edge_spool *owner) {
+    for (unsigned step = 0U; pressure.scheduled && step < 64U; ++step) {
+        const size_t before = remaining(), reads = pressure.reads;
+        pressure.scheduled = false;
+        edge_spool_maintenance_step(owner);
+        require(before - remaining() <= 8U, "an eviction turn monopolized the loop");
+        require(pressure.reads - reads <= 32U, "a directory scan monopolized the loop");
+    }
+    require(!pressure.scheduled, "maintenance spun without reclaimable space");
+}
 
 int __real_open(const char *path, int flags, ...);
 int __wrap_open(const char *path, int flags, ...) {
@@ -57,7 +104,7 @@ void *__wrap_malloc(size_t size) {
 
 void *__real_realloc(void *ptr, size_t size);
 void *__wrap_realloc(void *ptr, size_t size) {
-    if (fault == DECODE_FIELD) {
+    if (fault == DECODE_FIELD && size >= sizeof(iot_edge_v1_TelemetryValue)) {
         fault = NONE;
         /* Exercise nanopb's error reporting without relying on errno. */
         return NULL;
@@ -99,6 +146,113 @@ static size_t record_wire(const uint8_t platform[16], const uint8_t id[16],
     require(edge_protocol_encode(&envelope, wire, EDGENODE_MAX_WS_MESSAGE, &size, &error), "encode record");
     return size;
 }
+
+#ifdef __linux__
+static void seed(edge_spool *spool, uint8_t index, bool priority, char *path) {
+    uint8_t wire[EDGENODE_MAX_WS_MESSAGE], id[16] = {index};
+    const size_t size = record_wire(spool->platform_id, id, priority
+        ? iot_edge_v1_Protocol_PROTOCOL_EXTERNAL_IO : iot_edge_v1_Protocol_PROTOCOL_MODBUS, index, wire);
+    require(edge_spool_outbox_put_priority(spool, id, wire, size, priority) == EDGE_SPOOL_INSERTED,
+            "seed pressure record");
+    char hex[33];
+    edge_bytes_to_hex(id, sizeof(id), hex, sizeof(hex));
+    snprintf(path, 232U, "%s/outbox/%s.pb", spool->directory, hex);
+    struct timespec times[2] = {{.tv_sec = index}, {.tv_sec = index}};
+    require(utimensat(AT_FDCWD, path, times, 0) == 0, "set deterministic outbox age");
+}
+
+static void check_pressure(void) {
+    /* Never expose another test's spool to synthetic global pressure. */
+    char tmp[] = "pressure.XXXXXX";
+    int cwd = open(".", O_DIRECTORY | O_RDONLY);
+    require(cwd >= 0 && mkdtemp(tmp) && !chdir(tmp), "isolate pressure test");
+    edge_spool spools[3];
+    for (unsigned i = 0; i < 3U; ++i) {
+        const uint8_t platform[16] = {(uint8_t)(i + 1U)};
+        require(edge_spool_init(&spools[i], platform, 65536U), "init pressure platform");
+    }
+    char path[232], protected_path[232], directory[192];
+    seed(&spools[0], 1U, true, path);
+    seed(&spools[2], 2U, true, protected_path);
+    seed(&spools[2], 3U, false, pressure.cold);
+    snprintf(directory, sizeof(directory), "%s", spools[2].directory);
+    edge_spool_free(&spools[2]);
+    for (unsigned i = 4; i < 140; ++i)
+        seed(&spools[i % 2U], (uint8_t)i, false, path);
+
+    pressure.active = spools;
+    pressure.goal = 75U;
+    edge_spool_set_maintenance(&spools[0], schedule, &pressure.scheduled);
+    uint8_t extra[16] = {200}, data[] = {0};
+    require(!edge_spool_outbox_put(&spools[1], extra, data, sizeof(data)) &&
+            !edge_spool_maintain(&spools[0]) && pressure.scheduled && !pressure.reads,
+            "ordinary write/heartbeat must defer global maintenance");
+    /* Classification of an inactive platform must not guess priorities or
+     * run past a temporarily unreadable candidate. */
+    fault = DECODE_FIELD;
+    drain_steps(&spools[0]);
+    require(fault == NONE && remaining() == 138U && !access(protected_path, F_OK),
+            "transient cold classification lost or skipped a candidate");
+    require(!edge_spool_outbox_put(&spools[1], extra, data, sizeof(data)) && pressure.scheduled,
+            "new admission did not resume paused maintenance");
+    drain_steps(&spools[0]);
+    require(remaining() == 74U && access(pressure.cold, F_OK) != 0,
+            "reserve did not account for the pending write and oldest cold message");
+    require(pressure.reads < 200U, "repeated full scans under tmpfs pressure");
+    require(!access(protected_path, F_OK) && edge_memory_outbox_first(&spools[0].outbox)->priority,
+            "pressure evicted an external IO record");
+    for (unsigned i = 4; i < 140; ++i) {
+        uint8_t id[16] = {(uint8_t)i};
+        require((edge_memory_outbox_find(&spools[i % 2U].outbox, id) != NULL) == (i >= 67U),
+                "global eviction did not preserve youngest telemetry across platforms");
+    }
+    /* Replace the next candidate after indexing. Its new protected wire must
+     * survive even though it has the same ID and length as the old file. */
+    const uint8_t replaced[16] = {67U};
+    require(edge_spool_outbox_ack(&spools[1], replaced), "ack pending eviction candidate");
+    pressure.goal = 76U;
+    seed(&spools[1], 67U, true, path);
+    pressure.goal = 2U;
+    size_t previous = pressure.reads;
+    require(!edge_spool_maintain(&spools[0]), "second low-space trigger");
+    drain_steps(&spools[0]);
+    require(remaining() == 2U && !access(path, F_OK) && !access(protected_path, F_OK) &&
+            pressure.reads == previous, "stale index deleted a replacement or rescanned the backlog");
+    pressure.goal = 0;
+    require(!edge_spool_maintain(&spools[0]), "protected-only pressure");
+    drain_steps(&spools[0]);
+    require(remaining() == 2U, "protected-only spool was evicted");
+    pressure.active = NULL;
+    const uint8_t first[16] = {1};
+    require(edge_spool_outbox_ack(&spools[0], first) && edge_spool_outbox_ack(&spools[1], replaced) &&
+            !unlink(protected_path), "remove pressure records");
+    /* A reduced platform limit can also require many evictions. The rejected
+     * admission must not consume its ID while room is being made. */
+    for (unsigned i = 1U; i <= 20U; ++i) seed(&spools[0], (uint8_t)i, false, path);
+    spools[0].outbox.maximum_bytes = 1U;
+    require(!edge_spool_outbox_put(&spools[0], extra, data, sizeof(data)) &&
+            pressure.scheduled && spools[0].outbox.count >= 12U,
+            "local limit evicted the entire backlog inline");
+    for (unsigned i = 0; pressure.scheduled && i < 5U; ++i) {
+        const size_t before = spools[0].outbox.count;
+        pressure.scheduled = false;
+        edge_spool_maintenance_step(&spools[0]);
+        require(before - spools[0].outbox.count <= 8U, "unbounded platform cleanup");
+    }
+    require(!pressure.scheduled && !spools[0].outbox.count &&
+            edge_spool_outbox_put(&spools[0], extra, data, sizeof(data)) &&
+            edge_spool_outbox_ack(&spools[0], extra), "local admission did not recover");
+    for (unsigned i = 0; i < 3U; ++i) {
+        const char *platform = i == 2U ? directory : spools[i].directory;
+        snprintf(path, sizeof(path), "%s/outbox", platform);
+        require(!rmdir(path) && !rmdir(platform), "remove pressure platform");
+        edge_spool_free(&spools[i]);
+    }
+    require(!rmdir(EDGE_SPOOL_ROOT) && !fchdir(cwd) && !close(cwd) && !rmdir(tmp),
+            "remove pressure fixture");
+}
+#endif
+
 int main(void) {
     uint8_t platform[16] = {0}, one[16] = {1}, two[16] = {2}, regular[16] = {3}, other[16] = {4};
     unsigned pid = (unsigned)getpid(); memcpy(platform, &pid, sizeof(pid));
@@ -147,5 +301,8 @@ int main(void) {
     edge_spool_free(&spool);
     snprintf(outbox, sizeof(outbox), "%s/outbox", directory);
     require(rmdir(outbox) == 0 && rmdir(directory) == 0, "clean test spool");
+#ifdef __linux__
+    check_pressure();
+#endif
     return 0;
 }

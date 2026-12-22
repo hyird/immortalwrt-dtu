@@ -14,10 +14,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <time.h>
-#include <signal.h>
-#include <sys/prctl.h>
-#include <sys/wait.h>
 #include <uci.h>
 #include <unistd.h>
 
@@ -26,38 +22,7 @@
  * supervisor can cancel a stalled job and every in-flight helper together. */
 int edge_vpn_run_command(const char *const argv[], int input, int output,
                          unsigned timeout_ms) {
-    if (getpgrp() != getpid())
-        return -1;
-    const pid_t parent = getpid();
-    const pid_t child = fork();
-    if (child < 0)
-        return -1;
-    if (child == 0) {
-        (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
-        if (getppid() != parent)
-            _exit(126);
-        if ((input >= 0 && dup2(input, STDIN_FILENO) < 0) ||
-            (output >= 0 && dup2(output, STDOUT_FILENO) < 0))
-            _exit(126);
-        edge_process_close_inherited_fds(-1);
-        execvp(argv[0], (char *const *)argv);
-        _exit(127);
-    }
-    const uint64_t deadline = edge_monotonic_ms() + timeout_ms;
-    for (;;) {
-        int status = 0;
-        const pid_t waited = waitpid(child, &status, WNOHANG);
-        if (waited == child)
-            return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-        if (waited < 0 && errno != EINTR)
-            return -1;
-        if (edge_monotonic_ms() >= deadline) {
-            (void)kill(-getpid(), SIGKILL);
-            _exit(124);
-        }
-        struct timespec pause = {.tv_nsec = 10000000L};
-        (void)nanosleep(&pause, NULL);
-    }
+    return edge_process_run_in_group(argv, input, output, false, timeout_ms);
 }
 
 
@@ -72,7 +37,7 @@ static bool run_with_io(const char *const argv[], const char *input,
     int reader = -1;
     if (input) {
         int pipe_fds[2];
-        if (pipe2(pipe_fds, O_CLOEXEC) != 0)
+        if (pipe2(pipe_fds, O_CLOEXEC | O_NONBLOCK) != 0)
             return false;
         const bool written = edge_write_all(pipe_fds[1], input, strlen(input));
         close(pipe_fds[1]);
@@ -83,7 +48,7 @@ static bool run_with_io(const char *const argv[], const char *input,
         reader = pipe_fds[0];
     }
     int result[2] = {-1, -1};
-    bool success = !output || pipe2(result, O_CLOEXEC) == 0;
+    bool success = !output || pipe2(result, O_CLOEXEC | O_NONBLOCK) == 0;
     if (success)
         success = edge_vpn_run_command(argv, reader, result[1], VPN_COMMAND_TIMEOUT_MS) == 0;
     if (reader >= 0)

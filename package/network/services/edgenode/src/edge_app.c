@@ -2,7 +2,6 @@
 #include "edge_network.h"
 #include "edge_process.h"
 #include "edge_status.h"
-#include "edge_terminal.h"
 #include "edge_util.h"
 #include "edge_version.h"
 #include "edge_ws_reports.h"
@@ -30,8 +29,6 @@ static void status_timer(struct ev_loop *loop, struct ev_timer *timer, int event
     (void)loop;
     (void)events;
     edge_app *app = timer->data;
-    edge_ws_vpn_start(app);
-    edge_terminal_reap();
     edge_status_platform platforms[EDGE_MAX_PLATFORMS];
     for (size_t index = 0U; index < app->config.platform_count; ++index) {
         const edge_session *session = &app->sessions[index];
@@ -94,8 +91,8 @@ edge_app *edge_app_create(struct ev_loop *loop, const edge_app_config *config) {
     }
     edge_gateway_migrate(app);
     app->network_watch = edge_network_watch_open(loop, edge_gateway_network_changed,
-        edge_ws_network_inventory_changed, uplink_recovered, app, &app->gateway.network_available);
-    if (!app->gateway.error[0])
+        edge_ws_network_changed, uplink_recovered, app, &app->gateway.network_available);
+    if (!app->network_watch && !app->gateway.error[0])
         edge_gateway_network_changed(app, app->gateway.network_available);
     if (app->gateway.error[0])
         syslog(LOG_ERR, "Modbus gateway stopped: %s", app->gateway.error);
@@ -118,7 +115,7 @@ void edge_app_start(edge_app *app) {
     } else {
         syslog(LOG_WARNING, "TCP traffic accounting unavailable");
     }
-    ev_timer_start(app->loop, &app->acquisition_timer);
+    edge_ws_network_start(app);
     ev_timer_set(&app->status_timer, 0.1, 2.0);
     ev_timer_start(app->loop, &app->status_timer);
     edge_app_sync_acquisition_io(app);
@@ -135,13 +132,13 @@ void edge_app_destroy(edge_app *app) {
     edge_network_watch_close(app->network_watch);
     app->network_watch = NULL;
     ev_timer_stop(app->loop, &app->capabilities.timer);
+    ev_io_stop(app->loop, &app->traffic_query);
+    ev_timer_stop(app->loop, &app->traffic_timeout);
     edge_traffic_close(&app->traffic);
-    ev_timer_stop(app->loop, &app->acquisition_timer);
     ev_timer_stop(app->loop, &app->status_timer);
     edge_status_remove();
-    ev_io_stop(app->loop, &app->acquisition_io);
     edge_gateway_close(&app->gateway);
-    edge_acquisition_destroy(app->acquisition);
+    edge_app_acquisition_close(app);
     for (size_t i = 0; i < app->config.platform_count; ++i)
         edge_ws_stop(&app->sessions[i]);
     close_platforms(app);

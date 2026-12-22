@@ -1,5 +1,6 @@
 #include "edge_protocol.h"
 
+#include <errno.h>
 #include <string.h>
 
 #include "pb_decode.h"
@@ -210,4 +211,18 @@ bool edge_protocol_decode(const uint8_t *input, size_t input_size,
         return false;
     }
     return true;
+}
+
+edge_outbox_decode_result edge_protocol_decode_outbox(const uint8_t *wire, size_t size,
+    iot_edge_v1_Envelope *envelope, const char **error) {
+    const char *reason = NULL;
+    errno = 0;
+    const bool decoded = edge_protocol_decode(wire, size, envelope, &reason);
+    if (error) *error = reason;
+    if (decoded)
+        return EDGE_OUTBOX_DECODE_OK;
+    /* Nanopb 0.4.9.1 also reports failed pointer allocations via the stream,
+     * including on allocators that do not set errno. */
+    return errno == ENOMEM || (reason && strcmp(reason, "realloc failed") == 0)
+        ? EDGE_OUTBOX_DECODE_RETRY : EDGE_OUTBOX_DECODE_INVALID;
 }

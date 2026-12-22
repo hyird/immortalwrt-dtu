@@ -8,6 +8,8 @@
 #include <unistd.h>
 
 #include "log.h"
+#include "edge_log_store.h"
+#include <sys/file.h>
 
 static int64_t clock_ms = 1000;
 static bool clock_failed;
@@ -169,6 +171,25 @@ static void test_local_diagnostics_do_not_enter_log_api(void) {
   }
 }
 
+static void test_busy_journals(void) {
+  edge_log_init();
+  const int first = edge_log_store_lock(&edge_log_current, LOCK_EX);
+  const int second = edge_log_store_lock(&edge_log_acquisition, LOCK_EX);
+  assert(first >= 0 && second >= 0);
+  alarm(2);
+  assert(!edge_log_store_append(&edge_log_current, "busy", 4));
+  assert(!edge_log_store_append(&edge_log_acquisition, "busy", 4));
+  iot_edge_v1_LogRequest request = iot_edge_v1_LogRequest_init_zero;
+  iot_edge_v1_LogResult result = iot_edge_v1_LogResult_init_zero;
+  edge_log_query(&request, &result);
+  assert(!result.success);
+  close(first);
+  close(second);
+  edge_log_query(&request, &result);
+  assert(result.success);
+  alarm(0);
+}
+
 static void test_concurrent_log_write(void) {
   const char *path = "/tmp/edgenode-test-local-diagnostics/logs/current.log";
   (void)unlink(path);
@@ -213,6 +234,7 @@ static void test_concurrent_log_write(void) {
 
 int main(void) {
   test_log_lease();
+  test_busy_journals();
   test_local_diagnostics_do_not_enter_log_api();
   test_concurrent_log_write();
   return 0;

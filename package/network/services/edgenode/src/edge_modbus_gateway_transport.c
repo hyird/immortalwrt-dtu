@@ -5,7 +5,6 @@
 #include <errno.h>
 #include <ev.h>
 #include <net/if.h>
-#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,13 +62,11 @@ static void close_client(edge_gateway_client *client) {
 static bool client_connected(edge_gateway_client *client) {
     if (client->io.fd < 0)
         return false;
-    struct pollfd state = {.fd = client->io.fd, .events = POLLIN};
-    const int ready = poll(&state, 1, 0);
-    if (ready < 0 && errno == EINTR)
-        return true;
+    int error = 0;
+    socklen_t size = sizeof(error);
     /* FIN only closes the peer's write side: a complete ADU still owns its
      * response. A reset or full socket error, unlike EOF, cancels further work. */
-    if (ready < 0 || (state.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+    if (getsockopt(client->io.fd, SOL_SOCKET, SO_ERROR, &error, &size) != 0 || error) {
         close_client(client);
         return false;
     }

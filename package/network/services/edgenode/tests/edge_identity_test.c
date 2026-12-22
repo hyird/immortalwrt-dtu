@@ -4,9 +4,12 @@
 #include "edge_app.h"
 #include "log.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <signal.h>
 #include <ev.h>
+#include <unistd.h>
+#include "edge_network_internal.h"
 
 int edgenode_main(int argc, char **argv);
 struct edge_app {
@@ -14,9 +17,27 @@ struct edge_app {
     edge_app_config config;
 };
 
+static bool guard_active;
+bool edge_network_guard_start(struct ev_loop *loop) {
+    assert(loop && !guard_active);
+    return guard_active = true;
+}
+void edge_network_guard_stop(struct ev_loop *loop) {
+    assert(loop && guard_active);
+    guard_active = false;
+}
+
 static unsigned loads, starts, stops, progress;
 static unsigned unavailable_reads;
-static bool initially_ready, remain_empty;
+static bool initially_ready, remain_empty, await_rename;
+
+static void publish_identity(struct ev_loop *loop, ev_timer *timer, int events) {
+    (void)loop; (void)timer; (void)events;
+    assert(loads == 2 && starts == 0);
+    await_rename = false;
+    FILE *file = fopen("edgenode.new", "w");
+    assert(file && fclose(file) == 0 && rename("edgenode.new", "edgenode") == 0);
+}
 static struct ev_timer finish;
 
 bool edge_config_load(edge_app_config *config, char *error, size_t error_size) {
@@ -26,7 +47,7 @@ bool edge_config_load(edge_app_config *config, char *error, size_t error_size) {
     ++loads;
     if (!initially_ready && loads > 1 && loads <= unavailable_reads + 1)
         return false;
-    if (initially_ready || (!remain_empty && loads > unavailable_reads + 1))
+    if (initially_ready || (!remain_empty && !await_rename && loads > unavailable_reads + 1))
         strcpy(config->imei, "490154203237518");
     config->platform_count = 2;
     config->platforms[0].id[0] = 1;
@@ -77,6 +98,16 @@ void edge_log_local_fault(const uint8_t platform_id[16], const uint8_t device_id
 
 int main(void) {
     char *argv[] = {"edgenode", NULL};
+    char directory[] = "/tmp/edge-identity-XXXXXX";
+    assert(mkdtemp(directory) && chdir(directory) == 0);
+    ev_timer publish;
+    await_rename = true;
+    ev_timer_init(&publish, publish_identity, .05, 0);
+    ev_timer_start(EV_DEFAULT, &publish);
+    assert(edgenode_main(1, argv) == 0);
+    assert(loads == 4 && starts == 1 && stops == 1 && !guard_active);
+    assert(unlink("edgenode") == 0);
+    loads = starts = stops = 0;
     assert(edgenode_main(1, argv) == 0);
     assert(loads == 3 && starts == 1 && stops == 1 && progress >= 2);
 
@@ -100,6 +131,7 @@ int main(void) {
     assert(edgenode_main(1, argv) == 0);
     ev_timer_stop(EV_DEFAULT, &finish);
     assert(loads == 2 && starts == 0 && stops == 0 && progress >= 2);
+    assert(chdir("/") == 0 && rmdir(directory) == 0);
     puts("delayed identity, transient config error, existing identity and stoppable waiting passed");
     return 0;
 }

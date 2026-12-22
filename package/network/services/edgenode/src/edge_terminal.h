@@ -30,8 +30,8 @@ edge_terminal_input_result edge_terminal_flush(const uint8_t terminal_id[16],
                                                uint64_t *acked_sequence);
 bool edge_terminal_resize(const iot_edge_v1_TerminalResize *request);
 void edge_terminal_close(const uint8_t terminal_id[16]);
-/* Poll from the event loop even when no terminal is active. Never blocks. */
-void edge_terminal_reap(void);
+/* Earliest remaining HUP grace deadline, or zero when no escalation is due. */
+uint64_t edge_terminal_reap(void);
 
 /* Nonblocking. After shell exit, keep reading until closed, even without EOF. */
 ssize_t edge_terminal_read(const uint8_t terminal_id[16], uint8_t *output, size_t capacity,

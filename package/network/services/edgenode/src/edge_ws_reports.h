@@ -11,6 +11,7 @@ void edge_ws_handle_heartbeat_ack(edge_session *session, const iot_edge_v1_Heart
 void edge_ws_invalidate_command_clock(edge_session *session);
 void edge_ws_start_status_reports(edge_session *session, unsigned interval, bool immediate);
 bool edge_ws_send_status_report(edge_session *session);
+void edge_ws_traffic_ready(edge_session *session);
 void edge_ws_report_transport_writable(void *context);
 
 /* Report snapshots and scheduling */

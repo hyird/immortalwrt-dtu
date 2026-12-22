@@ -34,7 +34,8 @@ typedef struct {
 
 static terminal_state terminals[EDGE_MAX_PLATFORMS];
 
-void edge_terminal_reap(void) {
+uint64_t edge_terminal_reap(void) {
+    uint64_t next = 0;
     const uint64_t now = edge_monotonic_ms();
     for (size_t index = 0U; index < EDGE_MAX_PLATFORMS; ++index) {
         terminal_state *terminal = &terminals[index];
@@ -44,8 +45,11 @@ void edge_terminal_reap(void) {
         } else if (!terminal->kill_sent && now >= terminal->kill_after_ms) {
             (void)kill(terminal->child, SIGKILL);
             terminal->kill_sent = true;
+        } else if (!terminal->kill_sent && (!next || terminal->kill_after_ms < next)) {
+            next = terminal->kill_after_ms;
         }
     }
+    return next;
 }
 
 static void terminate_later(terminal_state *terminal) {

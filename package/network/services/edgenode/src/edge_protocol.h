@@ -66,3 +66,12 @@ bool edge_protocol_encode(const iot_edge_v1_Envelope *envelope, uint8_t *output,
 
 bool edge_protocol_decode(const uint8_t *input, size_t input_size,
                           iot_edge_v1_Envelope *envelope, const char **error);
+
+typedef enum {
+    EDGE_OUTBOX_DECODE_OK,
+    EDGE_OUTBOX_DECODE_INVALID,
+    EDGE_OUTBOX_DECODE_RETRY,
+} edge_outbox_decode_result;
+
+edge_outbox_decode_result edge_protocol_decode_outbox(const uint8_t *wire, size_t size,
+    iot_edge_v1_Envelope *envelope, const char **error);

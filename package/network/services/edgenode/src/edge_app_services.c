@@ -1,4 +1,5 @@
 #include "edge_app_internal.h"
+#include "edge_ws_reports.h"
 #include "edge_util.h"
 #include <string.h>
 
@@ -67,6 +68,49 @@ void edge_app_refresh_gateway(edge_app *app) {
 void edge_app_register_traffic(edge_session *session) {
     edge_traffic_register(&session->app->traffic, (size_t)(session - session->app->sessions),
                           edge_ws_transport_socket_fd(&session->transport));
+}
+
+static void finish_traffic_query(edge_app *app, bool success) {
+    ev_io_stop(app->loop, &app->traffic_query);
+    ev_timer_stop(app->loop, &app->traffic_timeout);
+    if (!success)
+        edge_traffic_query_abort(&app->traffic);
+    for (size_t i = 0; i < app->config.platform_count; ++i)
+        if (app->sessions[i].heartbeat.awaiting_traffic)
+            edge_ws_traffic_ready(&app->sessions[i]);
+}
+
+static void query_ready(struct ev_loop *loop, ev_io *io, int events) {
+    (void)loop;
+    edge_app *app = io->data;
+    const int result = events & EV_ERROR ? -1 : edge_traffic_query_read(&app->traffic);
+    if (result)
+        finish_traffic_query(app, result > 0);
+}
+
+static void query_expired(struct ev_loop *loop, ev_timer *timer, int events) {
+    (void)loop;
+    (void)events;
+    finish_traffic_query(timer->data, false);
+}
+
+/* One multipart conntrack dump covers all sessions. Start the clock probe
+ * only after the dump, so a slow kernel cannot skew the measured RTT. */
+bool edge_app_request_traffic(edge_session *session) {
+    edge_app *app = session->app;
+    if (!ev_is_active(&app->traffic_query)) {
+        if (!edge_traffic_query_start(&app->traffic)) {
+            edge_traffic_query_abort(&app->traffic);
+            return false;
+        }
+        ev_io_init(&app->traffic_query, query_ready, app->traffic.query_fd, EV_READ);
+        ev_timer_init(&app->traffic_timeout, query_expired, 0.1, 0.);
+        app->traffic_query.data = app->traffic_timeout.data = app;
+        ev_io_start(app->loop, &app->traffic_query);
+        ev_timer_start(app->loop, &app->traffic_timeout);
+    }
+    session->heartbeat.awaiting_traffic = true;
+    return true;
 }
 
 void edge_app_sample_traffic(edge_session *session, iot_edge_v1_TcpTraffic *report) {

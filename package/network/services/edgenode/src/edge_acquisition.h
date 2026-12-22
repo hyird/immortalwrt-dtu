@@ -70,9 +70,14 @@ bool edge_acquisition_apply_multi(edge_acquisition *acquisition,
 /* Starts the supervised acquisition worker without blocking the WebSocket loop. */
 bool edge_acquisition_start(edge_acquisition *acquisition,
                             char *error, size_t error_size);
-/* Stop accepting commands and drain all platforms' writes and external IO
- * before replacement. A timeout leaves the current worker in service. */
-bool edge_acquisition_prepare_io_swap(edge_acquisition *acquisition);
+/* Begin a nonblocking fence. On timeout the old worker resumes; a successful
+ * fence is followed by asynchronous shutdown before the replacement starts. */
+bool edge_acquisition_begin_swap(edge_acquisition *acquisition, uint64_t now_ms);
+bool edge_acquisition_draining(const edge_acquisition *acquisition);
+bool edge_acquisition_drained(const edge_acquisition *acquisition);
+void edge_acquisition_retire(edge_acquisition *acquisition, uint64_t now_ms);
+uint64_t edge_acquisition_deadline(const edge_acquisition *acquisition);
+int edge_acquisition_child(const edge_acquisition *acquisition);
 void edge_acquisition_stop(edge_acquisition *acquisition);
 int edge_acquisition_event_fd(const edge_acquisition *acquisition);
 bool edge_acquisition_set_gateway_enabled(edge_acquisition *acquisition, bool enabled);

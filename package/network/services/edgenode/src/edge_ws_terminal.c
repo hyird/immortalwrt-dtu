@@ -6,6 +6,25 @@
 
 #define EDGE_TERMINAL_ACK_TIMEOUT_MS 15000U
 
+/* Closed PTYs outlive their sessions across reload. The deadline watcher
+ * borrows no session memory and the default loop reaps SIGCHLD. */
+static void terminal_grace(struct ev_loop *loop, ev_timer *timer, int events) {
+    (void)events;
+    const uint64_t deadline = edge_terminal_reap();
+    if (deadline) {
+        const uint64_t now = edge_monotonic_ms();
+        edge_timer_once(loop, timer, deadline > now ? (deadline - now) / 1000.0 : 0);
+    }
+}
+
+static void reap_closed(struct ev_loop *loop) {
+    static ev_timer grace;
+    if (!ev_is_active(&grace)) {
+        ev_timer_init(&grace, terminal_grace, 0., 0.);
+        terminal_grace(loop, &grace, 0);
+    }
+}
+
 void edge_ws_reset_terminal_flow(edge_session *session) {
     edge_ws_terminal_state *term = &session->terminal;
     ev_io_stop(edge_ws_loop(session), &term->io);
@@ -14,6 +33,8 @@ void edge_ws_reset_terminal_flow(edge_session *session) {
         ev_child_stop(edge_ws_loop(session), &term->child);
     if (term->open)
         edge_terminal_close(term->id);
+    reap_closed(edge_ws_loop(session));
+    term->input_deadline_ms = 0;
     term->open = false;
     memset(term->output, 0, sizeof(term->output));
     term->output_size = 0U;
@@ -51,6 +72,8 @@ static void stage_terminal_input_ack(edge_session *session, uint64_t sequence) {
     if (!sequence)
         return;
     edge_ws_terminal_state *term = &session->terminal;
+    if (!term->input_ack_sequence)
+        term->input_deadline_ms = edge_monotonic_ms() + EDGE_TERMINAL_ACK_TIMEOUT_MS;
     term->input_ack_sequence = sequence;
     iot_edge_v1_Envelope *output = edge_ws_begin_message(session,
         iot_edge_v1_Envelope_terminal_data_ack_tag);
@@ -80,7 +103,7 @@ static bool send_terminal_output(edge_session *session) {
 
 /* Event-driven PTY I/O: subscribe only to readable output when no frame is
  * awaiting ACK, and writable PTY input only while input bytes are buffered.
- * The timer runs solely for the 15 s output-ACK deadline (or transport retry). */
+ * Transport credit wakes pending sends. Only ACK deadlines use a timer. */
 static void terminal_sync_watchers(edge_session *session) {
     edge_ws_terminal_state *term = &session->terminal;
     const int fd = edge_terminal_fd(term->id);
@@ -103,21 +126,14 @@ static void terminal_sync_watchers(edge_session *session) {
         ev_feed_event(edge_ws_loop(session), &term->io, EV_READ);
 
     ev_timer_stop(edge_ws_loop(session), &term->timer);
-    ev_tstamp delay = 0.05;
-    if (term->output_size) {
+    uint64_t deadline = term->output_size ? term->output_deadline_ms : 0;
+    if (term->input_ack_sequence && (!deadline || term->input_deadline_ms < deadline))
+        deadline = term->input_deadline_ms;
+    if (deadline) {
         const uint64_t now = edge_monotonic_ms();
-        const uint64_t remaining_ms =
-            term->output_deadline_ms > now ? term->output_deadline_ms - now : 0U;
-        delay = remaining_ms ? (ev_tstamp)remaining_ms / 1000.0 : 0.001;
-        /* Keep a short fallback retry when WS credit is exhausted and no other
-         * transport event wakes us before the ACK deadline. */
-        if (!term->output_sent && delay > 0.05)
-            delay = 0.05;
-    } else if (!term->input_ack_sequence) {
-        return;
+        edge_timer_once(edge_ws_loop(session), &term->timer,
+                        deadline > now ? (deadline - now) / 1000.0 : 0);
     }
-    ev_timer_set(&term->timer, delay, 0.0);
-    ev_timer_start(edge_ws_loop(session), &term->timer);
 }
 
 static void terminal_child(struct ev_loop *loop, struct ev_child *watcher, int events) {
@@ -156,6 +172,7 @@ void edge_ws_handle_terminal_open(edge_session *session,
     char error[129] = {0};
     const pid_t child = edge_terminal_open(request, error, sizeof(error));
     if (child < 0) {
+        reap_closed(edge_ws_loop(session));
         send_terminal_close(session, terminal_id, -1, error);
         return;
     }
@@ -290,6 +307,10 @@ static void edge_ws_terminal_timer(struct ev_loop *loop, struct ev_timer *timer,
     edge_ws_terminal_state *term = &session->terminal;
     if (!term->open)
         return;
+    if (term->input_ack_sequence && edge_monotonic_ms() >= term->input_deadline_ms) {
+        edge_ws_fail_terminal(session, "terminal input acknowledgement timed out");
+        return;
+    }
     if (term->output_size && edge_monotonic_ms() >= term->output_deadline_ms) {
         stage_terminal_input_ack(session, term->input_ack_sequence);
         edge_ws_fail_terminal(session, "terminal output acknowledgement timed out");

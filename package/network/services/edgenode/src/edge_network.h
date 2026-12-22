@@ -30,7 +30,15 @@ bool edge_network_dhcp_server(struct uci_context *context, struct uci_package *p
                               const char *logical, bool static_ipv4, bool *enabled);
 bool edge_network_collect_managed(struct uci_context *context, struct uci_package *network,
     struct uci_package *dhcp, const char *protected_name, iot_edge_v1_ManagedNetworkCapability *out);
-bool edge_network_gateway_resolve(const char *logical_name, bool runtime,
+typedef struct {
+    char logical_name[33], device[33], l3_device[33];
+    unsigned ifindex;
+    bool up;
+} edge_network_binding;
+
+/* NULL checks configured identity only (disabled or migrating gateway).
+ * An enabled listener always requires the reply to its own current query. */
+bool edge_network_gateway_resolve(const char *logical_name, const edge_network_binding *runtime,
                                    char device[33], char *error, size_t error_size);
 /* Startup only: keep an existing logical identity, otherwise require exactly
  * one configured logical interface owning the old physical device. */
@@ -41,6 +49,11 @@ edge_network_watch *edge_network_watch_open(struct ev_loop *loop,
     void (*inventory_changed)(void *context), void (*uplink_recovered)(void *context),
     void *context, bool *ubus_available);
 void edge_network_watch_close(edge_network_watch *watch);
+/* On success, deliver a fresh snapshot or NULL on subscription loss.
+ * Closing the watcher cancels outstanding callbacks. */
+typedef void (*edge_network_resolved)(void *context, const edge_network_binding *binding);
+bool edge_network_watch_resolve(edge_network_watch *watch, const char *logical_name,
+                                edge_network_resolved callback, void *context);
 
 bool edge_network_validate_static(const char *ip, uint32_t prefix_length,
                                   const char *gateway, char *error, size_t error_size);
@@ -68,12 +81,6 @@ bool edge_network_activate(uint32_t rollback_timeout_sec,
                            bool switch_mode,
                            const uint8_t platform_id[16],
                            const uint8_t request_id[16]);
-
-/* The initiating platform can probe only after reload successfully completes. */
-bool edge_network_probe_ready(const uint8_t platform_id[16], uint8_t request_id[16]);
-
-/* Confirm only the transaction identified by the corresponding probe. */
-bool edge_network_confirm(const uint8_t platform_id[16], const uint8_t request_id[16]);
 
 typedef struct {
     uint8_t platform_id[16];

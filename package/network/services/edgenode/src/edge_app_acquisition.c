@@ -3,6 +3,8 @@
 #include "edge_ws_handlers.h"
 #include "edge_ws_reports.h"
 #include "log.h"
+#include <stdlib.h>
+#include <string.h>
 
 size_t edge_app_sources(
     edge_app *app, const edge_session *replacement_session,
@@ -23,51 +25,76 @@ size_t edge_app_sources(
     return count;
 }
 
-void edge_app_sync_acquisition_io(edge_app *app) {
-    const int fd = edge_acquisition_event_fd(app->acquisition);
-    if (ev_is_active(&app->acquisition_io) && app->acquisition_io.fd == fd)
-        return;
-    ev_io_stop(app->loop, &app->acquisition_io);
-    if (fd >= 0) {
-        ev_io_set(&app->acquisition_io, fd, EV_READ);
-        ev_io_start(app->loop, &app->acquisition_io);
-    }
-}
-
-static void process_acquisition(edge_app *app, bool periodic) {
-    edge_acquisition_tick(app->acquisition, edge_monotonic_ms());
-    for (size_t i = 0; i < app->config.platform_count; ++i) {
-        edge_ws_send_dtu_status(&app->sessions[i]);
-        if (periodic)
-            edge_ws_send_outbox_window(&app->sessions[i]);
-    }
-    edge_app_sync_acquisition_io(app);
-}
-
-static void acquisition_timer(struct ev_loop *loop, struct ev_timer *timer, int events) {
-    (void)loop;
-    (void)events;
-    process_acquisition(timer->data, true);
-}
-
-static void acquisition_io(struct ev_loop *loop, struct ev_io *watcher, int events) {
-    (void)loop;
-    (void)events;
-    process_acquisition(watcher->data, false);
-}
-
-void edge_app_acquisition_init(edge_app *app) {
-    ev_timer_init(&app->acquisition_timer, acquisition_timer, 0.0, 1.0);
-    app->acquisition_timer.data = app;
-    ev_io_init(&app->acquisition_io, acquisition_io, 0, EV_READ);
-    app->acquisition_io.data = app;
-}
-
-typedef struct {
+typedef struct acquisition_plan {
     edge_runtime_config config;
     edge_acquisition *acquisition;
     edge_modbus_gateway *map;
+    bool retiring;
 } acquisition_plan;
+
+static void advance_commits(edge_app *app);
+
+void edge_app_sync_acquisition_io(edge_app *app) {
+    const int fd = edge_acquisition_event_fd(app->acquisition);
+    if (!ev_is_active(&app->acquisition_io) || app->acquisition_io.fd != fd) {
+        ev_io_stop(app->loop, &app->acquisition_io);
+        if (fd >= 0) {
+            ev_io_set(&app->acquisition_io, fd, EV_READ);
+            ev_io_start(app->loop, &app->acquisition_io);
+        }
+    }
+    const int pid = edge_acquisition_child(app->acquisition);
+    if (!ev_is_active(&app->acquisition_child) || app->acquisition_child.pid != pid) {
+        ev_child_stop(app->loop, &app->acquisition_child);
+        if (pid > 0) {
+            ev_child_set(&app->acquisition_child, pid, 0);
+            ev_child_start(app->loop, &app->acquisition_child);
+        }
+    }
+    const uint64_t deadline = edge_acquisition_deadline(app->acquisition);
+    if (!deadline) {
+        ev_timer_stop(app->loop, &app->acquisition_timer);
+    } else {
+        const uint64_t now = edge_monotonic_ms();
+        edge_timer_once(app->loop, &app->acquisition_timer,
+                        deadline > now ? (deadline - now) / 1000.0 : 0.0);
+    }
+}
+
+static void process_acquisition(edge_app *app) {
+    edge_acquisition_tick(app->acquisition, edge_monotonic_ms());
+    for (size_t i = 0; i < app->config.platform_count; ++i)
+        edge_ws_send_dtu_status(&app->sessions[i]);
+    advance_commits(app);
+    edge_app_sync_acquisition_io(app);
+}
+
+static void acquisition_timer(struct ev_loop *loop, ev_timer *timer, int events) {
+    (void)loop;
+    (void)events;
+    process_acquisition(timer->data);
+}
+
+static void acquisition_io(struct ev_loop *loop, ev_io *watcher, int events) {
+    (void)loop;
+    (void)events;
+    process_acquisition(watcher->data);
+}
+
+static void acquisition_exit(struct ev_loop *loop, ev_child *child, int events) {
+    (void)events;
+    ev_child_stop(loop, child);
+    process_acquisition(child->data);
+}
+
+void edge_app_acquisition_init(edge_app *app) {
+    ev_timer_init(&app->acquisition_timer, acquisition_timer, 0.0, 0.0);
+    app->acquisition_timer.data = app;
+    ev_io_init(&app->acquisition_io, acquisition_io, 0, EV_READ);
+    app->acquisition_io.data = app;
+    ev_child_init(&app->acquisition_child, acquisition_exit, 0, 0);
+    app->acquisition_child.data = app;
+}
 
 static bool route_result(void *context, const uint8_t platform_id[16],
                          const iot_edge_v1_CommandResult *result) {
@@ -111,7 +138,7 @@ static void stop_current(edge_app *app) {
         edge_ws_close_serial_debug(&app->sessions[i],
                                    "device configuration changed; reopen serial debug");
     edge_modbus_gateway_replace(app->gateway.server, app->gateway.map);
-    edge_acquisition_stop(app->acquisition);
+    edge_acquisition_retire(app->acquisition, edge_monotonic_ms());
     edge_gateway_commands_stopped(app);
 }
 
@@ -128,61 +155,145 @@ static void abort_plan(edge_app *app, acquisition_plan *plan, bool stopped) {
     }
 }
 
-edge_apply_result edge_app_apply(edge_app *app, edge_session *replacement,
-                                 uint64_t revision, const uint8_t digest[32],
-                                 char *error, size_t error_size) {
-    acquisition_plan plan = {0};
-    bool stopped = false;
-    edge_platform *platform = replacement ? &replacement->platform : NULL;
+static edge_apply_result publish(edge_app *app, acquisition_plan *plan,
+                                 const edge_config_commit *commit, char *error, size_t error_size) {
+    edge_platform *platform = commit ? &commit->session->platform : NULL;
+    /* Other sessions may have renegotiated capabilities during the fence. */
     if (platform) {
-        if (!edge_spool_config_valid(&platform->spool, revision, digest)) {
-            edge_set_error(error, error_size, "configuration digest or item count failed");
-            return EDGE_APPLY_CONFIG;
+        for (size_t i = 0; i < app->config.platform_count; ++i) {
+            const edge_session *session = &app->sessions[i];
+            const uint8_t *id = session->platform.config->id;
+            edge_acquisition_set_raw_telemetry(plan->acquisition, id, session->identity.raw_telemetry);
+            edge_acquisition_set_external_io(plan->acquisition, id, session->identity.external_io);
         }
-        if (!edge_runtime_config_load(&plan.config, &platform->spool.staging_config, error, error_size))
-            return EDGE_APPLY_CONFIG;
     }
-    edge_apply_result result = prepare(app, replacement, &plan, error, error_size);
-    if (result != EDGE_APPLY_OK)
-        goto failed;
-    if (platform) {
-        if (!edge_acquisition_prepare_io_swap(app->acquisition)) {
-            edge_set_error(error, error_size, "external IO samples or results have not been queued");
-            result = EDGE_APPLY_IO_BUSY;
-            goto failed;
-        }
-        stop_current(app);
-        stopped = true;
-    }
-    if (!edge_acquisition_start(plan.acquisition, error, error_size)) {
-        result = EDGE_APPLY_RUNTIME;
-        goto failed;
-    }
-    /* No event loop dispatch until the new worker, map and snapshot agree. */
+    if (!edge_acquisition_start(plan->acquisition, error, error_size))
+        return EDGE_APPLY_RUNTIME;
     edge_map_change change;
-    if (!edge_gateway_publish(plan.map, &change)) {
+    if (!edge_gateway_publish(plan->map, &change)) {
         edge_set_error(error, error_size, "cannot persist gateway address map");
-        result = EDGE_APPLY_GATEWAY;
-        goto failed;
+        return EDGE_APPLY_GATEWAY;
     }
-    if (platform && !edge_spool_config_commit(&platform->spool, revision, digest)) {
+    if (platform && !edge_spool_config_commit(&platform->spool, commit->revision, commit->digest)) {
         edge_gateway_finish(change, false);
         edge_set_error(error, error_size, "configuration tmpfs commit failed");
-        result = EDGE_APPLY_CONFIG;
-        goto failed;
+        return EDGE_APPLY_CONFIG;
     }
     edge_gateway_finish(change, true);
     edge_acquisition_destroy(app->acquisition);
-    app->acquisition = plan.acquisition;
-    edge_gateway_activate(&app->gateway, plan.map);
+    app->acquisition = plan->acquisition;
+    edge_gateway_activate(&app->gateway, plan->map);
     if (platform) {
         edge_runtime_config_free(&platform->runtime_config);
-        platform->runtime_config = plan.config;
-        edge_app_sync_acquisition_io(app);
+        platform->runtime_config = plan->config;
     }
     return EDGE_APPLY_OK;
+}
 
-failed:
-    abort_plan(app, &plan, stopped);
-    return result;
+bool edge_app_acquisition_busy(const edge_app *app) {
+    return app->commit_count != 0;
+}
+
+bool edge_app_commit_pending(const edge_session *session) {
+    for (size_t i = 0; i < session->app->commit_count; ++i)
+        if (session->app->commits[i].session == session)
+            return true;
+    return false;
+}
+
+/* One staged snapshot per platform, one physical owner. Build the next
+ * plan only after publishing its predecessor, never against a stale map. */
+static void advance_commits(edge_app *app) {
+    while (app->commit_count) {
+        const edge_config_commit *commit = app->commits;
+        edge_session *session = commit->session;
+        char error[256] = "cannot allocate acquisition plan";
+        edge_apply_result result = EDGE_APPLY_RUNTIME;
+        if (!app->plan) {
+            app->plan = calloc(1, sizeof(*app->plan));
+            if (!app->plan)
+                goto complete;
+            if (!edge_runtime_config_load(&app->plan->config, &session->platform.spool.staging_config,
+                                          error, sizeof(error))) {
+                result = EDGE_APPLY_CONFIG;
+                goto complete;
+            }
+            result = prepare(app, session, app->plan, error, sizeof(error));
+            if (result != EDGE_APPLY_OK)
+                goto complete;
+            if (!edge_acquisition_begin_swap(app->acquisition, edge_monotonic_ms())) {
+                result = EDGE_APPLY_IO_BUSY;
+                edge_set_error(error, sizeof(error), "acquisition worker busy");
+                goto complete;
+            }
+        }
+        if (!app->plan->retiring) {
+            if (edge_acquisition_draining(app->acquisition))
+                return;
+            if (!edge_acquisition_drained(app->acquisition)) {
+                result = EDGE_APPLY_IO_BUSY;
+                edge_set_error(error, sizeof(error), "acquisition results have not been queued");
+                goto complete;
+            }
+            stop_current(app);
+            app->plan->retiring = true;
+        }
+        if (edge_acquisition_child(app->acquisition))
+            return;
+        result = publish(app, app->plan, commit, error, sizeof(error));
+complete:
+        if (app->plan && result != EDGE_APPLY_OK)
+            abort_plan(app, app->plan, app->plan->retiring);
+        free(app->plan);
+        app->plan = NULL;
+        if (session->identity.enrolled && session->identity.epoch == commit->epoch)
+            edge_ws_config_complete(session, commit->revision, result, error);
+        else if (result == EDGE_APPLY_OK)
+            edge_ws_config_applied(session);
+        --app->commit_count;
+        memmove(app->commits, app->commits + 1, app->commit_count * sizeof(*commit));
+    }
+}
+
+edge_apply_result edge_app_apply(edge_app *app, edge_session *replacement,
+                                 uint64_t revision, const uint8_t digest[32],
+                                 char *error, size_t error_size) {
+    if (!replacement) {
+        acquisition_plan plan = {0};
+        edge_apply_result result = prepare(app, NULL, &plan, error, error_size);
+        if (result == EDGE_APPLY_OK)
+            result = publish(app, &plan, NULL, error, error_size);
+        if (result != EDGE_APPLY_OK)
+            abort_plan(app, &plan, false);
+        return result;
+    }
+    if (edge_gateway_busy(app) || edge_app_commit_pending(replacement)) {
+        edge_set_error(error, error_size, "configuration change in progress");
+        return EDGE_APPLY_IO_BUSY;
+    }
+    if (!edge_spool_config_valid(&replacement->platform.spool, revision, digest)) {
+        edge_set_error(error, error_size, "configuration digest or item count failed");
+        return EDGE_APPLY_CONFIG;
+    }
+    edge_config_commit *commit = &app->commits[app->commit_count++];
+    commit->session = replacement;
+    commit->epoch = replacement->identity.epoch;
+    commit->revision = revision;
+    memcpy(commit->digest, digest, sizeof(commit->digest));
+    if (app->commit_count == 1) {
+        advance_commits(app);
+        edge_app_sync_acquisition_io(app);
+    }
+    return EDGE_APPLY_PENDING;
+}
+
+void edge_app_acquisition_close(edge_app *app) {
+    ev_child_stop(app->loop, &app->acquisition_child);
+    ev_timer_stop(app->loop, &app->acquisition_timer);
+    ev_io_stop(app->loop, &app->acquisition_io);
+    if (app->plan) {
+        abort_plan(app, app->plan, false);
+        free(app->plan);
+    }
+    edge_acquisition_destroy(app->acquisition);
 }

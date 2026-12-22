@@ -1,9 +1,17 @@
-#include "edge_external_io.h"
+#define _GNU_SOURCE
 
+#include "edge_external_io_job.h"
+#include "edge_util.h"
+
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
+#include <sys/signalfd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -59,7 +67,13 @@ static int set_method(struct ubus_context *ctx, struct ubus_object *object,
     };
     struct blob_attr *fields[2];
     blobmsg_parse(policy, 2, fields, blob_data(message), blob_len(message));
-    if (!fields[0] || !fields[1] || strcmp(blobmsg_get_string(fields[0]), "do0")) return UBUS_STATUS_INVALID_ARGUMENT;
+    if (!fields[0] || !fields[1]) return UBUS_STATUS_INVALID_ARGUMENT;
+    if (!strcmp(blobmsg_get_string(fields[0]), "no-reply")) {
+        static struct ubus_request_data held;
+        ubus_defer_request(ctx, request, &held);
+        return UBUS_STATUS_OK;
+    }
+    if (strcmp(blobmsg_get_string(fields[0]), "do0")) return UBUS_STATUS_INVALID_ARGUMENT;
     output_value = blobmsg_get_bool(fields[1]);
     blob_buf_init(&reply, 0);
     blobmsg_add_u8(&reply, "value", output_value);
@@ -81,18 +95,81 @@ static struct ubus_object object = {.name = "dtu.io", .type = &object_type, .met
 static bool allow_write(void *context) { (void)context; return true; }
 static bool deny_write(void *context) { (void)context; return false; }
 
+static bool readable(int fd, int timeout_ms) {
+    struct pollfd pfd = {.fd = fd, .events = POLLIN};
+    return poll(&pfd, 1, timeout_ms) == 1 && (pfd.revents & POLLIN);
+}
+
+static edge_external_io_reply collect_child(edge_external_io_job *job, int signal_fd) {
+    struct signalfd_siginfo info;
+    require(readable(signal_fd, 2000) &&
+            read(signal_fd, &info, sizeof(info)) == sizeof(info) &&
+            info.ssi_pid == (uint32_t)job->pid, "IO helper did not exit");
+    edge_external_io_reply reply;
+    require(edge_external_io_collect(job, &reply), "IO helper was not reaped on exit");
+    return reply;
+}
+
+static void frozen_greeting(int signal_fd) {
+    const int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+    require(strlen(socket_path) < sizeof(address.sun_path), "socket path too long");
+    strcpy(address.sun_path, socket_path);
+    require(listener >= 0 && !bind(listener, (struct sockaddr *)&address, sizeof(address)) &&
+            !listen(listener, 1), "cannot stage stalled ubus greeting");
+    edge_external_io_job job;
+    require(edge_external_io_start(&job, socket_path, "do0", true, allow_write, NULL),
+            "cannot start isolated output");
+    require(readable(listener, 1000), "output did not connect to stalled ubus");
+    const int peer = accept4(listener, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    require(peer >= 0, "cannot accept stalled connection");
+    const uint64_t now = edge_monotonic_ms();
+    require(job.deadline_ms > now && !readable(signal_fd, (int)(job.deadline_ms - now)),
+            "helper did not stay in the frozen greeting until its deadline");
+    edge_external_io_cancel(&job);
+    const edge_external_io_reply reply = collect_child(&job, signal_fd);
+    require(!reply.success && !reply.started, "a frozen greeting must not start an output");
+    close(peer);
+    close(listener);
+    require(unlink(socket_path) == 0, "cannot release stalled socket");
+}
+
+static void interrupted_write(int signal_fd) {
+    edge_external_io_job job;
+    require(edge_external_io_start(&job, socket_path, "no-reply", true, allow_write, NULL),
+            "cannot start unacknowledged output");
+    require(readable(job.fd, 2000), "write never crossed the invocation boundary");
+    edge_external_io_cancel(&job);
+    const edge_external_io_reply reply = collect_child(&job, signal_fd);
+    require(!reply.success && reply.started, "a lost write must remain uncertain, not retryable");
+
+    require(edge_external_io_start(&job, socket_path, NULL, false, NULL, NULL),
+            "cannot start snapshot after interrupted output");
+    const edge_external_io_reply recovered = collect_child(&job, signal_fd);
+    require(recovered.success && recovered.snapshot.channels[1].value == 1,
+            "a stalled request poisoned the following status read");
+}
+
 int main(int argc, char **argv) {
     require(argc == 2, "expected ubusd binary");
     require(mkdtemp(socket_directory) != NULL, "cannot create temporary socket directory");
     snprintf(socket_path, sizeof(socket_path), "%s/ubus.sock", socket_directory);
     atexit(cleanup);
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGCHLD);
+    require(!sigprocmask(SIG_BLOCK, &mask, NULL), "cannot block SIGCHLD");
+    const int signal_fd = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
+    require(signal_fd >= 0, "cannot watch IO helpers");
+    frozen_greeting(signal_fd);
+    const int created = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    require(created >= 0 && inotify_add_watch(created, socket_directory, IN_CREATE) >= 0,
+            "cannot watch daemon startup");
     daemon_pid = fork();
     require(daemon_pid >= 0, "cannot start ubusd");
     if (!daemon_pid) { execl(argv[1], argv[1], "-s", socket_path, (char *)NULL); _exit(127); }
-    struct ubus_context *probe = NULL;
-    for (unsigned i = 0; i < 100 && !probe; ++i) { usleep(20000); probe = ubus_connect(socket_path); }
-    require(probe != NULL, "ubusd did not start");
-    ubus_free(probe);
+    require(readable(created, 2000), "ubusd did not create its socket");
+    close(created);
     int ready[2]; require(pipe(ready) == 0, "pipe failed");
     service_pid = fork();
     require(service_pid >= 0, "cannot start fake IO service");
@@ -108,7 +185,7 @@ int main(int argc, char **argv) {
         ubus_free(bus); uloop_done(); _exit(0);
     }
     close(ready[1]); char marker;
-    require(read(ready[0], &marker, 1) == 1, "fake IO service did not start");
+    require(readable(ready[0], 2000) && read(ready[0], &marker, 1) == 1, "fake IO service did not start");
     close(ready[0]);
     edge_external_io_snapshot snapshot;
     require(edge_external_io_read(socket_path, &snapshot), "cannot read status");
@@ -124,6 +201,8 @@ int main(int argc, char **argv) {
             "output status did not change");
     require(!edge_external_io_write(socket_path, "do7", false, allow_write, NULL, &started, &actual) && started,
             "invalid output must fail after invocation");
+    interrupted_write(signal_fd);
+    close(signal_fd);
     puts("external IO ubus test passed");
     return 0;
 }

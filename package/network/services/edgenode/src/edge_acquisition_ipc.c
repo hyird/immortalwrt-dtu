@@ -16,9 +16,17 @@
 #include <sys/socket.h>
 #include <syslog.h>
 
+typedef struct pending_packet {
+    struct pending_packet *next;
+    size_t size;
+    uint8_t bytes[];
+} pending_packet;
+
 struct edge_acq_ipc {
     edge_acquisition_message tx;
     edge_acquisition_message rx;
+    pending_packet *head, *tail;
+    size_t queued;
 };
 
 struct edge_acq_ipc *edge_acq_ipc_create(void) {
@@ -35,16 +43,59 @@ static edge_acquisition_message *begin_message(edge_acquisition *acquisition,
     return message;
 }
 
-/* Reliable worker publications may block. Debug, DTU, serial, SL651 and
- * barrier traffic are best-effort. The parent's fd is always nonblocking. */
-static bool transmit(edge_acquisition *acquisition, int flags) {
-    const edge_acquisition_message *message = &acquisition->ipc->tx;
-    const size_t size = acquisition_message_size(message->payload_size);
+static bool send_packet(int fd, const void *data, size_t size) {
     ssize_t sent;
     do {
-        sent = send(acquisition->worker_fd, message, size, flags | MSG_NOSIGNAL);
-    } while (sent < 0 && errno == EINTR && !(flags & MSG_DONTWAIT));
+        sent = send(fd, data, size, MSG_DONTWAIT | MSG_NOSIGNAL);
+    } while (sent < 0 && errno == EINTR);
     return sent == (ssize_t)size;
+}
+
+bool edge_acq_ipc_pending(edge_acquisition *acquisition) {
+    return acquisition->ipc->head != NULL;
+}
+
+bool edge_acq_ipc_flush(edge_acquisition *acquisition) {
+    struct edge_acq_ipc *ipc = acquisition->ipc;
+    for (unsigned n = 0; n < EDGE_ACQUISITION_DRAIN_EVENTS && ipc->head; ++n) {
+        pending_packet *packet = ipc->head;
+        if (!send_packet(acquisition->worker_fd, packet->bytes, packet->size))
+            return errno == EAGAIN || errno == EWOULDBLOCK;
+        ipc->queued -= packet->size;
+        ipc->head = packet->next;
+        free(packet);
+    }
+    if (!ipc->head)
+        ipc->tail = NULL;
+    return true;
+}
+
+/* Only a worker may buffer reliable events. Pause new work until POLLOUT;
+ * a fence or best-effort event must never overtake an earlier result. */
+static bool transmit(edge_acquisition *acquisition, int flags) {
+    struct edge_acq_ipc *ipc = acquisition->ipc;
+    const size_t size = acquisition_message_size(ipc->tx.payload_size);
+    if (!ipc->head) {
+        if (send_packet(acquisition->worker_fd, &ipc->tx, size))
+            return true;
+        if (errno != EAGAIN && errno != EWOULDBLOCK)
+            return false;
+    }
+    if (flags || !acquisition->worker_child || ipc->queued + size > 256U * 1024U)
+        return false;
+    pending_packet *packet = malloc(sizeof(*packet) + size);
+    if (!packet)
+        return false;
+    memcpy(packet->bytes, &ipc->tx, size);
+    packet->size = size;
+    packet->next = NULL;
+    if (ipc->tail)
+        ipc->tail->next = packet;
+    else
+        ipc->head = packet;
+    ipc->tail = packet;
+    ipc->queued += size;
+    return true;
 }
 
 static bool payload_valid(const edge_acquisition_message *message) {
@@ -90,6 +141,7 @@ static bool payload_valid(const edge_acquisition_message *message) {
     case EDGE_ACQUISITION_CONTROL_EXTERNAL_IO_ENABLE:
     case EDGE_ACQUISITION_CONTROL_RAW_TELEMETRY:
         return size == 1U;
+    case EDGE_ACQUISITION_EVENT_IO_RESUMED:
     case EDGE_ACQUISITION_CONTROL_STOP:
     case EDGE_ACQUISITION_CONTROL_SL651_COMMIT:
     case EDGE_ACQUISITION_CONTROL_IO_QUIESCE:
@@ -155,6 +207,12 @@ bool edge_acquisition_set_external_io(edge_acquisition *acquisition,
     if (!acquisition || !platform_id ||
         !send_flag(acquisition, EDGE_ACQUISITION_CONTROL_EXTERNAL_IO_ENABLE, platform_id, enabled))
         return false;
+    acquisition->io_enabled = false;
+    for (size_t i = 0; i < acquisition->platform_count; ++i) {
+        if (!memcmp(acquisition->platform_ids[i], platform_id, 16U))
+            acquisition->platform_io[i] = enabled;
+        acquisition->io_enabled |= acquisition->platform_io[i];
+    }
     for (size_t i = 0; i < acquisition->device_count; ++i)
         if (!memcmp(acquisition->devices[i].platform_id, platform_id, 16U))
             acquisition->devices[i].external_io_enabled = enabled;
@@ -233,7 +291,7 @@ iot_edge_v1_DeviceStatusReport *edge_acq_ipc_status_buffer(edge_acquisition *acq
 bool edge_acq_ipc_send_status(edge_acquisition *acquisition, const uint8_t platform_id[16]) {
     begin_message(acquisition, EDGE_ACQUISITION_EVENT_STATUS, platform_id,
                   sizeof(acquisition->ipc->tx.payload.status));
-    return transmit(acquisition, 0);
+    return transmit(acquisition, MSG_DONTWAIT);
 }
 
 bool edge_acq_ipc_dtu(edge_acquisition *acquisition, const uint8_t platform_id[16],
@@ -316,7 +374,7 @@ static void worker_debug(void *context, const uint8_t platform_id[16],
 }
 
 /* Telemetry contains pointers and must cross the process boundary encoded. */
-static bool publish_record(edge_acquisition *acquisition, edge_acquisition_message *message,
+static edge_local_report_result publish_record(edge_acquisition *acquisition, edge_acquisition_message *message,
                            const edge_acquisition_device *device,
                            const iot_edge_v1_TelemetryRecord *record) {
     iot_edge_v1_TelemetryRecord stamped;
@@ -335,14 +393,14 @@ static bool publish_record(edge_acquisition *acquisition, edge_acquisition_messa
             syslog(LOG_ERR, "cannot encode complete telemetry record: %s", PB_GET_ERROR(&stream));
         edge_log_local_fault(message->platform_id, id, (unsigned)record->protocol,
                              EDGE_LOCAL_FAULT_WORKER_ENCODE, 1U);
-        return false;
+        return EDGE_LOCAL_REPORT_INVALID;
     }
     message->payload_size = (uint32_t)stream.bytes_written;
     if (transmit(acquisition, sl651 ? MSG_DONTWAIT : 0))
-        return true;
+        return EDGE_LOCAL_REPORT_QUEUED;
     edge_log_local_fault(message->platform_id, id, (unsigned)record->protocol,
                          EDGE_LOCAL_FAULT_WORKER_SEND, 1U);
-    return false;
+    return EDGE_LOCAL_REPORT_ENQUEUE;
 }
 
 static bool worker_telemetry(void *context, const uint8_t platform_id[16],
@@ -352,17 +410,17 @@ static bool worker_telemetry(void *context, const uint8_t platform_id[16],
         ? edge_acq_find_device(acquisition, platform_id, record->device_id.bytes) : NULL;
     edge_acquisition_message *message = begin_message(acquisition,
         EDGE_ACQUISITION_EVENT_TELEMETRY, platform_id, 0U);
-    return publish_record(acquisition, message, device, record);
+    return publish_record(acquisition, message, device, record) == EDGE_LOCAL_REPORT_QUEUED;
 }
 
-bool edge_acq_ipc_sl651(edge_acquisition_device *device,
+edge_local_report_result edge_acq_ipc_sl651(edge_acquisition_device *device,
                         const iot_edge_v1_TelemetryRecord *record, uint64_t token, uint32_t part) {
     edge_acquisition_message *message = begin_message(device->owner,
         EDGE_ACQUISITION_EVENT_SL651, device->platform_id, 0U);
     memcpy(message->device_id, device->config->device_id.bytes, 16U);
     message->report_token = token;
     message->report_part = part;
-    return publish_record(device->owner, message, device, record);
+    return publish_record(device->owner, message, NULL, record);
 }
 
 static bool worker_command_result(void *context, const uint8_t platform_id[16],
@@ -393,10 +451,20 @@ void edge_acq_ipc_bind_worker(edge_acquisition *acquisition) {
     acquisition->callback_context = acquisition;
 }
 
-bool edge_acq_ipc_control(edge_acquisition *acquisition, bool *stop) {
-    const frame_state state = receive_frame(acquisition);
-    if (state != FRAME_READY)
-        return state == FRAME_EMPTY || state == FRAME_INTERRUPTED;
+void edge_acq_check_resume(edge_acquisition *acquisition) {
+    if ((acquisition->swap_state != EDGE_ACQ_DRAINING &&
+         acquisition->swap_state != EDGE_ACQ_QUIESCED) ||
+        atomic_load_explicit(&acquisition->shared->resume_token, memory_order_acquire) !=
+            acquisition->io_quiesce_token)
+        return;
+    acquisition->swap_state = EDGE_ACQ_RUNNING;
+    edge_acquisition_message *ack = begin_message(acquisition,
+        EDGE_ACQUISITION_EVENT_IO_RESUMED, NULL, 0U);
+    ack->report_token = acquisition->io_quiesce_token;
+    (void)transmit(acquisition, 0);
+}
+
+static bool dispatch_control(edge_acquisition *acquisition, bool *stop) {
     const edge_acquisition_message *message = &acquisition->ipc->rx;
     const uint8_t *platform = message->platform_id;
     switch (message->type) {
@@ -408,7 +476,7 @@ bool edge_acq_ipc_control(edge_acquisition *acquisition, bool *stop) {
         acquisition->io_quiesce_token = message->report_token;
         break;
     case EDGE_ACQUISITION_CONTROL_IO_RESUME:
-        acquisition->swap_state = EDGE_ACQ_RUNNING;
+        edge_acq_check_resume(acquisition);
         break;
     case EDGE_ACQUISITION_CONTROL_GATEWAY:
         acquisition->gateway_enabled = message->payload.telemetry[0] != 0;
@@ -468,6 +536,21 @@ bool edge_acq_ipc_control(edge_acquisition *acquisition, bool *stop) {
         return false;
     }
     return true;
+}
+
+bool edge_acq_ipc_controls(edge_acquisition *acquisition, bool *stop, unsigned limit) {
+    for (unsigned n = 0; n < limit && !*stop && !edge_acq_ipc_pending(acquisition); ++n) {
+        const frame_state state = receive_frame(acquisition);
+        if (state != FRAME_READY)
+            return state == FRAME_EMPTY || state == FRAME_INTERRUPTED;
+        if (!dispatch_control(acquisition, stop))
+            return false;
+    }
+    return true;
+}
+
+bool edge_acq_ipc_control(edge_acquisition *acquisition, bool *stop) {
+    return edge_acq_ipc_controls(acquisition, stop, 1U);
 }
 
 static bool commit_id(edge_acquisition *acquisition, edge_acquisition_message_type type,
@@ -545,6 +628,13 @@ static void dispatch_event(edge_acquisition *acquisition, const edge_acquisition
     case EDGE_ACQUISITION_EVENT_SAMPLE:
         if (acquisition->callbacks.sample)
             acquisition->callbacks.sample(context, platform, &message->payload.sample);
+        break;
+    case EDGE_ACQUISITION_EVENT_IO_RESUMED:
+        if (acquisition->swap_state == EDGE_ACQ_RESUMING &&
+            message->report_token == acquisition->io_quiesce_token) {
+            acquisition->swap_state = EDGE_ACQ_RUNNING;
+            acquisition->swap_deadline_ms = 0;
+        }
         break;
     case EDGE_ACQUISITION_EVENT_IO_QUIESCED:
         if (acquisition->swap_state == EDGE_ACQ_DRAINING &&

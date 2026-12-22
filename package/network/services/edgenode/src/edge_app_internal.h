@@ -9,6 +9,12 @@
 
 typedef struct edge_network_watch edge_network_watch;
 
+typedef struct {
+    edge_session *session;
+    uint64_t revision, epoch;
+    uint8_t digest[32];
+} edge_config_commit;
+
 struct edge_app {
     struct ev_loop *loop;
     edge_app_config config;
@@ -16,7 +22,13 @@ struct edge_app {
     struct ev_timer status_timer;
     edge_capability_queue capabilities;
     struct ev_io acquisition_io;
+    ev_child acquisition_child;
+    edge_config_commit commits[EDGE_MAX_PLATFORMS];
+    size_t commit_count;
+    struct acquisition_plan *plan;
     struct ev_io traffic_io;
+    ev_io traffic_query;
+    ev_timer traffic_timeout;
     edge_traffic traffic;
     edge_acquisition *acquisition;
     edge_ws_vpn_worker *vpn_worker;
@@ -34,3 +46,4 @@ size_t edge_app_sources(
 
 void edge_app_acquisition_init(edge_app *app);
 void edge_app_sync_acquisition_io(edge_app *app);
+void edge_app_acquisition_close(edge_app *app);

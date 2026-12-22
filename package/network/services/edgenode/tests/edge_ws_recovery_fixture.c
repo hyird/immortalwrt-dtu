@@ -127,7 +127,7 @@ int main(int argc, char **argv) {
     edge_ws_transport_destroy(&fixture.transport);
     ev_timer_stop(fixture.loop, &fixture.reconnect);
     ev_timer_stop(fixture.loop, &deadline);
-    ev_run(fixture.loop, EVRUN_NOWAIT);
+    ev_run(fixture.loop, 0);
     ev_loop_destroy(fixture.loop);
     edge_memory_outbox_free(&fixture.outbox);
     return fixture.failed || !fixture.acknowledged ? 1 : 0;
