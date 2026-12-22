@@ -28,11 +28,13 @@ int edge_acq_dispatch_stream(edge_acquisition *acquisition, int fd, short events
                              uint64_t deadline_us);
 
 struct edge_acq_local_job {
-    edge_external_io_job bus;
+    edge_external_io_job bus, watch;
     struct edge_acq_output *head, *tail;
-    bool writing, advertised;
+    bool writing, advertised, sampling;
 };
 
 uint64_t edge_acq_local_deadline(const edge_acquisition *acquisition);
+uint64_t edge_acq_local_interest(edge_acquisition *acquisition, struct pollfd *fd, uint64_t now);
+void edge_acq_local_ready(edge_acquisition *acquisition, uint64_t now);
 void edge_acq_local_exited(edge_acquisition *acquisition);
 void edge_acq_local_stop(edge_acquisition *acquisition);

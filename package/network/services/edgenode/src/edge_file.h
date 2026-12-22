@@ -57,11 +57,12 @@ static inline bool edge_file_seal(int fd, bool written) {
 }
 
 static inline bool edge_file_write_atomic(const char *path, const char *temporary,
-                                          const void *data, size_t size) {
+                                          const void *data, size_t size, bool durable) {
     const int fd = open(temporary, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (fd < 0)
         return false;
-    const bool sealed = edge_file_seal(fd, edge_write_all(fd, data, size));
+    const bool written = edge_write_all(fd, data, size);
+    const bool sealed = durable ? edge_file_seal(fd, written) : close(fd) == 0 && written;
     return edge_file_publish(path, temporary, sealed);
 }
 #endif

@@ -1,4 +1,4 @@
-#include "edge_modbus_gateway.h"
+#include "edge_modbus_gateway_map.h"
 #include <float.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,6 +43,9 @@ static void test_drag_permutation(void) {
                                         {.platform_id = foreign, .config = &config}};
     edge_modbus_gateway *gateway = edge_modbus_gateway_prepare(path, sources, 2);
     CHECK(gateway && edge_modbus_gateway_commit(gateway, path));
+    edge_gateway_snapshot *before = malloc(sizeof(*before));
+    CHECK(before);
+    edge_gateway_snapshot_save(before, gateway);
     edge_acquisition_sample sample = {0};
     sample.device_id[0] = 4;
     strcpy(sample.element_id, "point-4");
@@ -68,7 +71,19 @@ static void test_drag_permutation(void) {
     }
     CHECK(edge_modbus_gateway_describe(gateway, platform, sample.device_id, "point-4", &point, 1));
     CHECK(!strcmp(point.value, "123"));
+    /* The pre-fork layout and the current cache have different slot orders.
+     * Import the sample by platform/device/element, not by physical slot. */
+    edge_modbus_gateway *candidate = edge_gateway_snapshot_load(before);
+    free(before);
+    CHECK(candidate);
+    edge_gateway_copy_samples(candidate, gateway);
     edge_modbus_gateway_free(gateway);
+    CHECK(edge_modbus_gateway_describe(candidate, platform, sample.device_id, "point-4", &point, 1));
+    CHECK(point.address == 20 && !strcmp(point.value, "123"));
+    point = (iot_edge_v1_ModbusGatewayPoint)iot_edge_v1_ModbusGatewayPoint_init_zero;
+    CHECK(edge_modbus_gateway_describe(candidate, foreign, sample.device_id, "point-4", &point, 1));
+    CHECK(point.address == 50 && !point.value[0]);
+    edge_modbus_gateway_free(candidate);
     gateway = edge_modbus_gateway_prepare(path, sources, 2);
     CHECK(gateway && edge_modbus_gateway_describe(gateway, platform, sample.device_id, "point-4", &point, 1));
     CHECK(point.address == 0);

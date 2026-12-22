@@ -10,7 +10,7 @@
 
 #include <stdlib.h>
 #include <string.h>
-#include <syslog.h>
+#include "edge_syslog.h"
 
 static void device_fault(const edge_acquisition_device *device, edge_local_fault fault,
                          unsigned reason) {
@@ -513,7 +513,7 @@ static void update_derived_scan(edge_acquisition_device *device) {
     }
     iot_edge_v1_TelemetryValue *values = calloc(device->point_count, sizeof(*values));
     if (!values) {
-        syslog(LOG_ERR, "cannot allocate derived input snapshot");
+        edge_syslog(LOG_ERR, "cannot allocate derived input snapshot");
         device_fault(device, EDGE_LOCAL_FAULT_CAPTURE, 3U);
         return;
     }

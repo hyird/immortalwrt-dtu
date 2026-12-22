@@ -8,9 +8,6 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-/* Includes the unbounded libubus greeting and lookup as well as the 1 s RPC. */
-#define EDGE_EXTERNAL_IO_DEADLINE_MS 1500U
-
 typedef struct {
     edge_external_io_job *job;
     edge_external_io_permit_write permit;
@@ -26,9 +23,9 @@ static bool mark_started(void *context) {
         send(guard->job->fd, &marker, sizeof(marker), MSG_NOSIGNAL) == sizeof(marker);
 }
 
-bool edge_external_io_start(edge_external_io_job *job, const char *socket_path,
-                            const char *channel, bool value,
-                            edge_external_io_permit_write permit, void *context) {
+static bool start_job(edge_external_io_job *job, const char *socket_path, bool observe,
+                      const char *channel, bool value,
+                      edge_external_io_permit_write permit, void *context) {
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair) != 0)
         return false;
@@ -41,6 +38,10 @@ bool edge_external_io_start(edge_external_io_job *job, const char *socket_path,
         close(pair[0]);
         edge_process_close_inherited_fds(pair[1]);
         job->fd = pair[1];
+        if (observe) {
+            edge_external_io_observe(socket_path, pair[1]);
+            _exit(1);
+        }
         edge_external_io_reply reply = {0};
         if (channel) {
             write_guard guard = {job, permit, context};
@@ -59,6 +60,16 @@ bool edge_external_io_start(edge_external_io_job *job, const char *socket_path,
     job->fd = pair[0];
     job->pid = pid;
     return true;
+}
+
+bool edge_external_io_start(edge_external_io_job *job, const char *socket_path,
+                            const char *channel, bool value,
+                            edge_external_io_permit_write permit, void *context) {
+    return start_job(job, socket_path, false, channel, value, permit, context);
+}
+
+bool edge_external_io_watch_start(edge_external_io_job *job, const char *socket_path) {
+    return start_job(job, socket_path, true, NULL, false, NULL, NULL);
 }
 
 bool edge_external_io_collect(edge_external_io_job *job, edge_external_io_reply *reply) {

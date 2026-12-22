@@ -1,9 +1,10 @@
 #include "edge_ws_internal.h"
+#include "edge_app_services.h"
 #include "edge_ws_handlers.h"
 #include "edge_util.h"
 #include "log.h"
 #include <string.h>
-#include <syslog.h>
+#include "edge_syslog.h"
 
 #define EDGE_OUTBOX_WINDOW 16U
 
@@ -32,6 +33,7 @@ static void maintenance_timer(struct ev_loop *loop, ev_timer *timer, int events)
     edge_session *session = timer->data;
     edge_spool *spool = &session->platform.spool;
     edge_spool_maintenance_step(spool);
+    edge_app_status_changed(session->app);
     if (spool->resume_delivery) {
         spool->resume_delivery = false;
         edge_ws_send_outbox_window(session);
@@ -104,7 +106,7 @@ static void send_window(edge_session *session, const uint8_t *fresh_id,
                 return;
             }
             if (result == EDGE_OUTBOX_DECODE_INVALID) {
-                syslog(LOG_ERR, "cannot decode tmpfs outbox envelope: %s",
+                edge_syslog(LOG_ERR, "cannot decode tmpfs outbox envelope: %s",
                        error != NULL ? error : "unknown error");
                 edge_log_local_fault(session->platform.config->id, NULL, 0U,
                                      EDGE_LOCAL_FAULT_OUTBOX_CORRUPT, 1U);
@@ -131,6 +133,7 @@ static void send_window(edge_session *session, const uint8_t *fresh_id,
             return;
         }
         session->outbox_backoff_ms = 0U;
+        edge_app_status_changed(session->app);
         if (spool->outbox.in_flight == 1U) edge_ws_outbox_sent(session);
     }
     if (spool->outbox.in_flight < EDGE_OUTBOX_WINDOW &&
@@ -155,12 +158,13 @@ bool edge_ws_enqueue(edge_session *session, const uint8_t ack_id[16],
                                           edge_protocol_outbox_priority(envelope))
         : EDGE_SPOOL_REJECTED;
     if (result == EDGE_SPOOL_REJECTED) {
-        syslog(LOG_ERR, "cannot queue nanopb message for origin platform %s: %s",
+        edge_syslog(LOG_ERR, "cannot queue nanopb message for origin platform %s: %s",
                session->platform.config->name, error != NULL ? error : "tmpfs spool rejected");
         edge_log_local_fault(session->platform.config->id, NULL, 0U,
                              EDGE_LOCAL_FAULT_PARENT_OUTBOX, encoded ? 7U : 8U);
         return false;
     }
+    if (result == EDGE_SPOOL_INSERTED) edge_app_status_changed(session->app);
     send_window(session, ack_id, result == EDGE_SPOOL_INSERTED ? envelope : NULL);
     return true;
 }

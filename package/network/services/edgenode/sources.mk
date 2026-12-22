@@ -8,6 +8,7 @@ EDGENODE_APP_SRCS := \
 	edge_gateway.c
 
 EDGENODE_CORE_SRCS := \
+	edge_syslog.c \
 	edge_report.c \
 	edge_traffic.c \
 	edge_retry.c \

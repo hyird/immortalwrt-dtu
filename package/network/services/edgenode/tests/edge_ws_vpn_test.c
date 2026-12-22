@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
+#include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -30,6 +31,20 @@ void __real_edge_process_close_inherited_fds(int keep_fd);
 edge_vpn_result __real_edge_vpn_apply(edge_vpn_session *session,
                                       const iot_edge_v1_VpnConfigRequest *request,
                                       char *error, size_t capacity);
+
+static unsigned advance_sec;
+int __real_clock_gettime(clockid_t clock, struct timespec *value);
+int __wrap_clock_gettime(clockid_t clock, struct timespec *value) {
+    int result = __real_clock_gettime(clock, value);
+    if (!result && clock == CLOCK_MONOTONIC)
+        value->tv_sec += advance_sec;
+    return result;
+}
+
+static struct {
+    unsigned recover, capability;
+} *attempts;
+static bool stall_sample;
 
 static bool entropy_unavailable;
 static bool interrupt_key_write, compete_for_key;
@@ -78,6 +93,8 @@ bool edge_firmware_active(void) {
 }
 bool edge_firmware_lock_active(void) { return firmware_pending; }
 bool __wrap_edge_vpn_recover_resources(void) {
+    if (attempts && ++attempts->recover <= 2U)
+        return false;
     const char *path = delay_cleanup ? "cleanup-finished" :
         require_cleanup && access("cleanup-finished", F_OK) != 0 ? "too-early" : NULL;
     if (path) {
@@ -95,11 +112,15 @@ void __wrap_edge_process_close_inherited_fds(int keep_fd) {
 bool __wrap_edge_vpn_collect_capability(edge_vpn_session *session,
                                         iot_edge_v1_VpnCapabilities *capability) {
     (void)session;
+    if (attempts && ++attempts->capability <= 4U)
+        return false;
     capability->supports_vpn = true;
     strcpy(capability->public_key, "cached-key");
     return true;
 }
 bool __wrap_edge_vpn_refresh(edge_vpn_session *session) {
+    if (stall_sample)
+        raise(SIGSTOP);
     session->traffic.upload += 3;
     return true;
 }
@@ -129,6 +150,11 @@ edge_vpn_result __wrap_edge_vpn_apply(edge_vpn_session *session,
 
 static edge_app *fixture_app;
 static unsigned completed[2], timed_out, rejected, ticks;
+static unsigned refreshed[2];
+void edge_ws_vpn_sample_ready(edge_session *session) {
+    assert(!edge_ws_vpn_sample_pending(session));
+    ++refreshed[session - session->app->sessions];
+}
 static bool ack_during_job;
 void edge_ws_vpn_completed(edge_session *session,
                            const iot_edge_v1_VpnConfigRequest *request,
@@ -176,6 +202,9 @@ static void run_until(struct ev_loop *loop, bool (*done)(void)) {
 static bool checked_network(void) { return network_checked; }
 static bool checked_firmware(void) { return firmware_checked; }
 static bool first_done(void) { return completed[0] >= 1; }
+static bool refreshed_first(void) { return refreshed[0] == 1; }
+static bool stalled_done(void) { return refreshed[0] == 2; }
+static bool queued_done(void) { return refreshed[1] == 1; }
 static bool timeout_done(void) { return timed_out == 1; }
 static bool blocked_started(void) { return access("blocked", F_OK) == 0; }
 static bool second_done(void) { return completed[1] >= 1; }
@@ -193,6 +222,67 @@ static iot_edge_v1_VpnConfigRequest request(unsigned version) {
     return value;
 }
 static bool generation_done(void) { return completed[1] >= 4; }
+
+/* No application watchers yet. A job holds at least its child and deadline;
+ * a failed attempt leaves only its retry timer. Wake as on a network event. */
+static void drive_retry(edge_app *app, unsigned elapsed, unsigned recover, unsigned capability) {
+    advance_sec += elapsed;
+    edge_ws_vpn_start(app);
+    while (ev_run(app->loop, EVRUN_ONCE) > 1)
+        ;
+    assert(attempts->recover == recover && attempts->capability == capability);
+}
+
+static void test_backoff(edge_app *app) {
+    attempts = mmap(NULL, sizeof(*attempts), PROT_READ | PROT_WRITE,
+                    MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    assert(attempts != MAP_FAILED);
+    drive_retry(app, 0, 1, 0);
+    drive_retry(app, 6, 2, 0);
+    drive_retry(app, 6, 2, 0); /* Second failure backs off beyond the first delay. */
+    drive_retry(app, 6, 3, 2);
+    drive_retry(app, 6, 3, 4);
+    drive_retry(app, 6, 3, 4);
+    drive_retry(app, 6, 3, 6);
+    assert(app->sessions[0].reporting.vpn_capability_ready);
+    assert(app->sessions[1].reporting.vpn_capability_ready);
+    assert(ev_run(app->loop, EVRUN_NOWAIT) == 0);
+    assert(munmap(attempts, sizeof(*attempts)) == 0);
+    attempts = NULL;
+    advance_sec = 0;
+    network_checked = false;
+}
+
+static void test_samples(edge_app *app, uint64_t previous_id) {
+    edge_session *session = &app->sessions[0];
+    assert(!edge_ws_vpn_request_sample(&app->sessions[1]));
+    assert(ev_run(app->loop, EVRUN_NOWAIT) == 0); /* Enabled but idle. */
+    firmware_pending = true;
+    assert(edge_ws_vpn_request_sample(session));
+    assert(edge_ws_vpn_request_sample(session));
+    ev_run(app->loop, EVRUN_ONCE); /* Fork with the previous sample pending. */
+    assert(edge_ws_vpn_sample_pending(session));
+    edge_vpn_ack(&session->vpn, previous_id);
+    assert(edge_ws_vpn_request_sample(session));
+    run_until(app->loop, refreshed_first);
+    firmware_pending = false;
+    iot_edge_v1_TcpTraffic report;
+    assert(edge_vpn_sample(&session->vpn, edge_monotonic_ms(), &report));
+    assert(report.sample_id == previous_id + 1 && report.upload_bytes == 3 &&
+           report.download_bytes == 0);
+    assert(ev_run(app->loop, EVRUN_NOWAIT) == 0);
+
+    /* A stuck wg command must release the report with the last good sample,
+     * not start global firewall recovery or install a background poll. */
+    stall_sample = true;
+    assert(edge_ws_vpn_request_sample(session));
+    run_until(app->loop, stalled_done);
+    stall_sample = false;
+    assert(session->vpn.enabled && !edge_ws_vpn_mutating(app));
+    assert(ev_run(app->loop, EVRUN_NOWAIT) == 0);
+    assert(edge_vpn_sample(&session->vpn, edge_monotonic_ms(), &report));
+    assert(report.sample_id == previous_id + 1 && report.upload_bytes == 3);
+}
 
 static void assert_key_file(const char *path, const char *expected) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -275,6 +365,7 @@ int main(void) {
         uint8_t id[16] = {(uint8_t)(i + 1)};
         assert(edge_vpn_init(&app->sessions[i].vpn, id, i));
     }
+    test_backoff(app);
     edge_vpn_session *vpn = &app->sessions[0].vpn;
     vpn->traffic.upload = 100;
     vpn->traffic.download = 200;
@@ -312,6 +403,11 @@ int main(void) {
     assert(vpn->traffic.ack_upload == 100 && vpn->traffic.ack_download == 200);
     assert(edge_vpn_sample(vpn, edge_monotonic_ms(), &sample));
     assert(sample.upload_bytes == 10 && sample.download_bytes == 20);
+    ev_timer_stop(app->loop, &business);
+    ev_io_stop(app->loop, &marker);
+    test_samples(app, sample.sample_id);
+    ev_io_start(app->loop, &marker);
+    ev_timer_start(app->loop, &business);
 
     iot_edge_v1_VpnConfigRequest b = request(3);
     assert(edge_ws_vpn_submit(&app->sessions[1], &b));
@@ -322,6 +418,10 @@ int main(void) {
      * one rejection while both last working configurations are restored. */
     a = request(2);
     assert(edge_ws_vpn_submit(&app->sessions[0], &a));
+    run_until(app->loop, blocked_started);
+    assert(edge_ws_vpn_request_sample(&app->sessions[1]));
+    run_until(app->loop, queued_done);
+    assert(!timed_out && edge_ws_vpn_mutating(app));
     run_until(app->loop, timeout_done);
     b = request(1);
     assert(edge_ws_vpn_submit(&app->sessions[1], &b));
@@ -333,12 +433,14 @@ int main(void) {
     /* A previous connection's queued request must not be applied after disconnect. */
     b = request(4);
     assert(edge_ws_vpn_submit(&app->sessions[1], &b));
+    assert(edge_ws_vpn_request_sample(&app->sessions[1]));
     edge_ws_vpn_disconnect(&app->sessions[1]);
     app->sessions[1].identity.epoch = 2;
     b = request(5);
     assert(edge_ws_vpn_submit(&app->sessions[1], &b));
     run_until(app->loop, reconnected_done);
     assert(app->sessions[1].vpn.applied_version == 5 && completed[1] == 3);
+    assert(refreshed[1] == 1 && !edge_ws_vpn_sample_pending(&app->sessions[1]));
     assert(pipe2(cleanup_gate, O_NONBLOCK | O_CLOEXEC) == 0);
     delay_cleanup = true;
     edge_ws_vpn_stop(app);

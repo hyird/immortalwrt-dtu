@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <syslog.h>
+#include "edge_syslog.h"
 #include <time.h>
 #include <unistd.h>
 
@@ -320,7 +320,7 @@ static void listener_retry(struct ev_loop *loop, ev_timer *watcher, int events) 
     (void)events;
     edge_modbus_gateway_server *server = watcher->data;
     if (server->listener.fd < 0 && !open_listener(server)) {
-        syslog(LOG_ERR, "Modbus gateway listener retry failed: %s", strerror(errno));
+        edge_syslog(LOG_ERR, "Modbus gateway listener retry failed: %s", strerror(errno));
         retry_listener(server, false);
         return;
     }
@@ -330,7 +330,7 @@ static void listener_retry(struct ev_loop *loop, ev_timer *watcher, int events) 
 static void accept_client(struct ev_loop *loop, ev_io *watcher, int events) {
     edge_modbus_gateway_server *server = watcher->data;
     if (events & EV_ERROR) {
-        syslog(LOG_ERR, "Modbus gateway listener failed");
+        edge_syslog(LOG_ERR, "Modbus gateway listener failed");
         retry_listener(server, true);
         return;
     }
@@ -343,7 +343,7 @@ static void accept_client(struct ev_loop *loop, ev_io *watcher, int events) {
                 return;
             if (error == EINTR)
                 continue;
-            syslog(LOG_ERR, "Modbus gateway accept failed: %s", strerror(error));
+            edge_syslog(LOG_ERR, "Modbus gateway accept failed: %s", strerror(error));
             /* Resource pressure and aborted/network-failed incoming connections
              * do not damage the listening socket. Pause rather than spinning on
              * its still-readable backlog; recreate only an unusable listener. */
@@ -375,7 +375,7 @@ static void accept_client(struct ev_loop *loop, ev_io *watcher, int events) {
     }
 }
 
-edge_modbus_gateway_server *edge_modbus_gateway_listen(struct ev_loop *loop,
+edge_modbus_gateway_server *edge_modbus_gateway_reserve(struct ev_loop *loop,
                                                        edge_modbus_gateway *gateway,
                                                        const char *interface_name, uint16_t port) {
     if (!gateway || !interface_name || !interface_name[0] || strlen(interface_name) >= IFNAMSIZ ||
@@ -405,7 +405,20 @@ edge_modbus_gateway_server *edge_modbus_gateway_listen(struct ev_loop *loop,
         free(server);
         return NULL;
     }
-    ev_io_start(loop, &server->listener);
+    return server;
+}
+
+void edge_modbus_gateway_start(edge_modbus_gateway_server *server) {
+    ev_io_start(server->loop, &server->listener);
+}
+
+edge_modbus_gateway_server *edge_modbus_gateway_listen(struct ev_loop *loop,
+                                                       edge_modbus_gateway *gateway,
+                                                       const char *interface_name, uint16_t port) {
+    edge_modbus_gateway_server *server =
+        edge_modbus_gateway_reserve(loop, gateway, interface_name, port);
+    if (server)
+        edge_modbus_gateway_start(server);
     return server;
 }
 

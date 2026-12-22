@@ -1,5 +1,7 @@
 #include "edge_spool_internal.h"
 #include "edge_spool_files.h"
+#include "edge_file.h"
+#include <unistd.h>
 
 #include <string.h>
 
@@ -10,11 +12,11 @@ bool edge_spool_write(const char *directory, const char *name,
     spool_file file;
     if (!edge_spool_reserve(size) || !spool_file_open(&file, directory, name))
         return false;
-    if (!spool_file_write(&file, data, size) || !spool_file_seal(&file)) {
-        spool_file_discard(&file);
-        return false;
-    }
-    return spool_file_publish(&file);
+    /* Runtime staging and outbox live in tmpfs. Only flash checkpoints
+     * require fsync, a backup inode and directory durability. */
+    const bool written = spool_file_write(&file, data, size);
+    const bool closed = close(file.fd) == 0;
+    return edge_file_publish(file.path, file.temporary, written && closed);
 }
 
 bool edge_spool_init(edge_spool *spool, const uint8_t platform_id[16],

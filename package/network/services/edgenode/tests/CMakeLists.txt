@@ -40,6 +40,11 @@ endif()
 
 enable_testing()
 
+if(UNIX)
+    add_library(edgenode_syslog STATIC "${EDGENODE_ROOT}/src/edge_syslog.c")
+    link_libraries(edgenode_syslog)
+endif()
+
 option(EDGENODE_GATEWAY_NETWORK_TESTS "验证 Modbus 网关实际 TCP 连接与分包" OFF)
 
 if(MBEDTLS_ROOT)
@@ -131,10 +136,13 @@ if(EDGENODE_WS_TRANSPORT_TESTS)
         "${CMAKE_CURRENT_LIST_DIR}/edge_ws_isolation_test.py" "$<TARGET_FILE:edge_ws_isolation_fixture>")
     set_tests_properties(edge_ws_isolation PROPERTIES TIMEOUT 70)
     add_library(edge_identity_main OBJECT "${EDGENODE_ROOT}/src/main.c")
-    target_compile_definitions(edge_identity_main PRIVATE main=edgenode_main EDGE_IDENTITY_DIRECTORY=".")
+    target_compile_definitions(edge_identity_main PRIVATE main=edgenode_main
+        EDGE_IDENTITY_DIRECTORY="." EDGE_CONFIG_TIMEOUT_SEC=0.5)
     target_include_directories(edge_identity_main PRIVATE "${LIBEV_INCLUDE_DIR}")
     target_link_libraries(edge_identity_main PRIVATE edgenode_nanopb)
-    add_executable(edge_identity_test edge_identity_test.c $<TARGET_OBJECTS:edge_identity_main>)
+    add_executable(edge_identity_test edge_identity_test.c $<TARGET_OBJECTS:edge_identity_main>
+        "${EDGENODE_ROOT}/src/edge_process.c")
+    target_link_options(edge_identity_test PRIVATE -Wl,--wrap=edge_process_report_progress)
     target_include_directories(edge_identity_test PRIVATE
         "${EDGENODE_ROOT}/src" "${LIBEV_INCLUDE_DIR}")
     target_link_libraries(edge_identity_test PRIVATE edgenode_nanopb "${LIBEV_LIBRARY}")
@@ -150,7 +158,7 @@ if(EDGENODE_WS_TRANSPORT_TESTS)
         EDGE_VPN_KEY_DIRECTORY="." EDGE_VPN_JOB_DIRECTORY="." EDGE_RUNTIME_DIR="." VPN_JOB_TIMEOUT_MS=1500U)
     target_compile_options(edge_ws_vpn_test PRIVATE -ffunction-sections -fdata-sections)
     target_link_options(edge_ws_vpn_test PRIVATE -Wl,--gc-sections
-        -Wl,--wrap=getrandom -Wl,--wrap=write
+        -Wl,--wrap=getrandom -Wl,--wrap=write -Wl,--wrap=clock_gettime
         -Wl,--wrap=edge_process_close_inherited_fds -Wl,--wrap=edge_vpn_apply
         -Wl,--wrap=edge_vpn_recover_resources -Wl,--wrap=edge_vpn_collect_capability
         -Wl,--wrap=edge_vpn_refresh -Wl,--wrap=edge_vpn_shutdown)
@@ -162,6 +170,7 @@ if(EDGENODE_WS_TRANSPORT_TESTS)
     add_test(NAME edge_ws_vpn COMMAND edge_ws_vpn_test)
     set_tests_properties(edge_ws_vpn PROPERTIES TIMEOUT 15)
     add_executable(edge_ws_vpn_report_test edge_ws_vpn_report_test.c ${app_services}
+        "${EDGENODE_ROOT}/src/edge_process.c"
         "${EDGENODE_ROOT}/src/edge_ws.c" "${EDGENODE_ROOT}/src/edge_ws_report.c"
         "${EDGENODE_ROOT}/src/edge_ws_system.c" "${EDGENODE_ROOT}/src/edge_protocol_catalog.c"
         "${EDGENODE_ROOT}/src/edge_protocol.c" "${EDGENODE_ROOT}/src/edge_report.c"
@@ -449,9 +458,11 @@ if(UNIX)
     add_test(NAME edge_process COMMAND edge_process_test)
 
     add_executable(edge_log_test edge_log_test.c ${EDGENODE_LOG_SRCS}
+        "${EDGENODE_ROOT}/src/edge_syslog.c"
         "${EDGENODE_ROOT}/src/edge_protocol.c")
     target_compile_definitions(edge_log_test PRIVATE
         clock_gettime=edge_log_test_clock_gettime
+        EDGE_SYSLOG_PATH="test-log.sock"
         EDGE_LOG_ROOT=\"/tmp/edgenode-test-local-diagnostics\"
         EDGE_LOG_SPACE_PATH=\"/tmp\")
     target_compile_options(edge_log_test PRIVATE -UNDEBUG)

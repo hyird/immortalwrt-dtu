@@ -29,6 +29,8 @@
 #define SAMPLE_MS 20
 #define AI_SAMPLE_MS 1000
 #define AI_TIMEOUT_MS 1000
+#define AI_FRESH_MS 5000
+#define NOTIFY_LEASE_MS 30000
 
 struct pin {
 	const char *id, *name, *kind;
@@ -77,6 +79,53 @@ static uint64_t do_bits;
 static const char *config_directory;
 static char hardware_error[160], di_error[160], do_error[160], config_error[160];
 
+/* Invalidate cached status, not raw edges or sample age. Even no-reply
+ * libubus sends may wait for write space. Coalesce changes while ubusd is
+ * busy, using a separate writable interest on the same connection. */
+static struct ubus_object object;
+static struct uloop_timeout lease;
+static struct uloop_fd notify_fd = {.fd = -1};
+static bool changed;
+
+static void notify_ready(struct uloop_fd *fd, unsigned int events)
+{
+	(void)events;
+	uloop_fd_delete(fd);
+	if (fd->error || fd->eof) {
+		uloop_end();
+		return;
+	}
+	if (object.has_subscribers) {
+		ubus_notify(bus, &object, changed ? "changed" : "alive", NULL, -1);
+		uloop_timeout_set(&lease, NOTIFY_LEASE_MS);
+	}
+	changed = false;
+}
+
+static void queue_notification(bool change)
+{
+	if (!object.has_subscribers)
+		return;
+	changed |= change;
+	if (!notify_fd.registered && uloop_fd_add(&notify_fd, ULOOP_WRITE))
+		uloop_end();
+}
+
+static void renew_lease(struct uloop_timeout *timer)
+{
+	(void)timer;
+	queue_notification(false);
+}
+
+static void subscribers_changed(struct ubus_context *ctx, struct ubus_object *obj)
+{
+	(void)ctx;
+	if (obj->has_subscribers)
+		uloop_timeout_set(&lease, NOTIFY_LEASE_MS);
+	else
+		uloop_timeout_cancel(&lease);
+}
+
 static uint64_t monotonic_ms(void)
 {
 	struct timespec time;
@@ -97,6 +146,8 @@ static void ai_close(void)
 
 static void ai_failure(const char *reason)
 {
+	if (ai_valid)
+		queue_notification(true);
 	ai_waiting = ai_valid = false;
 	snprintf(ai_error, sizeof(ai_error), "%s", reason);
 	uloop_timeout_cancel(&ai_deadline);
@@ -121,8 +172,12 @@ static void ai_received(struct uloop_fd *port, unsigned int events)
 			return;
 		}
 		if (ai_complete(&ai_pending)) {
+			const uint64_t now = monotonic_ms();
+			if (!ai_valid || now - ai_last_read >= AI_FRESH_MS ||
+			    memcmp(ai_values.current, ai_pending.current, sizeof(ai_values.current)))
+				queue_notification(true);
 			ai_values = ai_pending;
-			ai_last_read = monotonic_ms();
+			ai_last_read = now;
 			ai_valid = true;
 			ai_waiting = false;
 			ai_error[0] = 0;
@@ -380,6 +435,9 @@ static void sample(struct uloop_timeout *timer)
 	struct gpio_v2_line_values di = {.mask = (1U << INPUTS) - 1};
 	struct gpio_v2_line_values dout = {.mask = (1U << OUTPUTS) - 1};
 	uint64_t now = monotonic_ms();
+	const bool had_di = di_valid, had_do = do_valid;
+	const uint64_t previous = do_bits;
+	bool input_changed = false;
 	di_valid = di_fd >= 0 && !ioctl(di_fd, GPIO_V2_LINE_GET_VALUES_IOCTL, &di);
 	if (di_fd >= 0 && !di_valid)
 		snprintf(di_error, sizeof(di_error), "Read DI: %s", strerror(errno));
@@ -391,8 +449,10 @@ static void sample(struct uloop_timeout *timer)
 			item->valid = false;
 			continue;
 		}
+		bool stable = item->stable;
 		input_sample(item, !!(di.bits & (UINT64_C(1) << i)),
 			     config.di[i].inverted, config.di[i].debounce_ms, now);
+		input_changed |= stable != item->stable;
 	}
 	do_valid = do_fd >= 0 && !ioctl(do_fd, GPIO_V2_LINE_GET_VALUES_IOCTL, &dout);
 	if (do_fd >= 0 && !do_valid)
@@ -401,7 +461,9 @@ static void sample(struct uloop_timeout *timer)
 		do_error[0] = 0;
 		do_bits = dout.bits;
 	}
-	if (timer)
+	if (input_changed || had_di != di_valid || had_do != do_valid || previous != do_bits)
+		queue_notification(true);
+	if (timer && (di_fd >= 0 || do_fd >= 0))
 		uloop_timeout_set(timer, SAMPLE_MS);
 }
 
@@ -429,6 +491,7 @@ static int status_method(struct ubus_context *ctx, struct ubus_object *object,
 	blobmsg_add_string(&reply, "board", supported ? "ECM30" : "unknown");
 	blobmsg_add_string(&reply, "version", "1.0.0");
 	blobmsg_add_u8(&reply, "supported", supported);
+	blobmsg_add_u8(&reply, "change_notifications", true);
 	blobmsg_add_u32(&reply, "sample_ms", SAMPLE_MS);
 	blobmsg_add_u32(&reply, "ai_sample_ms", AI_SAMPLE_MS);
 	blobmsg_add_string(&reply, "error", hardware_error);
@@ -468,7 +531,7 @@ static int status_method(struct ubus_context *ctx, struct ubus_object *object,
 		item = blobmsg_open_table(&reply, NULL);
 		blobmsg_add_string(&reply, "name", id);
 		blobmsg_add_u32(&reply, "terminal", 11 + i);
-		bool fresh = ai_valid && monotonic_ms() - ai_last_read < 5000;
+		bool fresh = ai_valid && monotonic_ms() - ai_last_read < AI_FRESH_MS;
 		blobmsg_add_string(&reply, "range", "4-20 mA");
 		blobmsg_add_string(&reply, "unit", "uA");
 		blobmsg_add_u8(&reply, "available", fresh);
@@ -521,6 +584,8 @@ static int set_method(struct ubus_context *ctx, struct ubus_object *object,
 	values.mask = UINT64_C(1) << index;
 	values.bits = blobmsg_get_u8(args[SET_VALUE]) ? values.mask : 0;
 	if (ioctl(do_fd, GPIO_V2_LINE_SET_VALUES_IOCTL, &values) < 0) {
+		if (do_valid)
+			queue_notification(true);
 		do_valid = false;
 		snprintf(do_error, sizeof(do_error), "Write DO: %s", strerror(errno));
 		return UBUS_STATUS_UNKNOWN_ERROR;
@@ -528,11 +593,15 @@ static int set_method(struct ubus_context *ctx, struct ubus_object *object,
 	bool expected = !!values.bits;
 	if (ioctl(do_fd, GPIO_V2_LINE_GET_VALUES_IOCTL, &values) < 0 ||
 	    !!(values.bits & values.mask) != expected) {
+		if (do_valid)
+			queue_notification(true);
 		do_valid = false;
 		snprintf(do_error, sizeof(do_error), "DO readback failed");
 		return UBUS_STATUS_UNKNOWN_ERROR;
 	}
 	/* Updating one bit never replays a cached value over the other outputs. */
+	if (!do_valid || ((do_bits ^ values.bits) & values.mask))
+		queue_notification(true);
 	do_bits = (do_bits & ~values.mask) | (values.bits & values.mask);
 	do_valid = true;
 	do_error[0] = 0;
@@ -548,7 +617,10 @@ static int reload_method(struct ubus_context *ctx, struct ubus_object *object,
 {
 	(void)ctx; (void)object; (void)request; (void)method; (void)message;
 	struct configuration next;
+	const bool was_invalid = config_error[0] != 0;
 	if (!load_config(&next)) {
+		if (!was_invalid)
+			queue_notification(true);
 		fprintf(stderr, "%s; keeping previous settings\n", config_error);
 		return UBUS_STATUS_INVALID_ARGUMENT;
 	}
@@ -556,6 +628,11 @@ static int reload_method(struct ubus_context *ctx, struct ubus_object *object,
 		if (config.di[i].inverted != next.di[i].inverted ||
 		    config.di[i].debounce_ms != next.di[i].debounce_ms)
 			state[i].valid = false;
+	for (unsigned int i = 0; i < OUTPUTS; i++)
+		if (was_invalid || config.dout[i].controllable != next.dout[i].controllable) {
+			queue_notification(true);
+			break;
+		}
 	config = next;
 	return UBUS_STATUS_OK;
 }
@@ -568,6 +645,7 @@ static const struct ubus_method methods[] = {
 static struct ubus_object_type object_type = UBUS_OBJECT_TYPE("dtu.io", methods);
 static struct ubus_object object = {
 	.name = "dtu.io", .type = &object_type,
+	.subscribe_cb = subscribers_changed,
 	.methods = methods, .n_methods = ARRAY_SIZE(methods),
 };
 
@@ -597,6 +675,11 @@ int main(int argc, char **argv)
 		goto out;
 	ubus_add_uloop(bus);
 	bus->connection_lost = disconnect;
+	notify_fd.fd = fcntl(bus->sock.fd, F_DUPFD_CLOEXEC, 0);
+	if (notify_fd.fd < 0)
+		goto out;
+	notify_fd.cb = notify_ready;
+	lease.cb = renew_lease;
 	/* Claim the singleton ubus object before acquiring or changing any GPIOs. */
 	if (ubus_add_object(bus, &object))
 		goto out;
@@ -605,10 +688,16 @@ int main(int argc, char **argv)
 	sample(&sample_timer);
 	ai_timer.cb = ai_query;
 	ai_deadline.cb = ai_timeout;
-	uloop_timeout_set(&ai_timer, 1);
+	if (supported && !hardware_error[0])
+		uloop_timeout_set(&ai_timer, 1);
 	uloop_run();
 	result = 0;
 out:
+	uloop_timeout_cancel(&lease);
+	if (notify_fd.fd >= 0) {
+		uloop_fd_delete(&notify_fd);
+		close(notify_fd.fd);
+	}
 	uloop_timeout_cancel(&sample_timer);
 	uloop_timeout_cancel(&ai_timer);
 	uloop_timeout_cancel(&ai_deadline);

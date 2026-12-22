@@ -20,11 +20,21 @@ static void sign_item(iot_edge_v1_ConfigItem *item, uint8_t wire[EDGENODE_MAX_WS
     item->sha256.size = 32;
 }
 
+static bool commit_snapshot(edge_spool *spool, uint64_t revision, const uint8_t digest[32]) {
+    return edge_spool_config_persist(spool, revision, digest) &&
+           edge_memory_config_commit(&spool->active_config, &spool->staging_config, revision, digest);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) return 2;
     uint8_t id[16] = {1};
     edge_spool spool;
     require(edge_spool_init(&spool, id, 4096), "spool initialization failed");
+    edge_checkpoint *checkpoint = malloc(sizeof(*checkpoint));
+    require(checkpoint != NULL, "cannot allocate checkpoint");
+    edge_spool_read_checkpoint(id, checkpoint);
+    edge_spool_restore_checkpoint(&spool, checkpoint);
+    free(checkpoint);
     uint64_t revision = strtoull(argv[2], NULL, 10);
     if (!strcmp(argv[1], "read")) {
         require(spool.active_config.revision == revision, "checkpoint revision differs");
@@ -64,7 +74,7 @@ int main(int argc, char **argv) {
         sign_item(&item, wire);
         require(edge_spool_config_put(&spool, &item, wire, sizeof(wire)), "replacement failed");
         require(!edge_spool_config_valid(&spool, revision, digest), "stale preflight accepted");
-        require(!edge_spool_config_commit(&spool, revision, digest), "unexpected snapshot accepted");
+        require(!commit_snapshot(&spool, revision, digest), "unexpected snapshot accepted");
         --item.item.dtu.north_port;
         sign_item(&item, wire);
         require(edge_spool_config_put(&spool, &item, wire, sizeof(wire)), "correction failed");
@@ -72,11 +82,11 @@ int main(int argc, char **argv) {
     require(!edge_spool_config_valid(&spool, revision + 1, digest), "wrong revision accepted");
     digest[0] ^= 1U;
     require(!edge_spool_config_valid(&spool, revision, digest), "wrong commit digest accepted");
-    require(!edge_spool_config_commit(&spool, revision, digest), "corrupt digest accepted");
+    require(!commit_snapshot(&spool, revision, digest), "corrupt digest accepted");
     digest[0] ^= 1U;
     require(edge_spool_config_valid(&spool, revision, digest), "snapshot not ready after correction");
     require(spool.active_config.revision == previous, "preflight changed active config");
-    bool committed = edge_spool_config_commit(&spool, revision, digest);
+    bool committed = commit_snapshot(&spool, revision, digest);
     const bool retry_publish = !strcmp(argv[1], "retry_publish");
     const bool retry = !strcmp(argv[1], "retry") || retry_publish;
     require(committed == (strcmp(argv[1], "reject") != 0 && !retry), "unexpected commit result");
@@ -93,7 +103,7 @@ int main(int argc, char **argv) {
         } else {
             require(remove(EDGE_DTU_CONFIG_ROOT) == 0, "cannot unblock checkpoint directory");
         }
-        require(edge_spool_config_commit(&spool, revision, digest), "checkpoint retry failed");
+        require(commit_snapshot(&spool, revision, digest), "checkpoint retry failed");
     }
     edge_spool_free(&spool);
     return 0;

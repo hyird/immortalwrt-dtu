@@ -4,6 +4,7 @@
 #include "edge_util.h"
 #include <string.h>
 
+#define EDGE_TERMINAL_OPEN_TIMEOUT_SEC 5.0
 #define EDGE_TERMINAL_ACK_TIMEOUT_MS 15000U
 
 /* Closed PTYs outlive their sessions across reload. The deadline watcher
@@ -31,10 +32,11 @@ void edge_ws_reset_terminal_flow(edge_session *session) {
     ev_timer_stop(edge_ws_loop(session), &term->timer);
     if (ev_is_active(&term->child))
         ev_child_stop(edge_ws_loop(session), &term->child);
-    if (term->open)
+    if (term->opening || term->open)
         edge_terminal_close(term->id);
     reap_closed(edge_ws_loop(session));
     term->input_deadline_ms = 0;
+    term->opening = false;
     term->open = false;
     memset(term->output, 0, sizeof(term->output));
     term->output_size = 0U;
@@ -142,7 +144,10 @@ static void terminal_child(struct ev_loop *loop, struct ev_child *watcher, int e
     if (!edge_terminal_child_exited(session->terminal.id, watcher->rpid, watcher->rstatus))
         return;
     ev_child_stop(loop, watcher);
-    terminal_sync_watchers(session);
+    /* During startup the channel still carries the result, including a
+     * possible exec error. Never switch the watcher to the PTY early. */
+    if (!session->terminal.opening)
+        terminal_sync_watchers(session);
 }
 
 static void terminal_transport_writable(edge_session *session) {
@@ -164,25 +169,47 @@ void edge_ws_handle_terminal_open(edge_session *session,
     uint8_t terminal_id[16] = {0};
     if (request->terminal_id.size == 16U)
         memcpy(terminal_id, request->terminal_id.bytes, sizeof(terminal_id));
-    if (term->open) {
+    if (term->opening || term->open) {
         send_terminal_close(session, terminal_id, -1,
                             "another terminal is active on this platform");
         return;
     }
     char error[129] = {0};
-    const pid_t child = edge_terminal_open(request, error, sizeof(error));
+    int startup_fd;
+    const pid_t child = edge_terminal_open(request, &startup_fd, error, sizeof(error));
     if (child < 0) {
         reap_closed(edge_ws_loop(session));
         send_terminal_close(session, terminal_id, -1, error);
         return;
     }
     memcpy(term->id, terminal_id, sizeof(term->id));
-    term->open = true;
-    term->on_writable = terminal_transport_writable;
+    term->opening = true;
     ev_child_init(&term->child, terminal_child, child, 0);
     term->child.data = session;
     ev_child_start(edge_ws_loop(session), &term->child);
-    if (!send_terminal_opened(session, terminal_id)) {
+    ev_io_set(&term->io, startup_fd, EV_READ);
+    ev_io_start(edge_ws_loop(session), &term->io);
+    edge_timer_once(edge_ws_loop(session), &term->timer, EDGE_TERMINAL_OPEN_TIMEOUT_SEC);
+}
+
+static void terminal_finish_open(edge_session *session) {
+    edge_ws_terminal_state *term = &session->terminal;
+    char error[129];
+    ev_io_stop(edge_ws_loop(session), &term->io);
+    const edge_terminal_open_result result =
+        edge_terminal_finish_open(term->id, error, sizeof(error));
+    if (result == EDGE_TERMINAL_OPEN_PENDING) {
+        ev_io_start(edge_ws_loop(session), &term->io);
+        return;
+    }
+    if (result == EDGE_TERMINAL_OPEN_FAILED) {
+        edge_ws_fail_terminal(session, error);
+        return;
+    }
+    term->opening = false;
+    term->open = true;
+    term->on_writable = terminal_transport_writable;
+    if (!send_terminal_opened(session, term->id)) {
         edge_ws_reset_terminal_flow(session);
         return;
     }
@@ -244,7 +271,7 @@ void edge_ws_handle_terminal_resize(edge_session *session,
 void edge_ws_handle_terminal_close(edge_session *session,
                                    const iot_edge_v1_TerminalClose *close_msg) {
     edge_ws_terminal_state *term = &session->terminal;
-    if (!term->open)
+    if (!term->opening && !term->open)
         return;
     if (close_msg->terminal_id.size != 16U ||
         memcmp(close_msg->terminal_id.bytes, term->id, sizeof(term->id)) != 0) {
@@ -259,6 +286,10 @@ static void edge_ws_terminal_io(struct ev_loop *loop, struct ev_io *watcher,
     (void)loop;
     edge_session *session = watcher->data;
     edge_ws_terminal_state *term = &session->terminal;
+    if (term->opening) {
+        terminal_finish_open(session);
+        return;
+    }
     if (!term->open)
         return;
     if ((events & EV_WRITE) != 0) {
@@ -305,6 +336,10 @@ static void edge_ws_terminal_timer(struct ev_loop *loop, struct ev_timer *timer,
     (void)events;
     edge_session *session = timer->data;
     edge_ws_terminal_state *term = &session->terminal;
+    if (term->opening) {
+        edge_ws_fail_terminal(session, "terminal startup timed out");
+        return;
+    }
     if (!term->open)
         return;
     if (term->input_ack_sequence && edge_monotonic_ms() >= term->input_deadline_ms) {

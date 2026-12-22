@@ -7,7 +7,7 @@
 #include "log.h"
 #include <stdio.h>
 #include <string.h>
-#include <syslog.h>
+#include "edge_syslog.h"
 
 #define EDGE_CONNECT_TIMEOUT_SEC 30U
 #define EDGE_APPLICATION_HANDSHAKE_TIMEOUT_MS 30000U
@@ -78,7 +78,7 @@ bool edge_ws_send_envelope(edge_session *session,
     if (!session->websocket_open ||
         !edge_protocol_encode(envelope, buffers->wire, sizeof(buffers->wire),
                               &wire_size, &error)) {
-        syslog(LOG_ERR, "cannot encode edge envelope: %s", error != NULL ? error : "closed");
+        edge_syslog(LOG_ERR, "cannot encode edge envelope: %s", error != NULL ? error : "closed");
         edge_log_local_fault(session->platform.config->id, NULL, 0U,
                              EDGE_LOCAL_FAULT_NETWORK,
                              session->websocket_open ? 12U : 11U);
@@ -136,6 +136,7 @@ static void schedule_reconnect(edge_session *session) {
     clear_connection(session);
     edge_ws_invalidate_command_clock(session);
     edge_retry_failed(&session->retry, edge_monotonic_ms());
+    edge_app_status_changed(session->app);
     arm_reconnect_timer(session);
 }
 
@@ -143,6 +144,7 @@ static void websocket_open(void *user) {
     edge_session *session = user;
     edge_app_register_traffic(session);
     session->websocket_open = true;
+    edge_app_status_changed(session->app);
     session->heartbeat.hello_sent_monotonic_ms = 0U;
     edge_ws_invalidate_command_clock(session);
     edge_command_clock_reset(&session->heartbeat.clock);
@@ -156,7 +158,7 @@ static void websocket_open(void *user) {
         return;
     }
     session->heartbeat.interval_sec = edge_ws_node_config(session)->heartbeat_interval_sec;
-    syslog(LOG_INFO, "platform %s WebSocket connected", session->platform.config->name);
+    edge_syslog(LOG_INFO, "platform %s WebSocket connected", session->platform.config->name);
     char detail[96];
     snprintf(detail, sizeof(detail), "platform=%s", session->platform.config->name);
     edge_log_write("info", "ws", "platform connected", detail);
@@ -164,7 +166,7 @@ static void websocket_open(void *user) {
 
 static void websocket_close(void *user, int code, const char *reason) {
     edge_session *session = user;
-    syslog(LOG_WARNING, "platform %s WebSocket closed %d: %s", session->platform.config->name,
+    edge_syslog(LOG_WARNING, "platform %s WebSocket closed %d: %s", session->platform.config->name,
            code, reason != NULL ? reason : "");
     char detail[128];
     snprintf(detail, sizeof(detail), "platform=%s code=%d reason=%s",
@@ -179,22 +181,23 @@ static void websocket_close(void *user, int code, const char *reason) {
 
 static void start_connection(edge_session *session) {
     edge_retry_attempt_started(&session->retry, edge_monotonic_ms());
+    edge_app_status_changed(session->app);
     if (!edge_url_make_platform_transport(session->platform.config->url,
                                           session->transport_url,
                                           sizeof(session->transport_url))) {
-        syslog(LOG_WARNING, "platform %s has an invalid WebSocket base URL",
+        edge_syslog(LOG_WARNING, "platform %s has an invalid WebSocket base URL",
                session->platform.config->name);
         edge_log_local_fault(session->platform.config->id, NULL, 0U,
                              EDGE_LOCAL_FAULT_CONFIG, 9U);
         schedule_reconnect(session);
         return;
     }
-    syslog(LOG_INFO, "platform %s WebSocket connecting to %s", session->platform.config->name,
+    edge_syslog(LOG_INFO, "platform %s WebSocket connecting to %s", session->platform.config->name,
            session->transport_url);
     if (!edge_ws_transport_connect(&session->transport, edge_ws_loop(session),
                                     session->transport_url, EDGENODE_MAX_WS_MESSAGE,
                                     session, websocket_open, edge_ws_receive, websocket_close)) {
-        syslog(LOG_WARNING, "platform %s WebSocket connect initialization failed",
+        edge_syslog(LOG_WARNING, "platform %s WebSocket connect initialization failed",
                session->platform.config->name);
         edge_log_local_fault(session->platform.config->id, NULL, 0U,
                              EDGE_LOCAL_FAULT_NETWORK, 15U);
@@ -211,7 +214,7 @@ static void reconnect_timer(struct ev_loop *loop, struct ev_timer *timer, int ev
     edge_session *session = timer->data;
     const uint64_t current_ms = edge_monotonic_ms();
     if (edge_retry_attempt_timed_out(&session->retry, current_ms)) {
-        syslog(LOG_WARNING, "platform %s WebSocket connection attempt timed out",
+        edge_syslog(LOG_WARNING, "platform %s WebSocket connection attempt timed out",
                session->platform.config->name);
         edge_log_local_fault(session->platform.config->id, NULL, 0U,
                              EDGE_LOCAL_FAULT_NETWORK, 1U);
@@ -269,7 +272,7 @@ static void liveness_timer(struct ev_loop *loop, struct ev_timer *timer, int eve
     const char *reason = application_stalled
                              ? "application handshake timed out"
                              : "outbox acknowledgement timed out";
-    syslog(LOG_WARNING, "platform %s %s; reconnecting",
+    edge_syslog(LOG_WARNING, "platform %s %s; reconnecting",
            session->platform.config->name, reason);
     char detail[160];
     snprintf(detail, sizeof(detail), "platform=%s reason=%s",

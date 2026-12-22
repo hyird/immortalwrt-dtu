@@ -8,7 +8,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
-#include <syslog.h>
+#include "edge_syslog.h"
 #include <unistd.h>
 
 #include "edge_config.h"
@@ -294,7 +294,7 @@ static void maintain_global(void) {
                 retention.pending = false;
                 retention.incoming = 0U;
                 discard_index(EDGE_SPOOL_EVICTION_BUDGET);
-                syslog(LOG_ERR, "cannot index tmpfs outbox for retention");
+                edge_syslog(LOG_ERR, "cannot index tmpfs outbox for retention");
                 return;
             }
         }
@@ -303,7 +303,7 @@ static void maintain_global(void) {
     for (unsigned i = 0; i < EDGE_SPOOL_EVICTION_BUDGET && state == SPACE_LOW &&
          retention.count; ++i) {
         if (!evict_one(at(0))) {
-            syslog(LOG_ERR, "cannot remove oldest tmpfs outbox message");
+            edge_syslog(LOG_ERR, "cannot remove oldest tmpfs outbox message");
             state = SPACE_UNKNOWN;
             break;
         }
@@ -316,7 +316,7 @@ static void maintain_global(void) {
     retention.incoming = 0U;
     if (retention.root || state == SPACE_RECOVERED) discard_index(EDGE_SPOOL_EVICTION_BUDGET);
     if (state == SPACE_LOW)
-        syslog(LOG_WARNING, "tmpfs below 15%% reserve; no more evictable outbox messages");
+        edge_syslog(LOG_WARNING, "tmpfs below 15%% reserve; no more evictable outbox messages");
 }
 
 void edge_spool_maintenance_step(edge_spool *spool) {

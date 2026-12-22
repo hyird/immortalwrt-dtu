@@ -4,6 +4,10 @@
 #include "edge_modbus_gateway.h"
 #include "edge_network.h"
 #include "edge_platform.h"
+#include "edge_task.h"
+
+struct edge_session;
+typedef void (*edge_gateway_complete)(struct edge_session *session, const char *error);
 
 typedef struct {
     bool active;
@@ -13,18 +17,30 @@ typedef struct {
 
 /* Do not retain a decoded request (its optional order alone is 13 KiB). */
 typedef struct {
-    bool pending, stale, include_points;
+    struct edge_session *session;
+    edge_gateway_complete complete;
+    bool stale, include_points, order, sampling_changed;
     uint64_t epoch;
     iot_edge_v1_ModbusGatewayRequest_request_id_t id;
-    iot_edge_v1_ModbusGatewaySettings settings;
+    edge_gateway_config settings;
     uint32_t offset, limit;
+    edge_network_binding binding;
+    char device[33];
+    edge_modbus_gateway *map;
+    edge_modbus_gateway_server *server; /* Only a newly reserved listener, never the live one. */
 } edge_gateway_change;
 
-typedef struct {
+typedef struct edge_gateway {
     edge_modbus_gateway *map;
     edge_modbus_gateway_server *server;
-    bool network_available, refreshing, refresh_again;
+    bool network_available, migrating, refreshing, refresh_again;
     unsigned ifindex;
+    edge_task resolution, persistence, csv, page;
+    edge_network_binding binding;
+    uint64_t page_epoch;
+    iot_edge_v1_ModbusGatewayRequest_request_id_t page_id;
+    uint32_t page_offset, page_limit;
+    bool page_settings;
     edge_gateway_change change;
     char device[33], error[257];
     edge_gateway_command pending;
@@ -38,24 +54,18 @@ typedef enum {
 
 bool edge_gateway_publish(edge_modbus_gateway *map, edge_map_change *change);
 void edge_gateway_finish(edge_map_change change, bool committed);
+/* Worker-only recovery for an interrupted dirty-map publication. */
+bool edge_gateway_recover(void);
 void edge_gateway_activate(edge_gateway *gateway, edge_modbus_gateway *map);
 void edge_gateway_close(edge_gateway *gateway);
 bool edge_gateway_busy(const edge_app *app);
-bool edge_gateway_begin_change(edge_app *app, const iot_edge_v1_ModbusGatewayRequest *request,
-                               uint64_t epoch, edge_network_resolved callback, void *context,
-                               char *error, size_t error_size);
-const edge_gateway_change *edge_gateway_end_change(edge_app *app);
-bool edge_gateway_settings(edge_app *app, const iot_edge_v1_ModbusGatewaySettings *settings,
-                           const edge_network_binding *binding, char *error, size_t error_size);
-
-bool edge_gateway_order(edge_app *app, const uint8_t platform_id[16],
-                        const iot_edge_v1_ModbusGatewayRequest *request,
-                        char *error, size_t error_size);
+bool edge_gateway_begin_change(struct edge_session *session,
+                               const iot_edge_v1_ModbusGatewayRequest *request,
+                               edge_gateway_complete complete, char *error, size_t error_size);
 void edge_gateway_describe(const edge_app *app, const edge_platform *platform,
                            const iot_edge_v1_ModbusGatewayRequest *request,
                            iot_edge_v1_ModbusGatewayResult *result);
 
-void edge_gateway_export(const edge_gateway *gateway);
 void edge_gateway_sample(void *context, const uint8_t platform[16],
                                 const edge_acquisition_sample *sample);
 edge_modbus_gateway *edge_gateway_prepare(

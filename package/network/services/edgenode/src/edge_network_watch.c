@@ -9,7 +9,7 @@
 #include <string.h>
 #include <sys/inotify.h>
 #include <sys/socket.h>
-#include <syslog.h>
+#include "edge_syslog.h"
 #include <unistd.h>
 
 #include <ev.h>
@@ -422,7 +422,7 @@ static void route_ready(struct ev_loop *loop, ev_io *io, int events) {
         break;
     }
     if (events & EV_ERROR) {
-        syslog(LOG_WARNING, "network route subscription lost; restart required");
+        edge_syslog(LOG_WARNING, "network route subscription lost; restart required");
         ev_io_stop(loop, io);
         close(watch->route_fd);
         watch->route_fd = -1;
@@ -455,7 +455,7 @@ static void network_file_ready(struct ev_loop *loop, ev_io *io, int events) {
     if (count < 0) {
         if (!(events & EV_ERROR) && (errno == EAGAIN || errno == EINTR))
             return;
-        syslog(LOG_WARNING, "network configuration file subscription lost; restart required");
+        edge_syslog(LOG_WARNING, "network configuration file subscription lost; restart required");
         ev_io_stop(loop, io);
         close(watch->file_fd);
         watch->file_fd = -1;
@@ -494,7 +494,7 @@ static void open_network_file_watch(edge_network_watch *watch) {
                                                     IN_DELETE | IN_MOVED_FROM);
     }
     if (watch->config_watch < 0 || watch->transaction_watch < 0)
-        syslog(LOG_WARNING, "network configuration or transaction file events unavailable");
+        edge_syslog(LOG_WARNING, "network configuration or transaction file events unavailable");
     if (watch->config_watch >= 0 || watch->transaction_watch >= 0) {
         ev_io_init(&watch->file_io, network_file_ready, watch->file_fd, EV_READ);
         watch->file_io.data = watch;
@@ -525,7 +525,7 @@ edge_network_watch *edge_network_watch_open(struct ev_loop *loop,
         watch->route_io.data = watch;
         ev_io_start(loop, &watch->route_io);
     } else {
-        syslog(LOG_WARNING, "network link and address events unavailable");
+        edge_syslog(LOG_WARNING, "network link and address events unavailable");
     }
     open_network_file_watch(watch);
     start_worker(watch);

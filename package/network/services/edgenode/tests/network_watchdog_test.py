@@ -57,6 +57,14 @@ pidof() { echo 202; }
 tick 1400; ensure_edgenode_running
 wait "$recovery_pid"; recovery_pid=''; check_count 3
 [ "$(tail -1 ROOT/calls)" = start ] || exit 1
+# Unchanged snapshots age without periodic rewrites. Never borrow a peer's age.
+echo '{"generatedAtMonotonicMs":1400000,"platforms":[{"websocketOpen":true,"hasInbound":true,"lastInboundAgeSec":20},{"websocketOpen":false,"lastInboundAgeSec":0}]}' > ROOT/health/status.json
+tick 1739; platform_path_alive || exit 1
+tick 1740; if platform_path_alive; then exit 1; fi
+echo '{"generatedAtMonotonicMs":1740000,"platforms":[{"websocketOpen":true,"hasInbound":false,"lastInboundAgeSec":0}]}' > ROOT/health/status.json
+if platform_path_alive; then exit 1; fi
+echo '{"platforms":[{"websocketOpen":true,"lastInboundAgeSec":5}]}' > ROOT/health/status.json
+platform_path_alive || exit 1
 echo 'network watchdog tests passed'
 '''.replace('ROOT', str(root))
     subprocess.run(['sh', '-n'], input=functions + scenario, text=True, check=True)

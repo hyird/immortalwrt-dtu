@@ -5,8 +5,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <syslog.h>
+#include "edge_syslog.h"
 #include <unistd.h>
+#include <sys/stat.h>
 
 #include <pb_decode.h>
 #include <pb_encode.h>
@@ -14,8 +15,6 @@
 #include "edge_sha256.h"
 #include "edge_util.h"
 #include "log.h"
-
-#define EDGE_DTU_CHECKPOINT_MAX (1024U * 1024U)
 
 static bool encode_message(const pb_msgdesc_t *fields, const void *message,
                            uint8_t *output, size_t capacity, size_t *size) {
@@ -179,16 +178,22 @@ static bool prepare_checkpoint(const edge_spool *spool, spool_file *file) {
     return false;
 }
 
-static void restore_checkpoint(edge_spool *spool, const char *uuid) {
-    char path[192];
-    if (!spool_path(path, sizeof(path), EDGE_DTU_CONFIG_ROOT, uuid) || access(path, F_OK) != 0)
+void edge_spool_read_checkpoint(const uint8_t platform_id[16], edge_checkpoint *out) {
+    char uuid[37], path[192];
+    edge_format_uuid_bytes(platform_id, uuid);
+    out->size = 0;
+    struct stat info;
+    if (!spool_path(path, sizeof(path), EDGE_DTU_CONFIG_ROOT, uuid) || stat(path, &info))
         return;
-    size_t total;
-    uint8_t *bytes = spool_read_file(path, EDGE_DTU_CHECKPOINT_MAX, &total, NULL);
-    if (!bytes) {
-        syslog(LOG_ERR, "cannot read DTU checkpoint for %s", uuid);
+    if (!S_ISREG(info.st_mode) || info.st_size <= 0 || (uint64_t)info.st_size > sizeof(out->bytes) ||
+        !spool_read_into(path, out->bytes, (size_t)info.st_size)) {
+        edge_syslog(LOG_ERR, "cannot read DTU checkpoint for %s", uuid);
         return;
     }
+    out->size = (size_t)info.st_size;
+}
+
+static void decode_checkpoint(edge_spool *spool, const uint8_t *bytes, size_t total) {
     size_t offset = 8U, size;
     const uint8_t *part;
     edge_memory_config_set candidate = {0};
@@ -201,9 +206,13 @@ static void restore_checkpoint(edge_spool *spool, const char *uuid) {
     if (!ok || offset != total ||
         !edge_memory_config_commit(&spool->active_config, &candidate, candidate.revision,
                                    candidate.digest))
-        syslog(LOG_ERR, "invalid DTU checkpoint rejected for %s", uuid);
+        edge_syslog(LOG_ERR, "invalid DTU checkpoint rejected for %s", spool->directory);
     edge_memory_config_free(&candidate);
-    free(bytes);
+}
+
+void edge_spool_restore_checkpoint(edge_spool *spool, const edge_checkpoint *checkpoint) {
+    if (checkpoint->size)
+        decode_checkpoint(spool, checkpoint->bytes, checkpoint->size);
 }
 
 bool edge_spool_restore_config(edge_spool *spool, const char *uuid) {
@@ -214,7 +223,7 @@ bool edge_spool_restore_config(edge_spool *spool, const char *uuid) {
     /* An interrupted swap can leave both directories. Do not discard the
      * fallback until the replacement's items and commit have been verified. */
     if (access(active, F_OK) == 0 && !load_snapshot(active, &spool->active_config)) {
-        syslog(LOG_WARNING, "discarded incomplete tmpfs active configuration for platform %s", uuid);
+        edge_syslog(LOG_WARNING, "discarded incomplete tmpfs active configuration for platform %s", uuid);
         edge_log_local_fault(spool->platform_id, NULL, 0U, EDGE_LOCAL_FAULT_CONFIG, 11U);
         spool_remove_tree(active);
     }
@@ -226,7 +235,6 @@ bool edge_spool_restore_config(edge_spool *spool, const char *uuid) {
             spool_remove_tree(previous);
         }
     }
-    restore_checkpoint(spool, uuid);
     return true;
 }
 
@@ -293,7 +301,10 @@ static bool write_commit(const char *directory, const edge_memory_config_set *co
            edge_spool_write(directory, "commit.pb", encoded, size);
 }
 
-static bool persist_config(const edge_spool *spool) {
+bool edge_spool_config_persist(const edge_spool *spool, uint64_t revision,
+                               const uint8_t digest[32]) {
+    if (!edge_spool_config_valid(spool, revision, digest))
+        return false;
     char staging[192], active[192], previous[192];
     spool_file checkpoint = {0};
     if (!spool_path(staging, sizeof(staging), spool->directory, "staging") ||
@@ -314,7 +325,7 @@ static bool persist_config(const edge_spool *spool) {
     if (!had_active && errno != ENOENT)
         goto discard;
     const bool promoted = rename(staging, active) == 0;
-    if (promoted && spool_sync_directory(spool->directory)) {
+    if (promoted) {
         if (!checkpoint.directory || spool_file_publish(&checkpoint)) {
             spool_remove_tree(previous);
             return true;
@@ -323,10 +334,9 @@ static bool persist_config(const edge_spool *spool) {
         spool_file_discard(&checkpoint);
     }
     if (promoted && rename(active, staging) != 0)
-        syslog(LOG_ERR, "cannot restore staging snapshot for %s", spool->directory);
+        edge_syslog(LOG_ERR, "cannot restore staging snapshot for %s", spool->directory);
     if (had_active && rename(previous, active) != 0)
-        syslog(LOG_ERR, "cannot restore active snapshot for %s", spool->directory);
-    spool_sync_directory(spool->directory);
+        edge_syslog(LOG_ERR, "cannot restore active snapshot for %s", spool->directory);
     return false;
 
 discard:
@@ -335,9 +345,49 @@ discard:
     return false;
 }
 
-bool edge_spool_config_commit(edge_spool *spool, uint64_t revision,
-                              const uint8_t digest[32]) {
-    return edge_spool_config_valid(spool, revision, digest) && persist_config(spool) &&
-           edge_memory_config_commit(&spool->active_config, &spool->staging_config,
-                                     revision, digest);
+/* Interrupted child: the staging rename is the tmpfs commit point. If a
+ * checkpoint is required, its atomic rename must have happened as well. */
+bool edge_spool_config_recover(const edge_spool *spool, bool *committed) {
+    char staging[192], active[192], previous[192], uuid[37], path[192];
+    edge_format_uuid_bytes(spool->platform_id, uuid);
+    if (!spool_path(staging, sizeof(staging), spool->directory, "staging") ||
+        !spool_path(active, sizeof(active), spool->directory, "active") ||
+        !spool_path(previous, sizeof(previous), spool->directory, "active.previous") ||
+        !spool_path(path, sizeof(path), EDGE_DTU_CONFIG_ROOT, uuid))
+        return false;
+    *committed = false;
+    if (access(staging, F_OK) != 0) {
+        if (errno != ENOENT || access(active, F_OK) != 0)
+            return false;
+        const edge_memory_config_set *config = &spool->staging_config;
+        bool required = access(path, F_OK) == 0;
+        if (!required && errno != ENOENT)
+            return false;
+        for (uint32_t i = 0; !required && i < config->item_count; ++i)
+            required = config->items[i].requires_checkpoint;
+        if (required) {
+            edge_spool restored = {0};
+            size_t size;
+            uint8_t *bytes = spool_read_file(path, EDGE_DTU_CHECKPOINT_MAX, &size, NULL);
+            if (bytes) {
+                decode_checkpoint(&restored, bytes, size);
+                free(bytes);
+                if (!restored.active_config.revision) return false;
+            } else if (errno != ENOENT) {
+                return false;
+            }
+            *committed = restored.active_config.revision == config->revision &&
+                         !memcmp(restored.active_config.digest, config->digest, 32);
+            edge_memory_config_free(&restored.active_config);
+        } else {
+            *committed = true;
+        }
+        if (*committed)
+            return spool_remove_tree(previous);
+        if (rename(active, staging))
+            return false;
+    }
+    if (access(active, F_OK) == 0)
+        return true;
+    return errno == ENOENT && (!rename(previous, active) || errno == ENOENT);
 }

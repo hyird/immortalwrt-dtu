@@ -1,6 +1,5 @@
 #include "edge_app_internal.h"
 #include "edge_network.h"
-#include "edge_process.h"
 #include "edge_status.h"
 #include "edge_util.h"
 #include "edge_version.h"
@@ -9,7 +8,7 @@
 #include "log.h"
 #include <stdlib.h>
 #include <string.h>
-#include <syslog.h>
+#include "edge_syslog.h"
 
 static void traffic_ready(struct ev_loop *loop, struct ev_io *watcher, int events) {
     (void)loop;
@@ -51,8 +50,8 @@ static void status_timer(struct ev_loop *loop, struct ev_timer *timer, int event
         .platforms = platforms,
         .platform_count = app->config.platform_count,
     };
-    (void)edge_status_write(&snapshot);
-    edge_process_report_progress();
+    if (!edge_status_write(&snapshot))
+        edge_timer_once(loop, timer, 10.);
 }
 
 static void close_platforms(edge_app *app) {
@@ -74,38 +73,54 @@ edge_app *edge_app_create(struct ev_loop *loop, const edge_app_config *config) {
     app->config = *config;
     app->traffic.event_fd = app->traffic.query_fd = -1;
     edge_ws_reports_init(app);
-    for (size_t index = 0; index < config->platform_count; ++index) {
-        edge_session *session = &app->sessions[index];
-        if (!edge_platform_open(&session->platform, &app->config.platforms[index]) ||
-            !edge_ws_init(session, app, index))
-            goto failed;
-    }
     edge_app_acquisition_init(app);
     ev_timer_init(&app->status_timer, status_timer, 0.0, 0.0);
     app->status_timer.data = app;
-    char error[256] = {0};
-    if (edge_app_apply(app, NULL, 0, NULL, error, sizeof(error)) != EDGE_APPLY_OK) {
-        syslog(LOG_ERR, "acquisition or gateway initialization rejected: %s", error);
-        edge_log_local_fault(NULL, NULL, 0U, EDGE_LOCAL_FAULT_CONFIG, 6U);
-        goto failed;
+    return app;
+}
+
+static bool read_checkpoints(void *context, void *output) {
+    const edge_app *app = context;
+    edge_checkpoint *checkpoints = output;
+    for (size_t i = 0; i < app->config.platform_count; ++i)
+        edge_spool_read_checkpoint(app->config.platforms[i].id, &checkpoints[i]);
+    return true;
+}
+
+static void checkpoints_loaded(void *context, bool success, const void *reply) {
+    edge_app *app = context;
+    if (app->stopping) return;
+    if (!success) goto failed;
+    const edge_checkpoint *checkpoints = reply;
+    for (size_t i = 0; i < app->config.platform_count; ++i) {
+        edge_session *session = &app->sessions[i];
+        if (!edge_platform_open(&session->platform, &app->config.platforms[i], &checkpoints[i]) ||
+            !edge_ws_init(session, app, i))
+            goto failed;
     }
+    edge_app_acquisition_start(app);
+    return;
+failed:
+    edge_syslog(LOG_ERR, "cannot restore platform sessions");
+    edge_log_local_fault(NULL, NULL, 0U, EDGE_LOCAL_FAULT_CONFIG, 4U);
+    ev_break(app->loop, EVBREAK_ALL);
+}
+
+void edge_app_start(edge_app *app) {
+    if (!edge_task_start(app->loop, &app->publication, "edge-restore", 5., read_checkpoints,
+                         checkpoints_loaded, app, app->config.platform_count * sizeof(edge_checkpoint)))
+        checkpoints_loaded(app, false, NULL);
+}
+
+void edge_app_ready(edge_app *app) {
+    app->started = true;
     edge_gateway_migrate(app);
-    app->network_watch = edge_network_watch_open(loop, edge_gateway_network_changed,
+    app->network_watch = edge_network_watch_open(app->loop, edge_gateway_network_changed,
         edge_ws_network_changed, uplink_recovered, app, &app->gateway.network_available);
     if (!app->network_watch && !app->gateway.error[0])
         edge_gateway_network_changed(app, app->gateway.network_available);
     if (app->gateway.error[0])
-        syslog(LOG_ERR, "Modbus gateway stopped: %s", app->gateway.error);
-    return app;
-
-failed:
-    close_platforms(app);
-    return NULL;
-}
-
-void edge_app_start(edge_app *app) {
-    if (app == NULL)
-        return;
+        edge_syslog(LOG_ERR, "Modbus gateway stopped: %s", app->gateway.error);
     edge_ws_vpn_start(app);
     _Static_assert(EDGE_MAX_PLATFORMS <= EDGE_TRAFFIC_MAX_PLATFORMS, "traffic platform capacity");
     if (edge_traffic_open(&app->traffic, app->config.platform_count, edge_monotonic_ms())) {
@@ -113,25 +128,36 @@ void edge_app_start(edge_app *app) {
         app->traffic_io.data = app;
         ev_io_start(app->loop, &app->traffic_io);
     } else {
-        syslog(LOG_WARNING, "TCP traffic accounting unavailable");
+        edge_syslog(LOG_WARNING, "TCP traffic accounting unavailable");
     }
     edge_ws_network_start(app);
-    ev_timer_set(&app->status_timer, 0.1, 2.0);
-    ev_timer_start(app->loop, &app->status_timer);
+    edge_timer_once(app->loop, &app->status_timer, 0.1);
     edge_app_sync_acquisition_io(app);
     for (size_t index = 0; index < app->config.platform_count; ++index)
         edge_ws_start(&app->sessions[index]);
 }
 
+bool edge_app_draining(edge_app *app) {
+    app->stopping = true;
+    return edge_task_active(&app->publication) || app->gateway.migrating ||
+           edge_task_active(&app->gateway.persistence);
+}
+
 void edge_app_destroy(edge_app *app) {
     if (app == NULL)
         return;
+    if (!app->started) {
+        edge_gateway_close(&app->gateway);
+        edge_app_acquisition_close(app);
+        close_platforms(app);
+        return;
+    }
     edge_ws_vpn_stop(app);
     edge_ws_network_stop(app);
     if (app->traffic.event_fd >= 0) ev_io_stop(app->loop, &app->traffic_io);
     edge_network_watch_close(app->network_watch);
     app->network_watch = NULL;
-    ev_timer_stop(app->loop, &app->capabilities.timer);
+    edge_ws_reports_stop(app);
     ev_io_stop(app->loop, &app->traffic_query);
     ev_timer_stop(app->loop, &app->traffic_timeout);
     edge_traffic_close(&app->traffic);

@@ -6,6 +6,10 @@
 void edge_ws_vpn_start(edge_app *app);
 void edge_ws_vpn_stop(edge_app *app);
 void edge_ws_vpn_disconnect(edge_session *session);
+/* One bounded refresh per reporting session; disconnect cancels its callback. */
+bool edge_ws_vpn_request_sample(edge_session *session);
+bool edge_ws_vpn_sample_pending(const edge_session *session);
+void edge_ws_vpn_sample_ready(edge_session *session);
 bool edge_ws_vpn_submit(edge_session *session,
                         const iot_edge_v1_VpnConfigRequest *request);
 void edge_ws_vpn_completed(edge_session *session,

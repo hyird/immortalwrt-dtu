@@ -38,6 +38,7 @@ typedef struct {
     edge_gateway_config gateway;
     bool bridge;
     bool serial_rs485;
+    bool terminal_available, external_io_available;
     uint16_t heartbeat_interval_sec;
     uint8_t platform_count;
     edge_platform_config platforms[EDGE_MAX_PLATFORMS];

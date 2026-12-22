@@ -44,6 +44,7 @@ static fixture *current_fixture;
 static uint8_t north_unit = 1U;
 static bool damage_gateway_listener, block_gateway_bind;
 static uint16_t fault_port;
+static pid_t main_pid;
 extern unsigned *edge_test_io_writes;
 static bool block_commit;
 
@@ -111,11 +112,22 @@ static void finish_refresh(void) {
     callback(resolve_context, &lan);
 }
 
+static bool stall_validation;
 bool edge_network_gateway_resolve(const char *name, const edge_network_binding *runtime, char device[33],
                                   char *error, size_t error_size) {
     (void)error; (void)error_size;
-    assert(runtime && !strcmp(name, "lan"));
+    assert(getpid() != main_pid && !strcmp(name, "lan"));
+    assert(!runtime || runtime->ifindex == lan.ifindex);
+    if (stall_validation) pause();
     strcpy(device, "lo");
+    return true;
+}
+
+bool edge_network_gateway_migrate(const char *previous, char logical_name[33],
+                                  char *error, size_t error_size) {
+    (void)error; (void)error_size;
+    assert(getpid() != main_pid && !strcmp(previous, "lo"));
+    strcpy(logical_name, "lan");
     return true;
 }
 
@@ -314,7 +326,7 @@ static void setup(fixture *test, bool short_period, point_set points, bool deriv
     test->raw = raw;
     test->plc_fd = -1;
     test->platform[0] = 3U;
-    test->loop = ev_loop_new(0);
+    test->loop = EV_DEFAULT;
     assert(test->loop != NULL);
     test->app = calloc(1U, sizeof(*test->app));
     assert(test->app != NULL);
@@ -902,13 +914,37 @@ static void verify_scaled_write_readback(void) {
 }
 
 /* Fail the settings commit after map publication and listener preparation. */
-static bool save_allowed;
-static unsigned saves, replies;
+static bool save_allowed, interrupt_save;
+static unsigned *saves, replies;
 
 bool edge_config_save_modbus_gateway(const edge_gateway_config *config) {
-    assert(config->enabled && config->port == fault_port);
-    ++saves;
+    assert(getpid() != main_pid && !strcmp(config->interface_name, "lan"));
+    ++*saves;
+    if (interrupt_save) {
+        if (config->port == fault_port)
+            _exit(9); /* Killed after map rename but before UCI acknowledgement. */
+        return config->port == current_fixture->gateway_port;
+    }
+    assert(config->port == fault_port);
     return save_allowed;
+}
+
+static void finish_gateway_jobs(fixture *test) {
+    const edge_gateway *gateway = &test->app->gateway;
+    const uint64_t until = edge_monotonic_ms() + 3000U;
+    while (edge_gateway_busy(test->app) || edge_task_active(&gateway->csv) ||
+           edge_task_active(&gateway->resolution) || edge_task_active(&gateway->page)) {
+        assert(edge_monotonic_ms() < until);
+        step(test);
+    }
+}
+
+edge_gateway *edge_app_gateway(edge_app *app) {
+    return &app->gateway;
+}
+
+struct ev_loop *edge_app_loop(const edge_app *app) {
+    return app->loop;
 }
 
 edge_ws_buffers *edge_ws_workspace(edge_session *session) {
@@ -944,7 +980,7 @@ static void verify_deferred_settings(fixture *test, const iot_edge_v1_ModbusGate
     app->gateway.server = NULL;
     app->config.gateway.enabled = false;
     save_allowed = true;
-    saves = replies = 0;
+    *saves = replies = 0;
     iot_edge_v1_ModbusGatewayRequest *input =
         &app->messages.inbound.payload.modbus_gateway_request;
     const iot_edge_v1_ModbusGatewayResult *output =
@@ -956,36 +992,135 @@ static void verify_deferred_settings(fixture *test, const iot_edge_v1_ModbusGate
     input->limit = 2;
     id(&input->request_id, 1);
     edge_ws_handle_gateway_request(session, &app->messages.inbound);
-    assert(!saves && !replies && edge_gateway_busy(app));
+    assert(!*saves && !replies && edge_gateway_busy(app));
     edge_gateway_network_changed(app, true);
     finish_refresh();
-    assert(!saves && !app->gateway.server && replies == 1 && !output->success);
+    assert(!*saves && !app->gateway.server && replies == 1 && !output->success);
     assert(!edge_gateway_busy(app));
 
     /* A reconnect cannot authorize a delayed change from an old epoch. */
     input->settings = *settings;
     id(&input->request_id, 2);
     edge_ws_handle_gateway_request(session, &app->messages.inbound);
-    ++session->identity.epoch;
     finish_refresh();
-    assert(!saves && !app->gateway.server && replies == 1 && !edge_gateway_busy(app));
+    ++session->identity.epoch; /* Already in the UCI validation worker. */
+    finish_gateway_jobs(test);
+    assert(!*saves && !app->gateway.server && replies == 1 && !edge_gateway_busy(app));
+
+    /* Expire validation deterministically, without sleeping for a real UCI
+     * timeout. A late exit cannot authorize a save on the next request. */
+    id(&input->request_id, 7);
+    edge_ws_handle_gateway_request(session, &app->messages.inbound);
+    stall_validation = true;
+    finish_refresh();
+    stall_validation = false;
+    ev_invoke(test->loop, &app->gateway.persistence.deadline, EV_TIMER);
+    finish_gateway_jobs(test);
+    assert(!edge_gateway_busy(app) && !*saves && !app->gateway.server);
+    assert(replies == 2 && !output->success && output->request_id.bytes[0] == 7);
+    assert(strstr(output->message, "超时"));
 
     id(&input->request_id, 3);
     edge_ws_handle_gateway_request(session, &app->messages.inbound);
     /* The inbound decoder workspace is reused while lookup is pending. */
     memset(input, 0, sizeof(*input));
     finish_refresh();
-    assert(replies == 2 && output->success && output->request_id.bytes[0] == 3);
+    assert(edge_gateway_busy(app) && !app->gateway.server && replies == 2);
+    finish_gateway_jobs(test);
+    assert(replies == 3 && output->success && output->request_id.bytes[0] == 3);
     assert(output->settings.port == settings->port && output->offset == 1 && output->points_count == 2);
-    assert(saves == 1 && !edge_gateway_busy(app) && edge_modbus_gateway_listening(app->gateway.server));
+    assert(*saves == 1 && !edge_gateway_busy(app) && edge_modbus_gateway_listening(app->gateway.server));
+    assert(!edge_modbus_gateway_dirty(app->gateway.map));
     test->gateway_port = (uint16_t)settings->port;
     const int north = connect_north(test);
     request(north, 1, 3, 0, 1, NULL, 0);
     uint8_t bytes[260];
     assert(response(test, north, 1, bytes) == 11 && bytes[7] == 3);
     close(north);
-    assert(!unlink("map.csv"));
+    assert(!access("map.csv", F_OK));
+
+    /* Reuse the decoder and deliver a new sample while the child owns the
+     * sorting transaction. The live order must switch only after its exit. */
+    memset(input, 0, sizeof(*input));
+    id(&input->request_id, 4);
+    input->has_order = true;
+    input->order.expected_digest.size = 32;
+    const uint8_t *platform = session->platform.config->id;
+    assert(edge_modbus_gateway_digest(app->gateway.map, platform, input->order.expected_digest.bytes));
+    edge_acquisition_sample sample = {.valid = true};
+    sample.device_id[0] = 2;
+    strcpy(sample.element_id, "word");
+    sample.value.which_value = iot_edge_v1_ScalarValue_unsigned_value_tag;
+    sample.value.value.unsigned_value = 93;
+    iot_edge_v1_ModbusGatewayPoint first = {0}, last = {0};
+    assert(edge_modbus_gateway_describe(app->gateway.map, platform, sample.device_id,
+                                        "readonly", &first, edge_monotonic_ms()));
+    assert(edge_modbus_gateway_describe(app->gateway.map, platform, sample.device_id,
+                                        "word", &last, edge_monotonic_ms()));
+    input->order.addresses.size = 4;
+    put_word(input->order.addresses.bytes, (uint16_t)last.address);
+    put_word(input->order.addresses.bytes + 2, (uint16_t)first.address);
+    edge_ws_handle_gateway_request(session, &app->messages.inbound);
+    assert(edge_gateway_busy(app) && replies == 3);
+    edge_gateway_sample(app, platform, &sample);
+    memset(input, 0, sizeof(*input));
+    id(&input->request_id, 5);
+    input->has_settings = true;
+    input->settings = *settings;
+    input->settings.enabled = false;
+    edge_ws_handle_gateway_request(session, &app->messages.inbound);
+    assert(!output->success && output->request_id.bytes[0] == 5 && edge_gateway_busy(app));
+    finish_gateway_jobs(test);
+    assert(replies == 5 && output->success && output->order_applied && output->request_id.bytes[0] == 4);
+    assert(edge_modbus_gateway_describe(app->gateway.map, platform, sample.device_id,
+                                        "word", &last, edge_monotonic_ms()));
+    assert(last.address == first.address && !strcmp(last.value, "93") && *saves == 1);
+
+    memset(input, 0, sizeof(*input));
+    id(&input->request_id, 6);
+    input->has_settings = true;
+    input->settings = *settings;
+    input->settings.enabled = false;
+    input->include_points = true;
+    input->limit = 2;
+    edge_ws_handle_gateway_request(session, &app->messages.inbound);
+    assert(edge_gateway_busy(app) && app->gateway.server && replies == 5);
+    memset(input, 0, sizeof(*input));
+    finish_gateway_jobs(test);
+    assert(*saves == 2 && replies == 6 && output->success && output->request_id.bytes[0] == 6);
+    assert(!app->gateway.server && !app->gateway.map && !output->settings.enabled);
+    assert(output->points_count == 2 && !strcmp(output->points[0].state, "gateway_disabled"));
+    assert(access("map.csv", F_OK) != 0 && errno == ENOENT);
+
+    /* Shutdown can race validation, but must not turn it into a new write. */
+    memset(input, 0, sizeof(*input));
+    id(&input->request_id, 8);
+    input->has_settings = true;
+    input->settings = *settings;
+    edge_ws_handle_gateway_request(session, &app->messages.inbound);
+    finish_refresh();
+    app->stopping = true;
+    finish_gateway_jobs(test);
+    assert(*saves == 2 && replies == 6 && !app->config.gateway.enabled);
+    edge_gateway_migrate(app);
+    assert(!app->gateway.migrating);
     save_allowed = false;
+}
+
+static const char *reject_settings(fixture *test, const iot_edge_v1_ModbusGatewaySettings *settings) {
+    edge_app *app = test->app;
+    iot_edge_v1_ModbusGatewayRequest *input = &app->messages.inbound.payload.modbus_gateway_request;
+    input->settings = *settings;
+    input->has_settings = true;
+    id(&input->request_id, 17);
+    unsigned before = replies;
+    edge_ws_handle_gateway_request(&app->sessions[0], &app->messages.inbound);
+    finish_refresh();
+    assert(edge_gateway_busy(app) && before == replies);
+    finish_gateway_jobs(test);
+    const iot_edge_v1_ModbusGatewayResult *result = &app->messages.outbound.payload.modbus_gateway_result;
+    assert(replies == before + 1 && !result->success && result->request_id.bytes[0] == 17);
+    return result->message;
 }
 
 static void verify_settings_rollback(void) {
@@ -994,7 +1129,12 @@ static void verify_settings_rollback(void) {
     edge_app *app = test.app;
     app->config.gateway.enabled = true;
     app->config.gateway.port = test.gateway_port;
+    app->config.gateway.unit_id = 1;
+    strcpy(app->config.gateway.interface_name, "lan");
     app->config.platform_count = 1;
+    app->sessions[0].app = app;
+    app->sessions[0].identity.epoch = 41;
+    app->sessions[0].identity.enrolled = app->sessions[0].websocket_open = true;
     app->gateway.network_available = true;
     app->gateway.ifindex = lan.ifindex;
     strcpy(app->gateway.device, "lo");
@@ -1014,18 +1154,24 @@ static void verify_settings_rollback(void) {
     close(reserve);
     iot_edge_v1_ModbusGatewaySettings settings = {.enabled = true, .port = fault_port};
     strcpy(settings.interface_name, "lan");
-    char error[257] = {0};
     block_gateway_bind = true;
-    assert(!edge_gateway_settings(app, &settings, &lan, error, sizeof(error)));
-    assert(strstr(error, "绑定") && stat("map", &after) == 0 && after.st_ino == before.st_ino);
+    assert(strstr(reject_settings(&test, &settings), "绑定"));
+    assert(stat("map", &after) == 0 && after.st_ino == before.st_ino);
     block_gateway_bind = false;
-    assert(!edge_gateway_settings(app, &settings, &lan, error, sizeof(error)));
-    assert(strstr(error, "保存网关配置"));
+    assert(strstr(reject_settings(&test, &settings), "保存网关配置"));
+    assert(stat("map", &after) == 0 && after.st_ino == before.st_ino);
+    interrupt_save = true;
+    assert(strstr(reject_settings(&test, &settings), "进程异常"));
+    interrupt_save = false;
     assert(stat("map", &after) == 0 && after.st_ino == before.st_ino);
     assert(access("map.previous", F_OK) != 0 && errno == ENOENT);
     assert(rename("map", "saved") == 0);
-    assert(!edge_gateway_settings(app, &settings, &lan, error, sizeof(error)));
-    assert(strstr(error, "保存网关配置") && access("map", F_OK) != 0 && errno == ENOENT);
+    assert(strstr(reject_settings(&test, &settings), "保存网关配置"));
+    assert(access("map", F_OK) != 0 && errno == ENOENT);
+    interrupt_save = true;
+    assert(strstr(reject_settings(&test, &settings), "进程异常"));
+    interrupt_save = false;
+    assert(access("map", F_OK) != 0 && errno == ENOENT);
     assert(rename("saved", "map") == 0);
     assert(app->config.gateway.port == test.gateway_port);
     expect_read(&test, north, 2U, 0U, 1U, expected);
@@ -1041,9 +1187,19 @@ static void verify_same_interface_event_preserves_recovery(void) {
     setup(&test, false, PLC_ONLY, false, false, 1.0);
     test.app->config.gateway.enabled = true;
     test.app->config.gateway.port = test.gateway_port;
-    strcpy(test.app->config.gateway.interface_name, "lan");
+    strcpy(test.app->config.lan_interface, "lo");
     strcpy(test.app->gateway.device, "lo");
     test.app->gateway.ifindex = lan.ifindex;
+    save_allowed = true;
+    fault_port = test.gateway_port;
+    edge_gateway_migrate(test.app);
+    edge_gateway_network_changed(test.app, true);
+    assert(!resolve_callback && !test.app->config.gateway.interface_name[0]);
+    finish_gateway_jobs(&test);
+    assert(!strcmp(test.app->config.gateway.interface_name, "lan"));
+    finish_refresh();
+    finish_gateway_jobs(&test);
+    save_allowed = false;
     const int existing = connect_north(&test);
     const uint16_t expected[] = {7U};
     expect_read(&test, existing, 1U, 0U, 1U, expected);
@@ -1062,6 +1218,7 @@ static void verify_same_interface_event_preserves_recovery(void) {
     edge_gateway_network_changed(test.app, true);
     finish_refresh(); /* A change in flight requires one more fresh answer. */
     finish_refresh();
+    finish_gateway_jobs(&test);
     expect_read(&test, existing, 2U, 0U, 1U, expected);
     block_gateway_bind = false;
     const uint64_t retry_until = edge_monotonic_ms() + 2000U;
@@ -1076,8 +1233,12 @@ static void verify_same_interface_event_preserves_recovery(void) {
 }
 
 int main(void) {
+    main_pid = getpid();
+    saves = mmap(NULL, sizeof(*saves), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    assert(saves != MAP_FAILED);
     verify_settings_rollback();
     verify_same_interface_event_preserves_recovery();
+    assert(!munmap(saves, sizeof(*saves)));
     verify_derived_gateway(false);
     verify_derived_gateway(true);
     verify_derived_external_io();

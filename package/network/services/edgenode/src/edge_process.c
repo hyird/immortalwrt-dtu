@@ -188,26 +188,11 @@ bool edge_process_reap_nonblock(pid_t *pid) {
     return false;
 }
 
-static bool exited(int fd, unsigned grace_ms) {
-    return fd >= 0 && grace_ms &&
-           edge_process_wait_readable(fd, edge_monotonic_ms() + grace_ms) == 1;
-}
-
-void edge_process_stop_child(pid_t *pid, unsigned drain_ms, unsigned term_ms) {
-    if (edge_process_reap_nonblock(pid))
-        return;
-    const int fd = edge_process_pidfd_open(*pid);
-    if (!exited(fd, drain_ms)) {
-        if (term_ms)
-            (void)kill(*pid, SIGTERM);
-        if (!exited(fd, term_ms)) {
-            (void)kill(*pid, SIGKILL);
-            (void)exited(fd, 1000U);
-        }
+void edge_process_stop_child(pid_t *pid) {
+    if (!edge_process_reap_nonblock(pid)) {
+        (void)kill(*pid, SIGKILL);
+        *pid = 0;
     }
-    if (fd >= 0)
-        close(fd);
-    (void)edge_process_reap_nonblock(pid);
 }
 
 void edge_process_kill_group(pid_t pid, int signal_number) {

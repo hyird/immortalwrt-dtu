@@ -9,6 +9,10 @@
 
 #include "log.h"
 #include "edge_log_store.h"
+#include "edge_syslog.h"
+#include <errno.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/file.h>
 
 static int64_t clock_ms = 1000;
@@ -232,7 +236,29 @@ static void test_concurrent_log_write(void) {
   }
 }
 
+static void test_stalled_logd(void) {
+  const struct sockaddr_un address = {.sun_family = AF_UNIX, .sun_path = EDGE_SYSLOG_PATH};
+  int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+  assert(fd >= 0);
+  unlink(address.sun_path);
+  assert(!bind(fd, (const struct sockaddr *)&address, sizeof(address)));
+  alarm(3);
+  errno = EBUSY;
+  edge_syslog(LOG_WARNING, "busy: %m");
+  assert(errno == EBUSY);
+  char message[1024] = {0};
+  assert(recv(fd, message, sizeof(message) - 1, 0) > 0);
+  assert(!strncmp(message, "<28>", 4) && strstr(message, "edgenode[") && strstr(message, strerror(EBUSY)));
+  for (unsigned i = 0; i < 4096; ++i)
+    edge_syslog(LOG_INFO, "saturated %u", i);
+  close(fd);
+  unlink(address.sun_path);
+  edge_syslog(LOG_ERR, "logd absent");
+  alarm(0);
+}
+
 int main(void) {
+  test_stalled_logd();
   test_log_lease();
   test_busy_journals();
   test_local_diagnostics_do_not_enter_log_api();

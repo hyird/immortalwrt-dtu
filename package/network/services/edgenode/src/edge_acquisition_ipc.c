@@ -14,7 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <syslog.h>
+#include "edge_syslog.h"
 
 typedef struct pending_packet {
     struct pending_packet *next;
@@ -207,6 +207,11 @@ bool edge_acquisition_set_external_io(edge_acquisition *acquisition,
     if (!acquisition || !platform_id ||
         !send_flag(acquisition, EDGE_ACQUISITION_CONTROL_EXTERNAL_IO_ENABLE, platform_id, enabled))
         return false;
+    edge_acq_apply_external_io(acquisition, platform_id, enabled);
+    return true;
+}
+
+void edge_acq_apply_external_io(edge_acquisition *acquisition, const uint8_t platform_id[16], bool enabled) {
     acquisition->io_enabled = false;
     for (size_t i = 0; i < acquisition->platform_count; ++i) {
         if (!memcmp(acquisition->platform_ids[i], platform_id, 16U))
@@ -216,7 +221,6 @@ bool edge_acquisition_set_external_io(edge_acquisition *acquisition,
     for (size_t i = 0; i < acquisition->device_count; ++i)
         if (!memcmp(acquisition->devices[i].platform_id, platform_id, 16U))
             acquisition->devices[i].external_io_enabled = enabled;
-    return true;
 }
 
 void edge_acq_ipc_stop(edge_acquisition *acquisition) {
@@ -351,7 +355,7 @@ static void worker_sample(void *context, const uint8_t platform_id[16],
         EDGE_ACQUISITION_EVENT_SAMPLE, platform_id, sizeof(*sample));
     message->payload.sample = *sample;
     if (!transmit(acquisition, 0))
-        syslog(LOG_WARNING, "Modbus gateway sample not delivered: acquisition backpressure");
+        edge_syslog(LOG_WARNING, "Modbus gateway sample not delivered: acquisition backpressure");
 }
 
 static void worker_debug(void *context, const uint8_t platform_id[16],
@@ -361,14 +365,14 @@ static void worker_debug(void *context, const uint8_t platform_id[16],
         EDGE_ACQUISITION_EVENT_DEBUG, platform_id, 0U);
     pb_ostream_t stream = pb_ostream_from_buffer(message->payload.telemetry, sizeof(message->payload.telemetry));
     if (!pb_encode(&stream, iot_edge_v1_RawPacket_fields, packet)) {
-        syslog(LOG_WARNING, "debug packet dropped: worker encoding limit");
+        edge_syslog(LOG_WARNING, "debug packet dropped: worker encoding limit");
         edge_log_local_fault(platform_id, NULL, 0U,
                              EDGE_LOCAL_FAULT_WORKER_ENCODE, 2U);
         return;
     }
     message->payload_size = (uint32_t)stream.bytes_written;
     if (!transmit(acquisition, MSG_DONTWAIT)) {
-        syslog(LOG_WARNING, "debug packet dropped: acquisition worker backpressure");
+        edge_syslog(LOG_WARNING, "debug packet dropped: acquisition worker backpressure");
         edge_log_local_fault(platform_id, NULL, 0U, EDGE_LOCAL_FAULT_WORKER_SEND, 3U);
     }
 }
@@ -390,7 +394,7 @@ static edge_local_report_result publish_record(edge_acquisition *acquisition, ed
                                                  sizeof(message->payload.telemetry));
     if (!pb_encode(&stream, iot_edge_v1_TelemetryRecord_fields, record)) {
         if (!sl651)
-            syslog(LOG_ERR, "cannot encode complete telemetry record: %s", PB_GET_ERROR(&stream));
+            edge_syslog(LOG_ERR, "cannot encode complete telemetry record: %s", PB_GET_ERROR(&stream));
         edge_log_local_fault(message->platform_id, id, (unsigned)record->protocol,
                              EDGE_LOCAL_FAULT_WORKER_ENCODE, 1U);
         return EDGE_LOCAL_REPORT_INVALID;
@@ -482,7 +486,7 @@ static bool dispatch_control(edge_acquisition *acquisition, bool *stop) {
         acquisition->gateway_enabled = message->payload.telemetry[0] != 0;
         break;
     case EDGE_ACQUISITION_CONTROL_EXTERNAL_IO_ENABLE:
-        edge_acquisition_set_external_io(acquisition, platform, message->payload.telemetry[0] != 0);
+        edge_acq_apply_external_io(acquisition, platform, message->payload.telemetry[0] != 0);
         break;
     case EDGE_ACQUISITION_CONTROL_RAW_TELEMETRY:
         edge_acq_apply_telemetry_format(acquisition, platform, message->payload.telemetry[0] != 0);
@@ -565,7 +569,7 @@ static void receive_record(edge_acquisition *acquisition, const edge_acquisition
     iot_edge_v1_TelemetryRecord record = iot_edge_v1_TelemetryRecord_init_zero;
     pb_istream_t stream = pb_istream_from_buffer(message->payload.telemetry, message->payload_size);
     if (!pb_decode(&stream, iot_edge_v1_TelemetryRecord_fields, &record)) {
-        syslog(LOG_ERR, "cannot decode telemetry from acquisition worker");
+        edge_syslog(LOG_ERR, "cannot decode telemetry from acquisition worker");
         edge_log_local_fault(message->platform_id, NULL, 0U, EDGE_LOCAL_FAULT_PARENT_DECODE, 1U);
     } else if (acquisition->callbacks.telemetry(acquisition->callback_context, message->platform_id, &record)) {
         if (message->type == EDGE_ACQUISITION_EVENT_EXTERNAL_IO &&

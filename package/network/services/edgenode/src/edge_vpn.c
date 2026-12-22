@@ -223,7 +223,7 @@ static bool split_endpoint(const char *input, unsigned fallback_port,
 static bool write_atomic(const char *path, const char *content) {
     char temporary[256];
     return edge_file_pid_path(temporary, sizeof(temporary), path) &&
-           edge_file_write_atomic(path, temporary, content, strlen(content));
+           edge_file_write_atomic(path, temporary, content, strlen(content), true);
 }
 
 

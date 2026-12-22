@@ -26,6 +26,8 @@ struct edge_app {
     edge_config_commit commits[EDGE_MAX_PLATFORMS];
     size_t commit_count;
     struct acquisition_plan *plan;
+    edge_task publication;
+    bool stopping, started;
     struct ev_io traffic_io;
     ev_io traffic_query;
     ev_timer traffic_timeout;
@@ -45,5 +47,7 @@ size_t edge_app_sources(
     edge_acquisition_source sources[EDGE_MAX_PLATFORMS]);
 
 void edge_app_acquisition_init(edge_app *app);
+void edge_app_acquisition_start(edge_app *app);
+void edge_app_ready(edge_app *app);
 void edge_app_sync_acquisition_io(edge_app *app);
 void edge_app_acquisition_close(edge_app *app);

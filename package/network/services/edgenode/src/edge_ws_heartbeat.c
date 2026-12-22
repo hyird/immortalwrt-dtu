@@ -3,7 +3,6 @@
 #include "edge_ws_handlers.h"
 #include "edge_ws_system.h"
 #include "edge_network.h"
-#include "edge_capability.h"
 #include "edge_modem.h"
 #include "edge_util.h"
 #include "edge_version.h"
@@ -11,7 +10,7 @@
 #include <string.h>
 #include <sys/sysinfo.h>
 #include <sys/utsname.h>
-#include <syslog.h>
+#include "edge_syslog.h"
 #include <unistd.h>
 
 static void propagate_clock_loss(edge_session *session, bool was_valid) {
@@ -81,7 +80,7 @@ bool edge_ws_send_hello(edge_session *session) {
     hello->supports_tcp = true;
     hello->supports_serial = true;
     hello->supports_network_config = true;
-    hello->supports_terminal = edge_capability_has_terminal();
+    hello->supports_terminal = config->terminal_available;
     hello->supports_firmware_update = true;
     hello->supports_firmware_stream = true;
     hello->supports_sparse_heartbeat = true;
@@ -89,7 +88,7 @@ bool edge_ws_send_hello(edge_session *session) {
     hello->supports_command_start_before = true;
     hello->supports_device_config = true;
     hello->supports_raw_telemetry = true;
-    hello->supports_external_io = access("/etc/init.d/dtu-io", X_OK) == 0;
+    hello->supports_external_io = config->external_io_available;
     hello->supports_external_io_milliamps = hello->supports_external_io;
     hello->supports_modbus_gateway = true;
     hello->supports_modbus_gateway_order = true;
@@ -163,6 +162,7 @@ static bool send_heartbeat(edge_session *session) {
     if (!edge_ws_send_envelope(session, envelope))
         goto failed;
     session->heartbeat.last_report_ms = edge_monotonic_ms();
+    edge_app_status_changed(session->app);
     if (session->heartbeat.initial_pending) {
         session->heartbeat.initial_pending = false;
         ev_timer_again(edge_ws_loop(session), &session->heartbeat.timer);
@@ -182,9 +182,29 @@ failed:
     return false;
 }
 
+/* Conntrack and VPN collection run in parallel. Coalesce report requests
+ * (including preflash flushes) until both have replied or timed out. Only
+ * then start the clock probe; the sample/ACK windows remain parent-owned. */
+static bool awaiting_counters(const edge_session *session) {
+    return session->heartbeat.awaiting_traffic || edge_ws_vpn_sample_pending(session);
+}
+
+static bool request_heartbeat(edge_session *session) {
+    if (awaiting_counters(session))
+        return true;
+    const bool vpn = edge_ws_vpn_request_sample(session);
+    return edge_app_request_traffic(session) || vpn || send_heartbeat(session);
+}
+
+void edge_ws_vpn_sample_ready(edge_session *session) {
+    if (!session->heartbeat.awaiting_traffic)
+        (void)send_heartbeat(session);
+}
+
 void edge_ws_traffic_ready(edge_session *session) {
     session->heartbeat.awaiting_traffic = false;
-    (void)send_heartbeat(session);
+    if (!edge_ws_vpn_sample_pending(session))
+        (void)send_heartbeat(session);
 }
 
 void edge_ws_start_status_reports(edge_session *session, unsigned interval, bool immediate) {
@@ -194,12 +214,14 @@ void edge_ws_start_status_reports(edge_session *session, unsigned interval, bool
     ev_timer_set(&session->heartbeat.timer, (ev_tstamp)interval, (ev_tstamp)interval);
     /* Keep the regular timer as a fallback even if enqueue failed without
      * outstanding transport credit. HelloAck already handles outbox/rollback. */
-    if (!immediate || edge_app_request_traffic(session) || !send_heartbeat(session))
+    if (immediate)
+        (void)request_heartbeat(session);
+    if (!immediate || session->heartbeat.initial_pending)
         ev_timer_start(edge_ws_loop(session), &session->heartbeat.timer);
 }
 
 bool edge_ws_send_status_report(edge_session *session) {
-    if (!edge_app_request_traffic(session) && !send_heartbeat(session))
+    if (!request_heartbeat(session))
         return false;
     edge_ws_send_outbox_window(session);
     (void)edge_ws_report_network_rollback(session->app, NULL);
@@ -222,7 +244,7 @@ void edge_ws_report_transport_writable(void *context) {
     edge_ws_capability_transport_writable(session);
     if (session->terminal.open && session->terminal.on_writable != NULL)
         session->terminal.on_writable(session);
-    if (session->heartbeat.initial_pending && !session->heartbeat.awaiting_traffic)
+    if (session->heartbeat.initial_pending && !awaiting_counters(session))
         (void)send_heartbeat(session);
     edge_ws_send_pending_modem_result(session);
     edge_ws_firmware_writable(session);
@@ -254,7 +276,8 @@ void edge_ws_handle_hello_ack(edge_session *session, const iot_edge_v1_HelloAck 
     session->identity.epoch = ack->session_epoch;
     session->identity.enrolled = true;
     session->identity.raw_telemetry = ack->raw_telemetry;
-    session->identity.external_io = ack->external_io && ack->raw_telemetry && access("/etc/init.d/dtu-io", X_OK) == 0;
+    session->identity.external_io = ack->external_io && ack->raw_telemetry &&
+                                    edge_ws_node_config(session)->external_io_available;
     session->identity.node_io = session->identity.external_io && ack->node_io;
     if (!edge_acquisition_set_raw_telemetry(edge_app_acquisition(session->app),
                                            session->platform.config->id, session->identity.raw_telemetry)) {
@@ -265,7 +288,7 @@ void edge_ws_handle_hello_ack(edge_session *session, const iot_edge_v1_HelloAck 
         edge_ws_transport_close(&session->transport, 1002, "cannot activate external IO");
         return;
     }
-    syslog(LOG_INFO, "platform %s enrollment approved on existing WebSocket",
+    edge_syslog(LOG_INFO, "platform %s enrollment approved on existing WebSocket",
            session->platform.config->name);
     const unsigned heartbeat = ack->heartbeat_interval_sec != 0U
                                    ? ack->heartbeat_interval_sec

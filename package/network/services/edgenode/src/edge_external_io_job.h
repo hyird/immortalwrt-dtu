@@ -4,6 +4,9 @@
 
 #include <sys/types.h>
 
+/* Includes the unbounded libubus greeting and lookup as well as the 1 s RPC. */
+#define EDGE_EXTERNAL_IO_DEADLINE_MS 1500U
+
 typedef struct {
     pid_t pid;
     int fd;
@@ -20,5 +23,6 @@ typedef struct {
 bool edge_external_io_start(edge_external_io_job *job, const char *socket_path,
                             const char *channel, bool value,
                             edge_external_io_permit_write permit, void *context);
+bool edge_external_io_watch_start(edge_external_io_job *job, const char *socket_path);
 bool edge_external_io_collect(edge_external_io_job *job, edge_external_io_reply *reply);
 void edge_external_io_cancel(edge_external_io_job *job);

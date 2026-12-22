@@ -24,6 +24,7 @@ typedef struct {
     uint64_t output_sequence;
     uint64_t output_deadline_ms, input_deadline_ms;
     uint64_t input_ack_sequence;
+    bool opening;
     bool open;
     bool output_sent;
 } edge_ws_terminal_state;

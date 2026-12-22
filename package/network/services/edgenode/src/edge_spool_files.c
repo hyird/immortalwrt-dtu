@@ -8,7 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <syslog.h>
+#include "edge_syslog.h"
 #include <unistd.h>
 
 bool spool_path(char *output, size_t capacity, const char *left, const char *right) {
@@ -77,7 +77,7 @@ bool spool_file_publish(const spool_file *file) {
     }
     if (!spool_sync_directory(file->directory)) {
         if ((replacing ? rename(previous, file->path) : unlink(file->path)) != 0)
-            syslog(LOG_ERR, "cannot restore spool file %s", file->path);
+            edge_syslog(LOG_ERR, "cannot restore spool file %s", file->path);
         spool_sync_directory(file->directory);
         return false;
     }
@@ -101,26 +101,28 @@ uint8_t *spool_read_file(const char *path, size_t maximum, size_t *size, bool *i
     uint8_t *data = malloc((size_t)info.st_size);
     if (data == NULL)
         return NULL;
-    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) {
+    if (!spool_read_into(path, data, (size_t)info.st_size)) {
         free(data);
         return NULL;
     }
+    *size = (size_t)info.st_size;
+    return data;
+}
+
+bool spool_read_into(const char *path, uint8_t *data, size_t size) {
+    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0)
+        return false;
     size_t offset = 0U;
-    while (offset < (size_t)info.st_size) {
-        const ssize_t count = read(fd, data + offset, (size_t)info.st_size - offset);
+    while (offset < size) {
+        const ssize_t count = read(fd, data + offset, size - offset);
         if (count < 0 && errno == EINTR)
             continue;
-        if (count <= 0) {
-            close(fd);
-            free(data);
-            return NULL;
-        }
+        if (count <= 0) break;
         offset += (size_t)count;
     }
     close(fd);
-    *size = offset;
-    return data;
+    return offset == size;
 }
 
 bool spool_remove_tree(const char *path) {

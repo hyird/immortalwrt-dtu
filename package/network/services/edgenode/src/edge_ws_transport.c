@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <syslog.h>
+#include "edge_syslog.h"
 
 #if defined(LWS_WITHOUT_EXTENSIONS) || !defined(LWS_WITH_LIBEV)
 #error "EdgeNode requires libwebsockets permessage-deflate and built-in libev support"
@@ -123,7 +123,7 @@ static int websocket_callback(struct lws *socket, enum lws_callback_reasons reas
         const int fd = lws_get_socket_fd(socket);
         if (fd < 0 || setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT,
                                  &timeout, sizeof(timeout)) != 0) {
-            syslog(LOG_ERR, "cannot configure websocket TCP user timeout: %s",
+            edge_syslog(LOG_ERR, "cannot configure websocket TCP user timeout: %s",
                    fd < 0 ? "socket unavailable" : strerror(errno));
             return -1;
         }

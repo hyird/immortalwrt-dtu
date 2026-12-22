@@ -69,6 +69,11 @@ size_t edge_modbus_gateway_reply(const edge_modbus_gateway *gateway, const uint8
  * Set on a prepared map before replace, never mutate a live map. */
 bool edge_modbus_gateway_set_unit_id(edge_modbus_gateway *gateway, uint32_t unit_id);
 
+/* Reserve the bound socket, but don't dispatch clients before persistence succeeds. */
+edge_modbus_gateway_server *edge_modbus_gateway_reserve(struct ev_loop *loop,
+                                                       edge_modbus_gateway *gateway,
+                                                       const char *interface_name, uint16_t port);
+void edge_modbus_gateway_start(edge_modbus_gateway_server *server);
 edge_modbus_gateway_server *edge_modbus_gateway_listen(struct ev_loop *loop,
                                                        edge_modbus_gateway *gateway,
                                                        const char *interface_name, uint16_t port);

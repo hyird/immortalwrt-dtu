@@ -16,6 +16,7 @@ void edge_ws_report_transport_writable(void *context);
 
 /* Report snapshots and scheduling */
 void edge_ws_reports_init(edge_app *app);
+void edge_ws_reports_stop(edge_app *app);
 void edge_ws_initial_reports(edge_session *session);
 void edge_ws_clear_report_snapshots(edge_session *session);
 void edge_ws_network_inventory_changed(void *context);

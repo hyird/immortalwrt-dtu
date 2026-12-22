@@ -50,11 +50,11 @@ static void test_stopped_child(void) {
     assert(signal(SIGTERM, SIG_DFL) != SIG_ERR);
     const int pidfd = edge_process_pidfd_open(child);
     assert(pidfd >= 0);
-    const uint64_t started = monotonic_ms();
-    edge_process_stop_child(&child, 20U, 20U);
-    const uint64_t elapsed = monotonic_ms() - started;
-    assert(child == 0 && elapsed >= 40U && elapsed < 1000U);
+    pid_t owner = child;
+    edge_process_stop_child(&child);
+    assert(child == 0);
     assert(edge_process_wait_readable(pidfd, monotonic_ms() + 500U) == 1);
+    assert(edge_process_reap_nonblock(&owner) && !owner);
     close(pidfd);
 }
 

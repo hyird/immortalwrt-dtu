@@ -1,13 +1,16 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "edge_terminal.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <pty.h>
 #include <signal.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -19,6 +22,7 @@
 typedef struct {
     bool active;
     int master;
+    int startup_fd;
     pid_t child;
     int32_t exit_code;
     size_t drain_remaining;
@@ -81,7 +85,8 @@ static terminal_state *terminal_from_field(const void *field) {
     memcpy(&size, field, sizeof(size));
     if (size != 16U)
         return NULL;
-    return find_terminal((const uint8_t *)field + sizeof(size));
+    terminal_state *terminal = find_terminal((const uint8_t *)field + sizeof(size));
+    return terminal && terminal->startup_fd < 0 ? terminal : NULL;
 }
 
 static terminal_state *available_terminal(void) {
@@ -92,13 +97,83 @@ static terminal_state *available_terminal(void) {
     return NULL;
 }
 
-pid_t edge_terminal_open(const iot_edge_v1_TerminalOpen *request,
-                         char *error, size_t error_size) {
+/* The child owns all PTY setup, including opening devpts. Pass the configured
+ * master first; only a subsequent close-on-exec EOF completes the handshake. */
+typedef union {
+    struct cmsghdr align;
+    unsigned char bytes[CMSG_SPACE(sizeof(int))];
+} terminal_control;
+
+static void send_master(int channel, int master) {
+    char ready = 'R';
+    struct iovec part = {.iov_base = &ready, .iov_len = 1};
+    terminal_control control = {0};
+    struct msghdr message = {
+        .msg_iov = &part, .msg_iovlen = 1,
+        .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes),
+    };
+    struct cmsghdr *item = CMSG_FIRSTHDR(&message);
+    item->cmsg_level = SOL_SOCKET;
+    item->cmsg_type = SCM_RIGHTS;
+    item->cmsg_len = CMSG_LEN(sizeof(master));
+    memcpy(CMSG_DATA(item), &master, sizeof(master));
+    if (sendmsg(channel, &message, MSG_NOSIGNAL) != 1)
+        _exit(126);
+}
+
+/* A daemon may have started with one or more standard streams closed. */
+static int above_stdio(int fd) {
+    if (fd > STDERR_FILENO)
+        return fd;
+    const int copy = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    if (copy < 0)
+        _exit(126);
+    close(fd);
+    return copy;
+}
+
+static _Noreturn void start_shell(int channel, pid_t parent,
+                                  const iot_edge_v1_TerminalOpen *request) {
+    edge_process_reset_signals();
+    if (!edge_process_bind_parent(parent, SIGKILL, NULL))
+        _exit(126);
+    edge_process_close_inherited_fds(channel);
+    channel = above_stdio(channel);
     if (!edge_capability_has_terminal()) {
-        edge_set_error(error, error_size, "terminal PTY is unavailable");
-        return -1;
+        (void)send(channel, "U", 1, MSG_NOSIGNAL);
+        _exit(126);
     }
-    if (request == NULL || request->terminal_id.size != 16U ||
+    const struct winsize size = {
+        .ws_row = (unsigned short)request->rows,
+        .ws_col = (unsigned short)request->columns,
+    };
+    int master, slave;
+    if (openpty(&master, &slave, NULL, NULL, NULL) < 0)
+        _exit(126);
+    master = above_stdio(master);
+    slave = above_stdio(slave);
+    if (setsid() < 0 || ioctl(slave, TIOCSCTTY, 0) < 0 ||
+        ioctl(slave, TIOCSWINSZ, &size) < 0 ||
+        dup2(slave, STDIN_FILENO) < 0 || dup2(slave, STDOUT_FILENO) < 0 ||
+        dup2(slave, STDERR_FILENO) < 0 || fcntl(master, F_SETFL, O_NONBLOCK) < 0 ||
+        setenv("TERM", "xterm-256color", 1) < 0)
+        _exit(126);
+    close(slave);
+    send_master(channel, master);
+    close(master);
+#ifdef EDGENODE_TERMINAL_TEST
+    const char *shell = edge_terminal_test_shell();
+#else
+    const char *shell = "/bin/ash";
+#endif
+    execl(shell, "ash", "-l", (char *)NULL);
+    (void)send(channel, "E", 1, MSG_NOSIGNAL);
+    _exit(127);
+}
+
+pid_t edge_terminal_open(const iot_edge_v1_TerminalOpen *request, int *startup_fd,
+                         char *error, size_t error_size) {
+    if (!startup_fd || request == NULL || request->terminal_id.size != 16U ||
         request->columns < 20U || request->columns > 500U ||
         request->rows < 5U || request->rows > 200U) {
         edge_set_error(error, error_size, "terminal request is invalid");
@@ -113,37 +188,65 @@ pid_t edge_terminal_open(const iot_edge_v1_TerminalOpen *request,
         edge_set_error(error, error_size, "terminal capacity reached");
         return -1;
     }
-    struct winsize size = {
-        .ws_row = (unsigned short)request->rows,
-        .ws_col = (unsigned short)request->columns,
-    };
-    int master = -1;
-    const pid_t child = forkpty(&master, NULL, NULL, &size);
-    if (child < 0) {
-        edge_set_error(error, error_size, "cannot open terminal pty");
+    int channel[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, channel)) {
+        edge_set_error(error, error_size, "cannot create terminal channel");
         return -1;
     }
-    if (child == 0) {
-        edge_process_close_inherited_fds(-1);
-        setenv("TERM", "xterm-256color", 1);
-        execl("/bin/ash", "ash", "-l", (char *)NULL);
-        _exit(127);
-    }
-    const int flags = fcntl(master, F_GETFL, 0);
-    if (flags < 0 || fcntl(master, F_SETFL, flags | O_NONBLOCK) != 0) {
-        close(master);
-        memset(terminal, 0, sizeof(*terminal));
-        terminal->child = child;
-        terminate_later(terminal);
-        edge_set_error(error, error_size, "cannot configure terminal pty");
+    const pid_t parent = getpid();
+    const pid_t child = fork();
+    if (child == 0)
+        start_shell(channel[1], parent, request);
+    close(channel[1]);
+    if (child < 0) {
+        close(channel[0]);
+        edge_set_error(error, error_size, "cannot start terminal shell");
         return -1;
     }
     memset(terminal, 0, sizeof(*terminal));
     terminal->active = true;
-    terminal->master = master;
+    terminal->master = -1;
+    terminal->startup_fd = channel[0];
     terminal->child = child;
     memcpy(terminal->id, request->terminal_id.bytes, sizeof(terminal->id));
+    *startup_fd = channel[0];
     return child;
+}
+
+edge_terminal_open_result edge_terminal_finish_open(const uint8_t terminal_id[16],
+                                                    char *error, size_t error_size) {
+    terminal_state *terminal = find_terminal(terminal_id);
+    if (!terminal || terminal->startup_fd < 0) {
+        edge_set_error(error, error_size, "terminal is not opening");
+        return EDGE_TERMINAL_OPEN_FAILED;
+    }
+    char status = 0;
+    struct iovec part = {.iov_base = &status, .iov_len = 1};
+    terminal_control control;
+    struct msghdr message = {
+        .msg_iov = &part, .msg_iovlen = 1,
+        .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes),
+    };
+    const ssize_t count = recvmsg(terminal->startup_fd, &message, MSG_CMSG_CLOEXEC);
+    if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+        return EDGE_TERMINAL_OPEN_PENDING;
+    if (count == 1 && status == 'R' && terminal->master < 0) {
+        const struct cmsghdr *item = CMSG_FIRSTHDR(&message);
+        if (item && item->cmsg_level == SOL_SOCKET && item->cmsg_type == SCM_RIGHTS &&
+            item->cmsg_len == CMSG_LEN(sizeof(int))) {
+            memcpy(&terminal->master, CMSG_DATA(item), sizeof(int));
+            return EDGE_TERMINAL_OPEN_PENDING;
+        }
+    }
+    if (count == 0 && terminal->master >= 0 &&
+        !edge_process_reap_nonblock(&terminal->child)) {
+        close(terminal->startup_fd);
+        terminal->startup_fd = -1;
+        return EDGE_TERMINAL_OPEN_READY;
+    }
+    edge_set_error(error, error_size, status == 'U' ? "terminal PTY is unavailable" :
+                   status == 'E' ? "cannot execute terminal shell" : "cannot open terminal pty");
+    return EDGE_TERMINAL_OPEN_FAILED;
 }
 
 bool edge_terminal_child_exited(const uint8_t terminal_id[16], pid_t child, int status) {
@@ -165,7 +268,7 @@ edge_terminal_input_result edge_terminal_flush(const uint8_t terminal_id[16],
     if (acked_sequence != NULL)
         *acked_sequence = 0U;
     terminal_state *terminal = find_terminal(terminal_id);
-    if (terminal == NULL)
+    if (terminal == NULL || terminal->startup_fd >= 0)
         return EDGE_TERMINAL_INPUT_ERROR;
     if (terminal->pending_input_size == 0U)
         return EDGE_TERMINAL_INPUT_IDLE;
@@ -238,14 +341,17 @@ void edge_terminal_close(const uint8_t terminal_id[16]) {
     terminal_state *terminal = find_terminal(terminal_id);
     if (terminal == NULL)
         return;
-    close(terminal->master);
+    if (terminal->startup_fd >= 0)
+        close(terminal->startup_fd);
+    if (terminal->master >= 0)
+        close(terminal->master);
     terminal->master = -1;
     terminate_later(terminal);
 }
 
 int edge_terminal_fd(const uint8_t terminal_id[16]) {
     const terminal_state *terminal = find_terminal(terminal_id);
-    return terminal != NULL ? terminal->master : -1;
+    return terminal != NULL && terminal->startup_fd < 0 ? terminal->master : -1;
 }
 
 bool edge_terminal_has_pending_input(const uint8_t terminal_id[16]) {
@@ -267,6 +373,7 @@ bool edge_terminal_test_attach(int master, const uint8_t terminal_id[16]) {
     memset(terminal, 0, sizeof(*terminal));
     terminal->active = true;
     terminal->master = master;
+    terminal->startup_fd = -1;
     terminal->child = -1;
     memcpy(terminal->id, terminal_id, sizeof(terminal->id));
     return true;
@@ -278,7 +385,7 @@ ssize_t edge_terminal_read(const uint8_t terminal_id[16], uint8_t *output, size_
     if (closed != NULL)
         *closed = false;
     terminal_state *terminal = find_terminal(terminal_id);
-    if (terminal == NULL || output == NULL || capacity == 0U)
+    if (terminal == NULL || terminal->startup_fd >= 0 || output == NULL || capacity == 0U)
         return 0;
     if (terminal->child == 0 && capacity > terminal->drain_remaining)
         capacity = terminal->drain_remaining;

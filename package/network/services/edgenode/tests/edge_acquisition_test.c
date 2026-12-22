@@ -71,6 +71,7 @@ static void gateway_sample(void *context, const uint8_t platform[16], const edge
 
 static bool raw_fixture;
 extern int64_t edge_test_io_ai_microamps;
+extern bool edge_test_io_change, edge_test_io_legacy;
 
 static bool telemetry(void *context, const uint8_t platform_id[16],
                       const iot_edge_v1_TelemetryRecord *record) {
@@ -134,6 +135,30 @@ static edge_runtime_config make_config(iot_edge_v1_ConfigItem values[3]) {
         .endpoint_count = 1U,
         .device_count = 1U,
     };
+}
+
+/* This fixture has no default libev loop to reap children after teardown. */
+static void destroy_fixture(edge_acquisition *runtime) {
+    pid_t child = edge_acquisition_child(runtime);
+    const int fd = child > 0 ? edge_process_pidfd_open(child) : -1;
+    edge_acquisition_destroy(runtime);
+    if (child > 0) {
+        assert(fd >= 0 && edge_process_wait_readable(fd, monotonic_ms() + 3000U) == 1);
+        close(fd);
+        assert(edge_process_reap_nonblock(&child));
+    }
+}
+
+static void stop_worker(edge_acquisition *acquisition) {
+    const int child = edge_acquisition_child(acquisition);
+    const int fd = child > 0 ? edge_process_pidfd_open(child) : -1;
+    edge_acquisition_retire(acquisition, monotonic_ms());
+    if (child > 0) {
+        assert(fd >= 0 && edge_process_wait_readable(fd, monotonic_ms() + 3000U) == 1);
+        close(fd);
+    }
+    edge_acquisition_tick(acquisition, monotonic_ms());
+    assert(!edge_acquisition_child(acquisition));
 }
 
 static void wait_for_status(edge_acquisition *acquisition) {
@@ -203,7 +228,7 @@ static void verify_shared_resources(void) {
                                         error, sizeof(error)));
     assert(edge_acquisition_device_count(acquisition) == 4U);
     assert(edge_acquisition_resource_count(acquisition) == 2U);
-    edge_acquisition_destroy(acquisition);
+    destroy_fixture(acquisition);
 }
 
 static bool sl651_allow_report, sl651_allow_command, sl651_expect_failure;
@@ -580,7 +605,7 @@ static void verify_sl651_commit(void) {
     }
     n = sl651_read(acquisition, fd, bytes, sizeof(bytes));
     assert(sl651_images && sl651_raw_frames >= 3 && n == 28 && bytes[n-3] == 4 && bytes[16] == 3);
-    close(fd); edge_acquisition_destroy(acquisition);
+    close(fd); destroy_fixture(acquisition);
 }
 
 static unsigned response_records, debug_values;
@@ -795,7 +820,7 @@ static void verify_complete_acquisition_record(bool s7, bool link_debug, bool de
         assert(recv(fd, &byte, 1U, MSG_PEEK | MSG_DONTWAIT) == -1 &&
                (errno == EAGAIN || errno == EWOULDBLOCK));
     }
-    edge_acquisition_destroy(acquisition);
+    destroy_fixture(acquisition);
     close(fd);
     close(listener);
 }
@@ -1096,10 +1121,10 @@ static void verify_s7_timeout_retry_over_loopback(void) {
     s7_send_read_response(fd, request, 0U, TEST_S7_RESPONSE_VALID);
     assert(wait_s7_activity_after(acquisition, first_activity_ms, 3000U));
     assert(s7_test_records == 1U); /* The initial complete scan was already enqueued. */
-    edge_acquisition_stop(acquisition);
+    stop_worker(acquisition);
     close(fd);
     close(listener);
-    edge_acquisition_destroy(acquisition);
+    destroy_fixture(acquisition);
 }
 
 static void verify_s7_invalid_response_retry_over_loopback(void) {
@@ -1172,10 +1197,10 @@ static void verify_s7_invalid_response_retry_over_loopback(void) {
         (void)poll(&event, 1U, 10);
     }
     assert(s7_test_records == 1U);
-    edge_acquisition_stop(acquisition);
+    stop_worker(acquisition);
     close(fd);
     close(listener);
-    edge_acquisition_destroy(acquisition);
+    destroy_fixture(acquisition);
 }
 
 static void verify_s7_full_and_invalid_scans(void) {
@@ -1257,7 +1282,7 @@ static void verify_s7_full_and_invalid_scans(void) {
             assert(s7_invalid_responses ==
                    (scenario == TEST_S7_RESPONSE_UNDECODABLE ? 0U : 1U));
         }
-        edge_acquisition_destroy(acquisition);
+        destroy_fixture(acquisition);
         if (fd >= 0)
             close(fd);
         close(listener);
@@ -1449,7 +1474,7 @@ static void verify_industrial_acquisition(iot_edge_v1_Protocol protocol, bool va
     industrial_invalid_second_value = false;
     if (fd >= 0)
         close(fd);
-    edge_acquisition_destroy(acquisition);
+    destroy_fixture(acquisition);
     close(listener);
 }
 
@@ -1538,7 +1563,7 @@ static void verify_stale_deadline_over_ipc(void) {
         assert(request_frame[7] == 3U);
     }
     close(peer);
-    edge_acquisition_destroy(acquisition);
+    destroy_fixture(acquisition);
     close(listener);
 }
 
@@ -1641,7 +1666,7 @@ static void verify_pty_partial_write_is_not_replayed(void) {
                deadline_ipc_ack_missing && command_bytes > 0U && command_bytes <= 8U);
     }
     close(fill_fd);
-    edge_acquisition_destroy(acquisition);
+    destroy_fixture(acquisition);
     close(master);
 }
 
@@ -1800,7 +1825,7 @@ static void verify_configured_cadence_over_loopback(bool s7, bool explicit_inter
     assert(fixture.last_sample_ms > 0);
     struct pollfd reconnect = {.fd = listener, .events = POLLIN};
     assert(poll(&reconnect, 1U, 0) == 0); /* Both reads reused the same session. */
-    edge_acquisition_destroy(acquisition);
+    destroy_fixture(acquisition);
     close(fd);
     close(listener);
 }
@@ -1938,7 +1963,7 @@ static void verify_modbus_incomplete_scan_not_reported(void) {
         usleep(10000U);
     }
     assert(complete_modbus_records > baseline_records);
-    edge_acquisition_destroy(acquisition);
+    destroy_fixture(acquisition);
     close(fd);
     close(listener);
 }
@@ -2038,7 +2063,7 @@ static void verify_acknowledged_write_with_offline_readback(void) {
                iot_edge_v1_CommandState_COMMAND_STATE_TIMED_OUT);
     assert(strstr(acknowledged_readback_message,
                   "write acknowledged; readback failed or unavailable") != NULL);
-    edge_acquisition_destroy(acquisition);
+    destroy_fixture(acquisition);
     close(listener);
 }
 
@@ -2156,7 +2181,7 @@ static void verify_write_priority_across_devices(void) {
     edge_acquisition_tick(acquisition, monotonic_ms());
     assert(priority_command_results == 1U);
     assert(priority_telemetry_records >= 1U);
-    close(fd); close(fd_b); close(listener); close(listener_b); edge_acquisition_destroy(acquisition);
+    close(fd); close(fd_b); close(listener); close(listener_b); destroy_fixture(acquisition);
 }
 
 static iot_edge_v1_SerialDebugEvent serial_events[512];
@@ -2194,25 +2219,13 @@ static iot_edge_v1_SerialDebugRequest serial_request(uint8_t id, uint64_t sequen
     strcpy(request.settings.parity, "none");
     return request;
 }
-static pid_t acquisition_child_pid(void) {
-    char path[128];
-    const int length = snprintf(path, sizeof(path), "/proc/self/task/%ld/children",
-                                (long)getpid());
-    assert(length > 0 && (size_t)length < sizeof(path));
-    FILE *children = fopen(path, "r");
-    assert(children != NULL);
-    long pid = -1;
-    (void)fscanf(children, "%ld", &pid);
-    fclose(children);
-    return pid > 0 ? (pid_t)pid : -1;
-}
 
 static pid_t wait_for_restarted_worker(edge_acquisition *acquisition,
                                        pid_t previous_pid, uint64_t timeout_ms) {
     const uint64_t deadline = monotonic_ms() + timeout_ms;
     while (monotonic_ms() < deadline) {
         edge_acquisition_tick(acquisition, monotonic_ms());
-        const pid_t current_pid = acquisition_child_pid();
+        const pid_t current_pid = edge_acquisition_child(acquisition);
         if (current_pid > 0 && current_pid != previous_pid)
             return current_pid;
         usleep(10000U);
@@ -2299,7 +2312,7 @@ static void verify_worker_kill_and_old_command_not_replayed(void) {
     }
     assert(errno == EAGAIN || errno == EWOULDBLOCK);
 
-    pid_t child = acquisition_child_pid();
+    pid_t child = edge_acquisition_child(acquisition);
     assert(child > 0);
     const uint64_t invalidation_started = monotonic_ms();
     edge_acquisition_invalidate_command_clock(acquisition, platform);
@@ -2312,7 +2325,7 @@ static void verify_worker_kill_and_old_command_not_replayed(void) {
         verify_restarted_worker_does_not_replay_command(master, acquisition);
         child = replacement;
     }
-    edge_acquisition_destroy(acquisition);
+    destroy_fixture(acquisition);
     close(master);
 }
 
@@ -2393,7 +2406,7 @@ static void verify_serial_debug(void) {
     request = serial_request(2, 5, "manual", path);
     assert(edge_acquisition_serial_request(acquisition, other_platform, &request));
     (void)await_serial_event(acquisition, 2, 5, "state", 0);
-    edge_acquisition_stop(acquisition);
+    stop_worker(acquisition);
     assert(edge_acquisition_start(acquisition, error, sizeof(error)));
     request = serial_request(2, 6, "keepalive", path);
     assert(edge_acquisition_serial_request(acquisition, other_platform, &request));
@@ -2421,7 +2434,7 @@ static void verify_serial_debug(void) {
     (void)await_serial_event(acquisition, 5, 1, "state", start);
     automatic = await_serial_event(acquisition, 5, 0, "data", start);
     assert(!strcmp(automatic->direction, "TX"));
-    edge_acquisition_destroy(acquisition);
+    destroy_fixture(acquisition);
     close(master);
 }
 
@@ -2529,7 +2542,7 @@ static void verify_command_expiry_while_serial_is_paused(void) {
            !deadline_ipc_ack_missing);
     assert(read(master, received, sizeof(received)) < 0 &&
            (errno == EAGAIN || errno == EWOULDBLOCK));
-    edge_acquisition_destroy(acquisition);
+    destroy_fixture(acquisition);
     close(master);
 }
 
@@ -2625,7 +2638,7 @@ static void verify_external_io_independent_of_protocol(bool standalone) {
     assert(external_io_reports == pending + 1);
     assert(drain_for_swap(acquisition));
     assert(external_io_reports == pending + 1 && acquisition->worker_pid == original);
-    edge_acquisition_destroy(acquisition);
+    destroy_fixture(acquisition);
 }
 
 static unsigned external_io_current_reports;
@@ -2669,10 +2682,16 @@ static void verify_external_io_current(void) {
         config.item_count = 3;
         edge_acquisition_source source = {.platform_id = platform_id, .config = &config, .raw_telemetry = true, .external_io = true};
         edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
-        .callbacks = {.telemetry = external_io_current_telemetry, .command = command},
-    });
+            .callbacks = {.telemetry = external_io_current_telemetry, .command = command},
+        });
         assert(acquisition);
         char error[256] = {0};
+        if (!i) {
+            values[1].item.device.io_interval_ms = 0;
+            values[1].item.device.report_interval_sec = 0;
+            assert(!edge_acquisition_apply_multi(acquisition, &source, 1U, monotonic_ms(), error, sizeof(error)));
+            values[1].item.device.report_interval_sec = 5;
+        }
         assert(edge_acquisition_apply_multi(acquisition, &source, 1U, monotonic_ms(), error, sizeof(error)));
         assert(edge_acquisition_start(acquisition, error, sizeof(error)));
         const uint64_t deadline = monotonic_ms() + 5000U;
@@ -2682,7 +2701,7 @@ static void verify_external_io_current(void) {
             edge_acquisition_tick(acquisition, monotonic_ms());
         }
         assert(external_io_current_reports);
-        edge_acquisition_destroy(acquisition);
+        destroy_fixture(acquisition);
     }
 }
 
@@ -2743,7 +2762,7 @@ static void verify_external_io_command_readback(bool standalone) {
         edge_acquisition_tick(acquisition, monotonic_ms());
     }
     assert(external_io_command_results == 2U);
-    edge_acquisition_destroy(acquisition);
+    destroy_fixture(acquisition);
 }
 
 static unsigned node_io_results;
@@ -2755,7 +2774,72 @@ static bool node_io_result(void *context, const uint8_t platform[16], const iot_
     return true;
 }
 
+static void verify_io_subscription_deadlines(bool legacy) {
+    edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = telemetry, .command = command},
+    });
+    assert(acquisition);
+    struct edge_acq_local_job jobs = {0};
+    acquisition->local_job = &jobs;
+    acquisition->io_enabled = true;
+    edge_test_io_legacy = legacy;
+    edge_local_driver.tick_shared(acquisition, monotonic_ms());
+    edge_test_io_legacy = false;
+    struct pollfd input;
+    assert(jobs.sampling && jobs.watch.pid > 0);
+    assert(edge_acq_local_interest(acquisition, &input, monotonic_ms()) == jobs.watch.deadline_ms);
+    assert(poll(&input, 1, 2000) == 1);
+    const uint64_t now = monotonic_ms();
+    edge_acq_local_ready(acquisition, now);
+    assert(acquisition->io_connected && acquisition->io_capability.channels[1].controllable);
+    const uint64_t next = edge_acq_local_deadline(acquisition);
+    if (legacy) {
+        assert(next > now && next < jobs.watch.deadline_ms);
+        edge_local_driver.tick_shared(acquisition, next);
+        assert(jobs.sampling);
+        assert(poll(&input, 1, 2000) == 1);
+        edge_acq_local_ready(acquisition, next);
+        assert(!jobs.sampling && edge_acq_local_deadline(acquisition) > next);
+        acquisition->io_enabled = false;
+    } else {
+        /* A quiet node has only a subscription lease, never a sample timer. */
+        assert(next == UINT64_MAX);
+    }
+    const int pidfd = edge_process_pidfd_open(jobs.watch.pid);
+    const uint64_t loss = legacy ? next : jobs.watch.deadline_ms;
+    assert(edge_acq_local_interest(acquisition, &input, loss) == UINT64_MAX && input.fd == -1);
+    assert(edge_acq_local_deadline(acquisition) == UINT64_MAX);
+    assert(pidfd >= 0 && edge_process_wait_readable(pidfd, monotonic_ms() + 2000U) == 1);
+    close(pidfd);
+    edge_acq_local_exited(acquisition);
+    assert(!jobs.watch.pid);
+    if (legacy) {
+        assert(edge_acq_local_deadline(acquisition) == UINT64_MAX);
+        acquisition->io_enabled = true;
+        assert(edge_acq_local_deadline(acquisition) <= loss);
+    } else {
+        assert(!acquisition->io_connected && !acquisition->io_capability.channels[1].available &&
+               !acquisition->io_capability.channels[1].controllable);
+        const uint64_t reconnect = edge_acq_local_deadline(acquisition);
+        assert(reconnect > loss && reconnect != UINT64_MAX);
+        edge_local_driver.tick_shared(acquisition, reconnect);
+        assert(jobs.sampling && jobs.watch.pid > 0);
+        assert(edge_acq_local_interest(acquisition, &input, monotonic_ms()) == jobs.watch.deadline_ms);
+        assert(poll(&input, 1, 2000) == 1);
+        edge_acq_local_ready(acquisition, monotonic_ms());
+        assert(acquisition->io_connected && acquisition->io_capability.channels[1].available);
+        const pid_t pid = jobs.watch.pid;
+        edge_acq_local_stop(acquisition);
+        assert(waitpid(pid, NULL, 0) == pid);
+    }
+    acquisition->local_job = NULL;
+    destroy_fixture(acquisition);
+}
+
 static void verify_node_io_without_device(void) {
+    verify_io_subscription_deadlines(false);
+    verify_io_subscription_deadlines(true);
+    edge_test_io_change = true;
     const uint8_t platform[16]={0x61}, command_id[16]={0x62};
     edge_runtime_config config={0};
     edge_acquisition_source source={.platform_id=platform,.config=&config,.raw_telemetry=true,.external_io=true};
@@ -2766,11 +2850,14 @@ static void verify_node_io_without_device(void) {
     assert(acquisition && edge_acquisition_apply_multi(acquisition,&source,1U,monotonic_ms(),error,sizeof(error)));
     assert(edge_acquisition_start(acquisition,error,sizeof(error)));
     const uint64_t deadline=monotonic_ms()+5000U;
-    while (!edge_acquisition_io_capability(acquisition)->supported && monotonic_ms()<deadline) {
+    while (!edge_acquisition_io_capability(acquisition)->channels[1].value && monotonic_ms()<deadline) {
         struct pollfd event={.fd=edge_acquisition_event_fd(acquisition),.events=POLLIN};
         (void)poll(&event,1,20);edge_acquisition_tick(acquisition,monotonic_ms());
     }
-    assert(edge_acquisition_io_capability(acquisition)->supported);
+    edge_test_io_change = false;
+    const edge_external_io_snapshot *snapshot = edge_acquisition_io_capability(acquisition);
+    assert(snapshot->supported && snapshot->count == 3 && snapshot->channels[0].value == 0 &&
+           snapshot->channels[1].value == 1 && snapshot->channels[2].value == edge_test_io_ai_microamps + 1);
     iot_edge_v1_CommandRequest request=iot_edge_v1_CommandRequest_init_zero;
     set_id(&request.command_id,command_id);
     request.external_io=true;request.has_start_before_ms=true;request.values_count=1;
@@ -2783,9 +2870,13 @@ static void verify_node_io_without_device(void) {
         (void)poll(&event,1,20);edge_acquisition_tick(acquisition,monotonic_ms());
     }
     assert(node_io_results==1);
+    assert(edge_acquisition_set_external_io(acquisition, platform, false));
+    request.command_id.bytes[0]++;
+    assert(!edge_acquisition_command_for_platform_until(acquisition,platform,&request,deadline,deadline,error,sizeof(error)));
+    assert(edge_acquisition_set_external_io(acquisition, platform, true));
     strcpy(request.node_io_channel,"di0");strcpy(request.values[0].element_id,"di0");
     assert(!edge_acquisition_command_for_platform_until(acquisition,platform,&request,deadline,deadline,error,sizeof(error)));
-    edge_acquisition_stop(acquisition);
+    stop_worker(acquisition);
     iot_edge_v1_ConfigItem items[4];
     edge_runtime_config bound=make_config(items);bound.item_count=4;
     items[3]=(iot_edge_v1_ConfigItem)iot_edge_v1_ConfigItem_init_zero;
@@ -2801,7 +2892,7 @@ static void verify_node_io_without_device(void) {
     strcpy(request.node_io_channel,"do0");strcpy(request.values[0].element_id,"do0");
     const uint64_t bound_deadline=monotonic_ms()+5000U;
     assert(!edge_acquisition_command_for_platform_until(acquisition,other,&request,bound_deadline,bound_deadline,error,sizeof(error)));
-    edge_acquisition_destroy(acquisition);
+    destroy_fixture(acquisition);
 }
 
 typedef struct {
@@ -2903,11 +2994,11 @@ static void verify_swap_drains_other_platform_writes(void) {
     assert(fixture.results == 0U);
     assert(drain_for_swap(active));
     assert(fixture.results == 2U);
-    edge_acquisition_stop(active);
+    stop_worker(active);
     assert(edge_acquisition_start(replacement, error, sizeof(error)));
     fixture.active = replacement;
     edge_acquisition_destroy(active);
-    edge_acquisition_destroy(replacement);
+    destroy_fixture(replacement);
     int status;
     assert(waitpid(responder, &status, 0) == responder && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     assert(fixture.results == 2U);
@@ -2938,7 +3029,7 @@ static void verify_io_swap_waits_for_current_read(void) {
     const uint64_t start = monotonic_ms();
     assert(drain_for_swap(acquisition));
     assert(monotonic_ms() - start >= 400);
-    edge_acquisition_destroy(acquisition);
+    destroy_fixture(acquisition);
     edge_test_io_read_delay_ms = 0;
     edge_test_io_read_signal_path = NULL;
     assert(unlink(signal_path) == 0);
@@ -2987,7 +3078,7 @@ static void verify_record_ids_without_entropy(void) {
     edge_acq_debug_packet(&acquisition->devices[0], NULL, "RX", &payload, 1U, true, false);
     assert(fallback_id_sequence(fallback_debug_packet_id) ==
            fallback_id_sequence(ids[63]) + 1U);
-    edge_acquisition_destroy(acquisition);
+    destroy_fixture(acquisition);
 
     int channel[2];
     assert(pipe(channel) == 0);
@@ -3088,8 +3179,7 @@ static void verify_stopped_worker_not_renewed_by_dtu(void) {
     edge_acquisition_tick(acquisition, acquisition->worker_restart_at_ms);
     assert(acquisition->worker_pid > 0 && acquisition->worker_pid != stopped);
     wait_for_status(acquisition);
-    edge_acquisition_destroy(acquisition);
-    assert(acquisition_child_pid() == -1);
+    destroy_fixture(acquisition);
 }
 
 typedef struct {
@@ -3197,7 +3287,7 @@ static void verify_worker_progress_with_saturated_ipc(void) {
     assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     acquisition->worker_pid = 0;
     close_fd(&acquisition->worker_fd);
-    edge_acquisition_destroy(acquisition);
+    destroy_fixture(acquisition);
 }
 
 static void verify_dtu_only_worker_progress_and_forwarding(void) {
@@ -3250,8 +3340,7 @@ static void verify_dtu_only_worker_progress_and_forwarding(void) {
     close(south);
     close(north_listener);
     close(south_listener);
-    edge_acquisition_destroy(acquisition);
-    assert(acquisition_child_pid() == -1);
+    destroy_fixture(acquisition);
 }
 
 static void verify_heartbeat_budget_preserves_shared_io(void) {
@@ -3391,7 +3480,7 @@ static void verify_heartbeat_budget_preserves_shared_io(void) {
     assert(device->command_start_expired && !device->runtime.southbound_write_started);
     close(a[1]);
     close(b[1]);
-    edge_acquisition_destroy(acquisition);
+    destroy_fixture(acquisition);
 }
 
 static void verify_scheduled_modbus_heartbeat_deferrals(void) {
@@ -3472,7 +3561,7 @@ static void verify_scheduled_modbus_heartbeat_deferrals(void) {
     int status;
     assert(waitpid(peer, &status, 0) == peer && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     close(sockets[1]);
-    edge_acquisition_destroy(acquisition);
+    destroy_fixture(acquisition);
 }
 
 static void verify_scheduled_fins_heartbeat_handshake(void) {
@@ -3547,7 +3636,7 @@ static void verify_scheduled_fins_heartbeat_handshake(void) {
     int status;
     assert(waitpid(peer, &status, 0) == peer && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     close(sockets[1]);
-    edge_acquisition_destroy(acquisition);
+    destroy_fixture(acquisition);
 }
 
 static void count_ipc_sample(void *context, const uint8_t platform[16],
@@ -3598,7 +3687,7 @@ static void verify_ipc_frame_boundaries(void) {
     assert(edge_acq_ipc_control(acquisition, &stop) && stop);
     close_fd(&acquisition->worker_fd);
     close(channel[1]);
-    edge_acquisition_destroy(acquisition);
+    destroy_fixture(acquisition);
 }
 
 static edge_acquisition *start_signal_worker(void) {
@@ -3633,7 +3722,7 @@ static void verify_saturated_resume(void) {
     }
     assert(acquisition->worker_pid == worker && acquisition->swap_state == EDGE_ACQ_RUNNING);
     assert(drain_for_swap(acquisition));
-    edge_acquisition_destroy(acquisition);
+    destroy_fixture(acquisition);
 }
 
 static void verify_orphan_cleanup(void) {
@@ -3731,11 +3820,26 @@ int main(void) {
                                   error, sizeof(error)));
     assert(edge_acquisition_start(acquisition, error, sizeof(error)));
     wait_for_status(acquisition);
-    edge_acquisition_stop(acquisition);
+    stop_worker(acquisition);
     assert(edge_acquisition_event_fd(acquisition) == -1);
-    assert(edge_acquisition_start(acquisition, error, sizeof(error)));
+    assert(edge_acquisition_stage(acquisition, error, sizeof(error)));
+    struct pollfd staged = {.fd = edge_acquisition_event_fd(acquisition), .events = POLLIN};
+    assert(poll(&staged, 1, 100) == 0);
+    edge_acquisition_activate(acquisition, &(edge_acquisition_source){.raw_telemetry = true});
     wait_for_status(acquisition);
-    edge_acquisition_destroy(acquisition);
+    assert(acquisition->devices[0].raw_telemetry);
+    stop_worker(acquisition);
+    assert(edge_acquisition_stage(acquisition, error, sizeof(error)));
+    const pid_t staged_pid = edge_acquisition_child(acquisition);
+    assert(staged_pid > 0 && kill(staged_pid, SIGKILL) == 0);
+    int status;
+    assert(waitpid(staged_pid, &status, 0) == staged_pid && WIFSIGNALED(status));
+    edge_acquisition_activate(acquisition, &(edge_acquisition_source){.external_io = true});
+    assert(!edge_acquisition_child(acquisition) && edge_acquisition_deadline(acquisition));
+    edge_acquisition_tick(acquisition, edge_acquisition_deadline(acquisition));
+    assert(edge_acquisition_child(acquisition) > 0 && acquisition->platform_io[0]);
+    wait_for_status(acquisition);
+    destroy_fixture(acquisition);
     verify_shared_resources();
     verify_external_io_current();
     verify_external_io_independent_of_protocol(false);

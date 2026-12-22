@@ -95,18 +95,25 @@ uptime_seconds() {
 # 管理通道已通时不再 ICMP 探测公网；半开连接用最近入站年龄判断。
 platform_path_alive() {
 	[ -r /tmp/edgenode/status.json ] || return 1
-	awk '
-		BEGIN { RS="{"; FS="," }
+	local uptime
+	uptime="$(uptime_seconds)" || return 1
+	awk -v now="$uptime" '
+		BEGIN { RS="{"; FS=","; elapsed=0 }
 		{
-			open=0; age=""
+			open=0; age=""; inbound=1
 			for (i = 1; i <= NF; i++) {
+				if (match($i, /"generatedAtMonotonicMs":[0-9]+/)) {
+					split($i, a, ":")
+					elapsed=now-int(a[2]/1000)
+				}
+				if ($i ~ /"hasInbound":false/) inbound=0
 				if ($i ~ /"websocketOpen":true/) open=1
 				if (match($i, /"lastInboundAgeSec":[0-9]+/)) {
 					split($i, a, ":")
 					age=a[2]
 				}
 			}
-			if (open && age != "" && age + 0 < 360) found=1
+			if (open && inbound && age != "" && elapsed >= 0 && age + elapsed < 360) found=1
 		}
 		END { exit found ? 0 : 1 }
 	' /tmp/edgenode/status.json

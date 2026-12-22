@@ -139,7 +139,7 @@ static bool write_status(const firmware_transfer *job,
                              ? 100U
                              : (downloaded_bytes * 100U) / total_bytes);
     snprintf(value.message, sizeof(value.message), "%s", message != NULL ? message : "");
-    return edge_file_write_atomic(path, temporary, &value, sizeof(value));
+    return edge_file_write_atomic(path, temporary, &value, sizeof(value), false);
 }
 
 static bool read_verifier(firmware_verifier *owner) {
@@ -341,7 +341,7 @@ static _Noreturn void firmware_child(const firmware_transfer *job) {
     owner.handoff_ms = edge_monotonic_ms() + FIRMWARE_FLASH_DELAY_MS +
         FIRMWARE_UPGRADE_TIMEOUT_MS + FIRMWARE_SYSUPGRADE_HANDOFF_GRACE_MS;
     if (!edge_file_write_atomic(FIRMWARE_VERIFYING, FIRMWARE_VERIFYING ".tmp",
-                                &owner, sizeof(owner)))
+                                &owner, sizeof(owner), false))
         child_failure(job, "cannot persist firmware handoff state");
     if (request->keep_settings && !hide_overlay_binary())
         child_failure(job, "cannot prepare overlay binary replacement");
@@ -540,7 +540,8 @@ edge_firmware_chunk_result edge_firmware_receive_chunk(
         edge_set_error(error, error_size, "firmware WS chunk accepted");
         return EDGE_FIRMWARE_CHUNK_NEXT;
     }
-    const bool sealed = edge_file_seal(transfer.image_fd, true);
+    /* The image is in tmpfs and is read back in full by the verifier. */
+    const bool sealed = close(transfer.image_fd) == 0;
     transfer.image_fd = -1;
     if (!sealed)
         return fail_transfer("cannot flush firmware image", error, error_size);
@@ -548,7 +549,7 @@ edge_firmware_chunk_result edge_firmware_receive_chunk(
     memcpy(owner.platform_id, platform_id, 16U);
     memcpy(owner.request_id, transfer.request.request_id.bytes, 16U);
     if (!edge_file_write_atomic(FIRMWARE_VERIFYING, FIRMWARE_VERIFYING ".tmp",
-                                &owner, sizeof(owner)))
+                                &owner, sizeof(owner), false))
         return fail_transfer("cannot persist firmware verification state", error, error_size);
     if (!write_status(&transfer, iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_VERIFYING,
                       "verifying firmware sha256")) {
@@ -655,7 +656,7 @@ void edge_firmware_clear_traffic_flush(void) {
 void edge_firmware_mark_traffic_flushed(void) {
     const int output = open(FIRMWARE_TRAFFIC_FLUSHED, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (output >= 0)
-        (void)edge_file_seal(output, true);
+        close(output);
 }
 
 bool edge_firmware_wait_traffic_flush(uint32_t timeout_ms) {

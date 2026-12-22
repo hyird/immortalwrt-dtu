@@ -370,7 +370,7 @@ bool edge_acquisition_apply_multi(edge_acquisition *acquisition,
     }
     acquisition->worker_required =
         dtu_count != 0U || output != 0U || acquisition->io_enabled ||
-        acquisition->serial_path[0] != '\0' || access("/etc/init.d/dtu-io", X_OK) == 0;
+        acquisition->serial_path[0] != '\0' || acquisition->external_io_available;
     char detail[96];
     snprintf(detail, sizeof(detail), "platforms=%zu devices=%zu resources=%zu",
              source_count, output, link_count);

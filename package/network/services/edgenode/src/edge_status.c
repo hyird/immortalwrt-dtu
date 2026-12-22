@@ -468,7 +468,7 @@ bool edge_status_write(const edge_status_snapshot *snapshot) {
     if (output == NULL)
         return false;
     const bool rendered = edge_status_render(output, snapshot);
-    return edge_file_finish_stream(EDGE_STATUS_PATH, temporary, output, rendered, true);
+    return edge_file_finish_stream(EDGE_STATUS_PATH, temporary, output, rendered, false);
 }
 
 void edge_status_remove(void) {

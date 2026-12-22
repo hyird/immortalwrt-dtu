@@ -10,7 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <syslog.h>
+#include "edge_syslog.h"
 #include <unistd.h>
 
 bool edge_acq_gateway_enabled(const edge_acquisition *acquisition) {
@@ -339,7 +339,7 @@ static bool device_report(void *context, const uint8_t platform_id[16],
     result = EDGE_LOCAL_REPORT_ENQUEUE;
     queued = publish_acquisition_cycle(device, platform_id, &record);
     if (!queued)
-        syslog(LOG_ERR, "cannot queue complete acquisition cycle");
+        edge_syslog(LOG_ERR, "cannot queue complete acquisition cycle");
     else
         result = EDGE_LOCAL_REPORT_QUEUED;
 cleanup:

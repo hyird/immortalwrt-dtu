@@ -120,7 +120,7 @@ bool edge_acquisition_command_for_platform_until(
 /* Keep descriptor indexes stable across a dispatch. Only the owner of a
  * shared passive link registers interest. A codec can yield to this same
  * dispatcher without relinquishing the active request or its receive buffer. */
-enum { IPC, LINK, CHILD, TIMER, STREAM, SERIAL, PASSIVE = SERIAL + EDGE_MAX_PLATFORMS };
+enum { IPC, LINK, CHILD, TIMER, STREAM, LOCAL_IO, SERIAL, PASSIVE = SERIAL + EDGE_MAX_PLATFORMS };
 
 typedef struct {
     int connecting;
@@ -142,7 +142,7 @@ static uint64_t earlier(uint64_t a, uint64_t b) {
 
 static bool finish_drain(edge_acquisition *acquisition) {
     if (acquisition->swap_state != EDGE_ACQ_DRAINING || !acquisition->platform_count ||
-        acquisition->local_job->bus.pid || acquisition->local_job->head)
+        acquisition->local_job->bus.pid || acquisition->local_job->watch.pid || acquisition->local_job->head)
         return true;
     for (size_t i = 0; i < acquisition->platform_count; ++i)
         if (acquisition->node_io[i].pending)
@@ -416,6 +416,11 @@ static bool dispatch_ready(edge_acquisition *acquisition, uint64_t now) {
     } else if (fds[LINK].revents & POLLIN) {
         events->links = true;
     }
+    if (fds[LOCAL_IO].revents) {
+        const bool connected = acquisition->io_connected;
+        edge_acq_local_ready(acquisition, now);
+        if (connected != acquisition->io_connected) status_changed(events);
+    }
     if (fds[CHILD].revents & POLLIN) {
         struct signalfd_siginfo child;
         if (read(fds[CHILD].fd, &child, sizeof(child)) == sizeof(child))
@@ -497,11 +502,8 @@ static int dispatch(edge_acquisition *acquisition, bool active, uint64_t deadlin
                 local = edge_acq_local_deadline(acquisition);
             }
             next = earlier(next, local);
-        } else {
-            edge_external_io_job *job = &acquisition->local_job->bus;
-            if (job->pid && now >= job->deadline_ms) edge_external_io_cancel(job);
-            if (job->pid) next = earlier(next, job->deadline_ms);
         }
+        next = earlier(next, edge_acq_local_interest(acquisition, &events->fds[LOCAL_IO], now));
         next = earlier(next, passive_channels(acquisition, now));
         if (!active && !edge_acq_ipc_pending(acquisition)) {
             if (!events->blocked_drain)

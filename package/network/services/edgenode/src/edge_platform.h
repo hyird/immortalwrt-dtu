@@ -11,5 +11,6 @@ typedef struct {
     edge_runtime_config runtime_config;
 } edge_platform;
 
-bool edge_platform_open(edge_platform *platform, const edge_platform_config *config);
+bool edge_platform_open(edge_platform *platform, const edge_platform_config *config,
+                        const edge_checkpoint *checkpoint);
 void edge_platform_close(edge_platform *platform);

@@ -1,6 +1,7 @@
 #undef NDEBUG
 #include <assert.h>
 #include <time.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <stdio.h>
@@ -25,8 +26,9 @@ int __wrap_clock_gettime(clockid_t clock, struct timespec *value) {
 }
 
 static edge_app *application;
-static bool blocked, network_ready, transaction_pending, link_up;
-static unsigned collected, delivered[2];
+static bool blocked, network_ready, transaction_pending, link_up, stalled;
+static pid_t loop_pid;
+static unsigned *collected, delivered[2];
 static bool seen_up[2], seen_vpn[2];
 static int notify_fd;
 static bool rollback_ready, job_rejected;
@@ -81,13 +83,17 @@ bool edge_ws_transport_send(edge_ws_transport *transport, const void *data, size
 bool edge_capability_has_terminal(void) { return false; }
 bool edge_capability_collect_network(iot_edge_v1_CapabilityReport *report, const char *name) {
     (void)name;
-    ++collected;
-    if (!network_ready)
+    assert(getpid() != loop_pid);
+    if (stalled) {
+        pause();
         return false;
+    }
+    ++*collected;
     report->interfaces_count = 1U;
     strcpy(report->interfaces[0].name, "eth0.2");
     report->interfaces[0].up = link_up;
-    return true;
+    /* A late UCI error may leave valid-looking partial data in the reply. */
+    return network_ready;
 }
 const edge_external_io_snapshot *edge_acquisition_io_capability(const edge_acquisition *acquisition) {
     (void)acquisition;
@@ -154,6 +160,20 @@ void edge_log_write(const char *level, const char *source, const char *message, 
 static void expect_delivered(unsigned first, unsigned second) {
     assert(delivered[0] == first && delivered[1] == second);
 }
+
+static void start_collection(edge_app *app) {
+    ev_timer *timer = &app->capabilities.timer;
+    assert(ev_is_active(timer));
+    ev_timer_stop(app->loop, timer);
+    ev_invoke(app->loop, timer, EV_TIMER);
+    assert(edge_task_active(&app->capabilities.collection));
+}
+
+static void finish_collection(edge_app *app) {
+    while (edge_task_active(&app->capabilities.collection))
+        ev_run(app->loop, EVRUN_ONCE);
+}
+
 static void complete_change(edge_app *app, bool activated) {
     const edge_network_job_reply reply = {.activated = activated};
     assert(send(notify_fd, &reply, sizeof(reply), MSG_NOSIGNAL) == sizeof(reply));
@@ -171,15 +191,15 @@ static void network_job_checks(edge_app *app) {
     for (unsigned i = 0; i < 2; ++i)
         edge_ws_network_probe_init(&app->sessions[i]);
     edge_ws_handle_network_config(owner, &request);
-    const unsigned before = collected;
+    const unsigned before = *collected;
     edge_ws_network_inventory_changed(app);
     ev_timer_stop(app->loop, &app->capabilities.timer);
     ev_invoke(app->loop, &app->capabilities.timer, EV_TIMER);
-    assert(collected == before);
+    assert(*collected == before);
     complete_change(app, false);
     assert(rejected[0] == 1 && !rejected[1]);
     ev_run(app->loop, 0);
-    assert(collected == before + 1);
+    assert(*collected == before + 1);
 
     edge_ws_handle_network_config(owner, &request);
     rollback_ready = true;
@@ -258,7 +278,11 @@ int main(void) {
     assert(app);
     application = app;
     app->config.platform_count = 2;
-    app->loop = ev_loop_new(0);
+    loop_pid = getpid();
+    collected = mmap(NULL, sizeof(*collected), PROT_READ | PROT_WRITE,
+                     MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    assert(collected != MAP_FAILED);
+    app->loop = EV_DEFAULT;
     assert(app->loop);
     edge_ws_reports_init(app);
     for (size_t i = 0; i < 2; ++i) {
@@ -270,40 +294,59 @@ int main(void) {
         edge_ws_queue_capability_report(session, true);
     }
     expect_delivered(0, 0);
-    ev_run(app->loop, EVRUN_ONCE);
+    start_collection(app);
+    finish_collection(app);
     expect_delivered(0, 0);
-    assert(collected == 1U);
+    assert(*collected == 1U);
     assert(ev_timer_remaining(app->loop, &app->capabilities.timer) == 1.);
 
     /* The initial report must recover even if no further network event arrives. */
     network_ready = true;
     ev_run(app->loop, 0);
     expect_delivered(1, 1);
-    assert(collected == 2U && !seen_up[0] && !seen_up[1]);
+    assert(*collected == 2U && !seen_up[0] && !seen_up[1]);
     ev_run(app->loop, 0);
-    assert(collected == 2U); /* no reads while idle */
+    assert(*collected == 2U); /* no reads while idle */
 
-    transaction_pending = true;
+    /* A transaction beginning after fork must still suppress the snapshot. */
     link_up = true;
+    edge_ws_network_inventory_changed(app);
+    start_collection(app);
+    transaction_pending = true;
+    finish_collection(app);
     edge_ws_network_inventory_changed(app);
     ev_run(app->loop, 0);
     expect_delivered(1, 1);
-    assert(collected == 2U);
+    assert(*collected == 3U);
 
+    /* Superseded replies must not be sent even when the read succeeded. */
     transaction_pending = false;
+    edge_ws_network_inventory_changed(app);
+    start_collection(app);
+    link_up = false;
+    edge_ws_network_inventory_changed(app);
+    edge_ws_network_inventory_changed(app);
+    finish_collection(app);
+    expect_delivered(1, 1);
+    start_collection(app);
+    finish_collection(app);
+    assert(*collected == 5U);
+    expect_delivered(1, 1);
+
     blocked = true;
+    link_up = true;
     edge_ws_network_inventory_changed(app);
     ev_run(app->loop, 0);
     expect_delivered(1, 2);
     assert(!seen_up[0] && seen_up[1]);
-    const unsigned before_credit = collected;
+    const unsigned before_credit = *collected;
     ev_run(app->loop, 0);
-    assert(collected == before_credit);
+    assert(*collected == before_credit);
     blocked = false;
     edge_ws_capability_transport_writable(&app->sessions[0]);
     ev_run(app->loop, 0);
     expect_delivered(2, 2);
-    assert(seen_up[0] && collected == before_credit + 1U);
+    assert(seen_up[0] && *collected == before_credit + 1U);
 
     /* Events every 100 ms must not extend the last quiet window past 2 s. */
     for (elapsed_ms = 0; elapsed_ms <= 2000U; elapsed_ms += 100U)
@@ -311,23 +354,27 @@ int main(void) {
     const double remaining = ev_timer_remaining(app->loop, &app->capabilities.timer);
     assert(remaining > 0.09 && remaining < 0.11);
     ev_run(app->loop, 0);
-    assert(collected == before_credit + 2U);
+    assert(*collected == before_credit + 2U);
     expect_delivered(2, 2); /* identical payloads do not send */
 
+    /* Session-only updates can share the running read. */
     edge_session *first = &app->sessions[0];
+    edge_ws_queue_capability_report(first, false);
+    start_collection(app);
     first->reporting.vpn_capability_ready = true;
     strcpy(first->reporting.vpn_capability.public_key, "platform-key");
     edge_ws_vpn_capability_ready(first);
     ev_run(app->loop, 0);
     expect_delivered(3, 2);
-    assert(seen_vpn[0] && !seen_vpn[1]);
+    assert(seen_vpn[0] && !seen_vpn[1] && *collected == before_credit + 3U);
 
     edge_session *second = &app->sessions[1];
-    second->identity.enrolled = second->websocket_open = false;
-    edge_ws_clear_report_snapshots(second);
     link_up = false;
     edge_ws_network_inventory_changed(app);
-    ev_run(app->loop, 0);
+    start_collection(app);
+    second->identity.enrolled = second->websocket_open = false;
+    edge_ws_clear_report_snapshots(second);
+    finish_collection(app);
     expect_delivered(4, 2);
     second->identity.enrolled = second->websocket_open = true;
     edge_ws_queue_capability_report(second, true);
@@ -340,10 +387,8 @@ int main(void) {
     struct ev_timer *timer = &app->capabilities.timer;
     const unsigned delays[] = {1, 2, 4, 8, 16, 30, 30};
     for (size_t i = 0; i < sizeof(delays) / sizeof(delays[0]); ++i) {
-        /* Expire the scheduled one-shot without waiting out the backoff. */
-        assert(ev_is_active(timer));
-        ev_timer_stop(app->loop, timer);
-        ev_invoke(app->loop, timer, EV_TIMER);
+        start_collection(app);
+        finish_collection(app);
         edge_ws_network_inventory_changed(app);
         assert(ev_timer_remaining(app->loop, timer) == delays[i]);
     }
@@ -354,12 +399,41 @@ int main(void) {
     assert(!ev_is_active(timer));
     network_ready = true;
     edge_ws_queue_capability_report(first, true);
-    ev_run(app->loop, 0);
+    start_collection(app);
+    finish_collection(app);
     expect_delivered(5, 3);
+
+    /* Bound a stuck read, then recover the forced (identical) report. */
+    stalled = true;
+    edge_ws_queue_capability_report(first, true);
+    start_collection(app);
+    edge_task *task = &app->capabilities.collection;
+    assert(ev_is_active(&task->deadline));
+    ev_invoke(app->loop, &task->deadline, EV_TIMER);
+    finish_collection(app);
+    assert(!edge_task_active(task) && ev_timer_remaining(app->loop, timer) == 1.);
+    expect_delivered(5, 3);
+    stalled = false;
+    start_collection(app);
+    finish_collection(app);
+    expect_delivered(6, 3);
     network_job_checks(app);
+
+    /* No callback may outlive the last recipient or the application. */
+    stalled = true;
+    edge_ws_clear_report_snapshots(second);
+    edge_ws_queue_capability_report(first, true);
+    start_collection(app);
+    edge_ws_clear_report_snapshots(first);
+    assert(!edge_task_active(task) && !ev_is_active(timer));
+    edge_ws_network_inventory_changed(app);
+    start_collection(app);
+    edge_ws_reports_stop(app);
+    assert(!edge_task_active(task) && !ev_is_active(timer));
     edge_ws_clear_report_snapshots(first);
     edge_ws_clear_report_snapshots(second);
     ev_loop_destroy(app->loop);
+    munmap(collected, sizeof(*collected));
     free(app);
     puts("network capability snapshots wait for readiness and recover on real scheduling events");
 }

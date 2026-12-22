@@ -20,7 +20,17 @@ typedef struct {
     void *context;
 } edge_spool;
 
-/* Loads active config and unacknowledged Envelope files left by a process restart. */
+/* Flash is read by a supervised worker. The shared result is sparse: only
+ * the bytes actually read occupy pages. Never put this type on the stack. */
+#define EDGE_DTU_CHECKPOINT_MAX (1024U * 1024U)
+typedef struct {
+    size_t size;
+    uint8_t bytes[EDGE_DTU_CHECKPOINT_MAX];
+} edge_checkpoint;
+void edge_spool_read_checkpoint(const uint8_t platform_id[16], edge_checkpoint *out);
+void edge_spool_restore_checkpoint(edge_spool *spool, const edge_checkpoint *checkpoint);
+
+/* Loads tmpfs active config and unacknowledged Envelope files. */
 bool edge_spool_init(edge_spool *spool, const uint8_t platform_id[16],
                      size_t outbox_maximum_bytes);
 void edge_spool_free(edge_spool *spool);
@@ -33,9 +43,11 @@ bool edge_spool_config_put(edge_spool *spool, iot_edge_v1_ConfigItem *item,
 /* Checks completeness, revision and ordered digest without consuming staging. */
 bool edge_spool_config_valid(const edge_spool *spool, uint64_t revision,
                              const uint8_t digest[32]);
-/* Persistence failure leaves the candidate staged for retry. */
-bool edge_spool_config_commit(edge_spool *spool, uint64_t revision,
-                              const uint8_t digest[32]);
+/* The caller freezes staging until publication is resolved. Only the parent
+ * promotes the corresponding in-memory snapshot. */
+bool edge_spool_config_persist(const edge_spool *spool, uint64_t revision,
+                               const uint8_t digest[32]);
+bool edge_spool_config_recover(const edge_spool *spool, bool *committed);
 
 bool edge_spool_outbox_put(edge_spool *spool, const uint8_t message_id[16],
                            const uint8_t *envelope, size_t envelope_size);

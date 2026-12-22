@@ -10,7 +10,7 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
-#include <syslog.h>
+#include "edge_syslog.h"
 #include <unistd.h>
 #endif
 
@@ -240,7 +240,7 @@ bool edge_modbus_gateway_commit(edge_modbus_gateway *gateway, const char *path) 
         /* rename is the commit boundary: after it succeeds, the live map must
          * also switch even if directory durability reporting fails. */
         if (fd < 0 || fsync(fd) != 0)
-            syslog(LOG_ERR, "Modbus map applied but directory sync failed: %s", strerror(errno));
+            edge_syslog(LOG_ERR, "Modbus map applied but directory sync failed: %s", strerror(errno));
         if (fd >= 0)
             close(fd);
     }
@@ -354,9 +354,61 @@ bool edge_modbus_gateway_digest(const edge_modbus_gateway *gateway,
     return ok;
 }
 
-bool edge_modbus_gateway_reorder(edge_modbus_gateway *gateway, const char *path,
-                                 const uint8_t platform[16],
-                                 const iot_edge_v1_ModbusGatewayOrder *order) {
+void edge_gateway_snapshot_save(edge_gateway_snapshot *snapshot, const edge_modbus_gateway *map) {
+    snapshot->count = map->count;
+    snapshot->unit_id = map->unit_id;
+    snapshot->dirty = map->dirty;
+    if (map->count)
+        memcpy(snapshot->points, map->points, map->count * sizeof(*map->points));
+}
+
+static edge_modbus_gateway *allocate_map(size_t count, uint8_t unit_id, bool dirty) {
+    edge_modbus_gateway *map = calloc(1, sizeof(*map));
+    if (!map) return NULL;
+    if (count && !(map->points = malloc(count * sizeof(*map->points)))) {
+        free(map);
+        return NULL;
+    }
+    map->count = map->capacity = count;
+    map->unit_id = unit_id;
+    map->dirty = dirty;
+    return map;
+}
+
+edge_modbus_gateway *edge_gateway_snapshot_load(const edge_gateway_snapshot *snapshot) {
+    edge_modbus_gateway *map =
+        allocate_map(snapshot->count, snapshot->unit_id, snapshot->dirty);
+    if (!map) return NULL;
+    if (map->count)
+        memcpy(map->points, snapshot->points, map->count * sizeof(*map->points));
+    rebuild_point_index(map);
+    if (prepare_layout(map)) return map;
+    edge_modbus_gateway_free(map);
+    return NULL;
+}
+
+/* Settings changes do not replace the acquisition configuration. Carry the
+ * current cache by identity, including invalidations since the helper fork. */
+void edge_gateway_copy_samples(edge_modbus_gateway *map, const edge_modbus_gateway *live) {
+    if (!live) return;
+    for (size_t i = 0; i < map->count; ++i) {
+        edge_gateway_point *point = &map->points[i];
+        if (!point->active) continue;
+        const size_t slot = edge_gateway_find(live, point->platform, point->device, point->element);
+        if (slot == live->count) continue;
+        const edge_gateway_point *source = &live->points[slot];
+        if (!source->active || source->encoding.native_type != point->encoding.native_type)
+            continue;
+        point->native_quality = source->native_quality;
+        point->native_bits = source->native_bits;
+        point->observed_at_ms = source->observed_at_ms;
+        point->received_at_ms = source->received_at_ms;
+    }
+}
+
+bool edge_gateway_plan_order(const edge_modbus_gateway *gateway, const uint8_t platform[16],
+                             const iot_edge_v1_ModbusGatewayOrder *order, edge_modbus_gateway **out) {
+    *out = NULL;
     uint8_t digest[32];
     if (!gateway || order->expected_digest.size != sizeof(digest) ||
         order->addresses.size < 4 || order->addresses.size % 2 ||
@@ -387,12 +439,8 @@ bool edge_modbus_gateway_reorder(edge_modbus_gateway *gateway, const char *path,
     }
     /* Distinct selected slots in increasing order are already in place. */
     if (!changed) return true;
-    edge_modbus_gateway candidate = {
-        .count = gateway->count, .capacity = gateway->count,
-        .unit_id = gateway->unit_id, .dirty = true,
-        .points = malloc(gateway->count * sizeof(*gateway->points)),
-    };
-    if (!candidate.points) return false;
+    edge_modbus_gateway *candidate = allocate_map(gateway->count, gateway->unit_id, true);
+    if (!candidate) return false;
     size_t next = 0;
     for (size_t slot = 0; slot < gateway->count; ++slot) {
         size_t source = slot;
@@ -401,15 +449,30 @@ bool edge_modbus_gateway_reorder(edge_modbus_gateway *gateway, const char *path,
                        order->addresses.bytes[next * 2 + 1]) / EDGE_GATEWAY_SLOT_WORDS;
             ++next;
         }
-        candidate.points[slot] = gateway->points[source];
+        candidate->points[slot] = gateway->points[source];
     }
-    if (!prepare_layout(&candidate) || !edge_modbus_gateway_commit(&candidate, path)) {
-        free_layout(&candidate);
+    if (!prepare_layout(candidate)) {
+        edge_modbus_gateway_free(candidate);
         return false;
     }
-    rebuild_point_index(&candidate);
+    rebuild_point_index(candidate);
+    *out = candidate;
+    return true;
+}
+
+bool edge_modbus_gateway_reorder(edge_modbus_gateway *gateway, const char *path,
+                                 const uint8_t platform[16],
+                                 const iot_edge_v1_ModbusGatewayOrder *order) {
+    edge_modbus_gateway *candidate;
+    if (!edge_gateway_plan_order(gateway, platform, order, &candidate)) return false;
+    if (!candidate) return true;
+    if (!edge_modbus_gateway_commit(candidate, path)) {
+        edge_modbus_gateway_free(candidate);
+        return false;
+    }
     free_layout(gateway);
-    *gateway = candidate;
+    *gateway = *candidate;
+    free(candidate);
     return true;
 }
 

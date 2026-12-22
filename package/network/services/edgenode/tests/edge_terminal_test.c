@@ -9,6 +9,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <time.h>
 
@@ -16,6 +17,28 @@
 
 bool edge_capability_has_terminal(void) {
     return true;
+}
+
+static bool fail_exec;
+
+const char *edge_terminal_test_shell(void) {
+    if (fail_exec)
+        return "/proc/self/exe/not-a-program";
+    /* The parent has the PTY now, but exec has not yet happened. */
+    raise(SIGSTOP);
+    return "/proc/self/exe";
+}
+
+static int shell_main(void) {
+    struct winsize size;
+    const char *term = getenv("TERM");
+    if (!term || strcmp(term, "xterm-256color") != 0 ||
+        tcgetpgrp(STDIN_FILENO) != getpgrp() || !isatty(STDOUT_FILENO) ||
+        !isatty(STDERR_FILENO) || ioctl(STDIN_FILENO, TIOCGWINSZ, &size) != 0 ||
+        size.ws_row != 31U || size.ws_col != 89U || write(STDOUT_FILENO, "R", 1) != 1)
+        return 1;
+    char byte;
+    return read(STDIN_FILENO, &byte, 1) == 1 && byte == 'x' ? 0 : 2;
 }
 
 static void require(bool condition, const char *message) {
@@ -89,6 +112,83 @@ static void read_exact(int fd, const char *expected) {
             "acknowledged terminal input changed bytes");
 }
 
+static void test_open(const uint8_t id[16], const uint8_t other[16]) {
+    iot_edge_v1_TerminalOpen open = iot_edge_v1_TerminalOpen_init_zero;
+    open.terminal_id.size = 16U;
+    memcpy(open.terminal_id.bytes, id, 16U);
+    open.rows = 31U;
+    open.columns = 89U;
+    int fd, second_fd, status;
+    char error[129];
+    const pid_t shell = edge_terminal_open(&open, &fd, error, sizeof(error));
+    require(shell > 0 && waitpid(shell, &status, WUNTRACED) == shell && WIFSTOPPED(status),
+            "shell did not reach pre-exec barrier");
+    require((fcntl(fd, F_GETFL) & O_NONBLOCK) != 0 &&
+                edge_terminal_finish_open(id, error, sizeof(error)) == EDGE_TERMINAL_OPEN_PENDING &&
+                edge_terminal_finish_open(id, error, sizeof(error)) == EDGE_TERMINAL_OPEN_PENDING,
+            "PTY setup without exec completed the open");
+    iot_edge_v1_TerminalData input = request(id, 1, "x\n");
+    require(edge_terminal_fd(id) == -1 &&
+                edge_terminal_write(&input, NULL) == EDGE_TERMINAL_INPUT_ERROR &&
+                edge_terminal_open(&open, &second_fd, error, sizeof(error)) < 0,
+            "opening terminal exposed its PTY or allowed duplicate reservation");
+
+    /* A second session can fail at exec while the first remains suspended.
+     * Deliver the exit notification first, before draining either message. */
+    memcpy(open.terminal_id.bytes, other, 16U);
+    fail_exec = true;
+    const pid_t failed = edge_terminal_open(&open, &second_fd, error, sizeof(error));
+    fail_exec = false;
+    require(failed > 0 && waitpid(failed, &status, 0) == failed &&
+                edge_terminal_child_exited(other, failed, status),
+            "parallel shell failure was lost");
+    require(edge_terminal_finish_open(other, error, sizeof(error)) == EDGE_TERMINAL_OPEN_PENDING &&
+                edge_terminal_finish_open(other, error, sizeof(error)) == EDGE_TERMINAL_OPEN_FAILED &&
+                strstr(error, "execute") != NULL && edge_terminal_fd(other) < 0,
+            "exec failure after descriptor transfer reported success");
+    edge_terminal_close(other);
+    require(fcntl(second_fd, F_GETFD) < 0 && errno == EBADF, "failed startup channel leaked");
+
+    require(kill(shell, SIGCONT) == 0, "cannot release pre-exec barrier");
+    struct pollfd ready = {.fd = fd, .events = POLLIN};
+    require(poll(&ready, 1, 2000) == 1 &&
+                edge_terminal_finish_open(id, error, sizeof(error)) == EDGE_TERMINAL_OPEN_READY,
+            "exec did not complete the open");
+    require(fcntl(fd, F_GETFD) < 0 && errno == EBADF, "successful startup channel leaked");
+    const int master = edge_terminal_fd(id);
+    require(master >= 0 && (fcntl(master, F_GETFL) & O_NONBLOCK) != 0 &&
+                (fcntl(master, F_GETFD) & FD_CLOEXEC) != 0,
+            "opened terminal is blocking or inheritable");
+    ready.fd = master;
+    require(poll(&ready, 1, 2000) == 1, "no output from executed shell");
+    read_exact(master, "R");
+    require(edge_terminal_write(&input, NULL) == EDGE_TERMINAL_INPUT_ACKED &&
+                waitpid(shell, &status, 0) == shell && WIFEXITED(status) &&
+                WEXITSTATUS(status) == 0 && edge_terminal_child_exited(id, shell, status),
+            "executed shell did not receive input on its controlling PTY");
+    edge_terminal_close(id);
+
+    const pid_t cancelled = edge_terminal_open(&open, &fd, error, sizeof(error));
+    require(cancelled > 0 && waitpid(cancelled, &status, WUNTRACED) == cancelled &&
+                WIFSTOPPED(status) &&
+                edge_terminal_finish_open(other, error, sizeof(error)) == EDGE_TERMINAL_OPEN_PENDING,
+            "cannot suspend terminal for cancellation");
+    edge_terminal_close(other);
+    require(fcntl(fd, F_GETFD) < 0 && errno == EBADF && edge_terminal_fd(other) == -1,
+            "cancelled startup retained its channel");
+    /* Closing the master can deliver HUP and CONT fast enough for close's
+     * WNOHANG check to collect the child before we get here. */
+    pid_t waited = waitpid(cancelled, &status, WNOHANG);
+    if (waited == 0) {
+        require(kill(cancelled, SIGCONT) == 0, "cannot resume cancelled shell");
+        waited = waitpid(cancelled, &status, 0);
+    }
+    require((waited < 0 && errno == ECHILD) ||
+                (waited == cancelled && WIFSIGNALED(status) && WTERMSIG(status) == SIGHUP),
+            "cancelling startup did not hang up the shell");
+    edge_terminal_reap();
+}
+
 static void test_inherited_slave(const uint8_t id[16], const char *tail) {
     int master, slave;
     require(openpty(&master, &slave, NULL, NULL, NULL) == 0, "cannot open PTY");
@@ -133,7 +233,10 @@ static void test_inherited_slave(const uint8_t id[16], const char *tail) {
     close(slave);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "-l") == 0)
+        return shell_main();
+    alarm(10);
     int pipes[2];
     require(pipe(pipes) == 0, "cannot create test pipe");
     const int flags = fcntl(pipes[1], F_GETFL, 0);
@@ -211,6 +314,7 @@ int main(void) {
     edge_terminal_close(other_terminal_id);
     close(pipes[0]);
     close(other_pipes[0]);
+    test_open(terminal_id, other_terminal_id);
     test_inherited_slave(terminal_id, "tail");
     test_inherited_slave(terminal_id, "");
     /* A shell that ignores HUP must not hold up the event loop on close. */

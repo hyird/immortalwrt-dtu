@@ -37,6 +37,17 @@ edge_acquisition *edge_app_acquisition(const edge_app *app) {
     return app->acquisition;
 }
 
+edge_gateway *edge_app_gateway(edge_app *app) {
+    return &app->gateway;
+}
+
+/* A fixed coalescing window, not a debounce: sustained input cannot starve
+ * publication, and an idle session does not rewrite its entire config. */
+void edge_app_status_changed(edge_app *app) {
+    if (app->started && !app->stopping && !ev_is_active(&app->status_timer))
+        edge_timer_once(app->loop, &app->status_timer, 1.);
+}
+
 edge_session *edge_app_sessions(edge_app *app) {
     return app->sessions;
 }

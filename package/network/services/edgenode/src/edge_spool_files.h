@@ -10,6 +10,7 @@ bool spool_sync_directory(const char *path);
 bool spool_remove_tree(const char *path);
 /* On failure, invalid distinguishes a known bad file from a failed read. */
 uint8_t *spool_read_file(const char *path, size_t maximum, size_t *size, bool *invalid);
+bool spool_read_into(const char *path, uint8_t *data, size_t size);
 
 /* The directory must outlive the temporary file. Publish consumes a sealed
  * file; discard also accepts a file still open after an interrupted write. */

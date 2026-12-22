@@ -57,6 +57,7 @@ edge_acquisition *edge_acquisition_create(const edge_acquisition_options *option
     if (options->serial_path)
         edge_copy_text(value->serial_path, sizeof(value->serial_path), options->serial_path);
     value->serial_rs485 = options->serial_rs485;
+    value->external_io_available = options->external_io_available;
     value->worker_required = value->serial_path[0] != '\0';
     for (size_t i = 0; i < EDGE_MAX_PLATFORMS; ++i)
         value->serial_sessions[i].fd = -1;
@@ -167,7 +168,7 @@ static void supervise_dtu(edge_acquisition *acquisition, uint64_t now) {
 
 static void stop_dtu(edge_acquisition *acquisition) {
     for (size_t i = 0; i < acquisition->dtu_count; ++i)
-        edge_process_stop_child(&acquisition->dtu[i].pid, 0U, 0U);
+        edge_process_stop_child(&acquisition->dtu[i].pid);
 }
 
 const edge_channel_ops edge_dtu_channels = {.tick = supervise_dtu, .stop = stop_dtu};
@@ -183,7 +184,22 @@ void edge_acq_worker_progress(edge_acquisition *acquisition) {
     acquisition->worker_progress_sent_ms = now;
 }
 
-static void acquisition_worker(edge_acquisition *acquisition, int worker_fd, pid_t parent) {
+/* Negotiation can change during flash publication. Deliver it atomically
+ * with permission to start, before the first acquisition or subscription. */
+typedef struct {
+    bool raw[EDGE_MAX_PLATFORMS], io[EDGE_MAX_PLATFORMS];
+} activation;
+
+static void apply_activation(edge_acquisition *acquisition, const activation *state) {
+    for (size_t i = 0; i < acquisition->platform_count; ++i) {
+        const uint8_t *id = acquisition->platform_ids[i];
+        edge_acq_apply_telemetry_format(acquisition, id, state->raw[i]);
+        edge_acq_apply_external_io(acquisition, id, state->io[i]);
+    }
+}
+
+static void acquisition_worker(edge_acquisition *acquisition, int worker_fd, pid_t parent,
+                               bool staged) {
     edge_process_reset_signals();
     if (!edge_process_bind_parent(parent, SIGKILL, NULL))
         _exit(1);
@@ -191,13 +207,20 @@ static void acquisition_worker(edge_acquisition *acquisition, int worker_fd, pid
     acquisition->worker_child = true;
     acquisition->worker_pid = 0;
     acquisition->worker_fd = worker_fd;
+    if (staged) {
+        activation state;
+        if (edge_process_wait_readable(worker_fd, edge_monotonic_ms() + 30000U) != 1 ||
+            recv(worker_fd, &state, sizeof(state), MSG_DONTWAIT | MSG_TRUNC) != sizeof(state))
+            _exit(1);
+        apply_activation(acquisition, &state);
+    }
     edge_acq_ipc_bind_worker(acquisition);
     edge_acq_run_scheduler(acquisition);
     close(worker_fd);
     _exit(0);
 }
 
-static bool start_worker(edge_acquisition *acquisition,
+static bool start_worker(edge_acquisition *acquisition, bool staged,
                          char *error, size_t error_size) {
     acquisition->swap_state = EDGE_ACQ_RUNNING;
     acquisition->swap_deadline_ms = 0;
@@ -227,7 +250,7 @@ static bool start_worker(edge_acquisition *acquisition,
     }
     if (child == 0) {
         close(sockets[0]);
-        acquisition_worker(acquisition, sockets[1], parent);
+        acquisition_worker(acquisition, sockets[1], parent, staged);
     }
     close(sockets[1]);
     acquisition->worker_pid = child;
@@ -236,13 +259,38 @@ static bool start_worker(edge_acquisition *acquisition,
     return true;
 }
 
+bool edge_acquisition_stage(edge_acquisition *acquisition, char *error, size_t error_size) {
+    return start_worker(acquisition, true, error, error_size);
+}
+
+static void worker_reaped(edge_acquisition *acquisition, uint64_t now_ms);
+
+void edge_acquisition_activate(edge_acquisition *acquisition, const edge_acquisition_source *sources) {
+    activation state = {0};
+    for (size_t i = 0; i < acquisition->platform_count; ++i) {
+        state.raw[i] = sources[i].raw_telemetry;
+        state.io[i] = sources[i].external_io;
+    }
+    apply_activation(acquisition, &state);
+    const int fd = acquisition->worker_fd;
+    if (fd >= 0 && send(fd, &state, sizeof(state), MSG_DONTWAIT | MSG_NOSIGNAL) != sizeof(state)) {
+        /* libev may have reaped the staged child during publication, before
+         * its watcher was installed. In that case no further SIGCHLD is due. */
+        close_fd(&acquisition->worker_fd);
+        if (edge_process_reap_nonblock(&acquisition->worker_pid))
+            worker_reaped(acquisition, edge_monotonic_ms());
+        else
+            (void)kill(acquisition->worker_pid, SIGKILL);
+    }
+}
+
 bool edge_acquisition_start(edge_acquisition *acquisition,
                             char *error, size_t error_size) {
     if (acquisition == NULL || acquisition->worker_pid > 0 || acquisition->worker_child) {
         edge_set_error(error, error_size, "invalid acquisition worker state");
         return false;
     }
-    if (start_worker(acquisition, error, error_size))
+    if (start_worker(acquisition, false, error, error_size))
         return true;
     acquisition->worker_restart_at_ms = edge_monotonic_ms() + EDGE_ACQUISITION_RESTART_MS;
     return false;
@@ -339,7 +387,7 @@ void edge_acquisition_tick(edge_acquisition *acquisition, uint64_t now_ms) {
     if (acquisition->worker_required && acquisition->worker_pid == 0 &&
         now_ms >= acquisition->worker_restart_at_ms) {
         char error[128];
-        if (!start_worker(acquisition, error, sizeof(error)))
+        if (!start_worker(acquisition, false, error, sizeof(error)))
             acquisition->worker_restart_at_ms = now_ms + EDGE_ACQUISITION_RESTART_MS;
     }
 }
@@ -395,21 +443,13 @@ int edge_acquisition_child(const edge_acquisition *acquisition) {
     return acquisition->worker_pid;
 }
 
-void edge_acquisition_stop(edge_acquisition *acquisition) {
-    if (acquisition == NULL || acquisition->worker_child)
-        return;
-    if (acquisition->worker_pid <= 0)
-        return;
-    if (acquisition->worker_fd >= 0)
-        edge_acq_ipc_stop(acquisition);
-    edge_process_stop_child(&acquisition->worker_pid, 0U, 0U);
-    close_fd(&acquisition->worker_fd);
-}
-
 void edge_acquisition_destroy(edge_acquisition *acquisition) {
     if (acquisition == NULL)
         return;
-    edge_acquisition_stop(acquisition);
+    if (!acquisition->worker_child) {
+        edge_process_stop_child(&acquisition->worker_pid);
+        close_fd(&acquisition->worker_fd);
+    }
     edge_acq_release_resources(acquisition);
     free(acquisition->ipc);
     (void)munmap(acquisition->shared, sizeof(*acquisition->shared));

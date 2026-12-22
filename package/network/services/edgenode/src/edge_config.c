@@ -6,6 +6,8 @@
 #include <string.h>
 
 #include <uci.h>
+#include <unistd.h>
+#include "edge_capability.h"
 
 #include "edge_protocol.h"
 #include "edge_url.h"
@@ -193,6 +195,8 @@ bool edge_config_load(edge_app_config *config, char *error, size_t error_size) {
         edge_set_error(error, error_size, "one node section is required");
         goto fail;
     }
+    config->terminal_available = edge_capability_has_terminal();
+    config->external_io_available = access("/etc/init.d/dtu-io", X_OK) == 0;
     uci_unload(context, package);
     uci_free_context(context);
     return true;

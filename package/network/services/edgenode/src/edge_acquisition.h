@@ -45,7 +45,7 @@ typedef struct {
     edge_acquisition_callbacks callbacks;
     void *context;
     const char *serial_path;
-    bool serial_rs485;
+    bool serial_rs485, external_io_available;
 } edge_acquisition_options;
 
 /* Copies options; only the callback context is borrowed. */
@@ -70,6 +70,10 @@ bool edge_acquisition_apply_multi(edge_acquisition *acquisition,
 /* Starts the supervised acquisition worker without blocking the WebSocket loop. */
 bool edge_acquisition_start(edge_acquisition *acquisition,
                             char *error, size_t error_size);
+/* Reserve the replacement process before committing. It cannot perform I/O
+ * until the parent releases it on the fresh IPC socket. */
+bool edge_acquisition_stage(edge_acquisition *acquisition, char *error, size_t error_size);
+void edge_acquisition_activate(edge_acquisition *acquisition, const edge_acquisition_source *sources);
 /* Begin a nonblocking fence. On timeout the old worker resumes; a successful
  * fence is followed by asynchronous shutdown before the replacement starts. */
 bool edge_acquisition_begin_swap(edge_acquisition *acquisition, uint64_t now_ms);
@@ -78,7 +82,6 @@ bool edge_acquisition_drained(const edge_acquisition *acquisition);
 void edge_acquisition_retire(edge_acquisition *acquisition, uint64_t now_ms);
 uint64_t edge_acquisition_deadline(const edge_acquisition *acquisition);
 int edge_acquisition_child(const edge_acquisition *acquisition);
-void edge_acquisition_stop(edge_acquisition *acquisition);
 int edge_acquisition_event_fd(const edge_acquisition *acquisition);
 bool edge_acquisition_set_gateway_enabled(edge_acquisition *acquisition, bool enabled);
 const edge_external_io_snapshot *edge_acquisition_io_capability(const edge_acquisition *acquisition);

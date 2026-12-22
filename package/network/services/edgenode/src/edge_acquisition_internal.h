@@ -84,7 +84,7 @@ struct edge_acquisition {
     uint64_t worker_restart_at_ms;
     uint64_t worker_last_progress_ms;
     uint64_t worker_progress_sent_ms;
-    bool worker_required;
+    bool worker_required, external_io_available;
     bool worker_child;
 };
 
@@ -107,6 +107,7 @@ extern const edge_channel_ops edge_dtu_channels;
 extern const edge_channel_ops edge_serial_channels;
 void edge_acq_release_resources(edge_acquisition *acquisition);
 
+void edge_acq_apply_external_io(edge_acquisition *acquisition, const uint8_t platform_id[16], bool enabled);
 void edge_acq_apply_telemetry_format(edge_acquisition *acquisition,
                                      const uint8_t platform_id[16], bool raw);
 void edge_acq_acquisition_status_local(edge_acquisition *acquisition,

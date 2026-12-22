@@ -40,6 +40,7 @@ static int status_method(struct ubus_context *ctx, struct ubus_object *object,
     (void)object; (void)method; (void)message;
     blob_buf_init(&reply, 0);
     blobmsg_add_u8(&reply, "supported", true);
+    blobmsg_add_u8(&reply, "change_notifications", true);
     blobmsg_add_string(&reply, "config_error", "");
     const char *groups[] = {"di", "do", "ai"};
     for (unsigned i = 0; i < 3; ++i) {
@@ -75,6 +76,8 @@ static int set_method(struct ubus_context *ctx, struct ubus_object *object,
     }
     if (strcmp(blobmsg_get_string(fields[0]), "do0")) return UBUS_STATUS_INVALID_ARGUMENT;
     output_value = blobmsg_get_bool(fields[1]);
+    if (object->has_subscribers)
+        ubus_notify(ctx, object, "changed", NULL, -1);
     blob_buf_init(&reply, 0);
     blobmsg_add_u8(&reply, "value", output_value);
     ubus_send_reply(ctx, request, reply.head);
@@ -192,16 +195,36 @@ int main(int argc, char **argv) {
     require(snapshot.supported && snapshot.count == 3 && snapshot.channels[0].value == 1 &&
             snapshot.channels[1].controllable && snapshot.channels[2].value == 12500,
             "channel values or capabilities changed");
+    edge_external_io_job watch;
+    edge_external_io_sample sample;
+    require(edge_external_io_watch_start(&watch, socket_path) && readable(watch.fd, 2000) &&
+            recv(watch.fd, &sample, sizeof(sample), 0) == sizeof(sample) &&
+            sample.notifications && sample.snapshot.channels[1].value == 0,
+            "initial subscription did not deliver current output");
     bool started = false, actual = false;
     require(!edge_external_io_write(socket_path, "do0", true, deny_write, NULL, &started, &actual) && !started,
             "revoked write must not be invoked");
     require(edge_external_io_write(socket_path, "do0", true, allow_write, NULL, &started, &actual) && started && actual,
             "output write/readback failed");
+    uint8_t event;
+    require(readable(watch.fd, 2000) && recv(watch.fd, &event, 1, MSG_TRUNC) == 1 &&
+            event == EDGE_IO_CHANGED, "output change did not invalidate the subscription");
+    require(send(watch.fd, &event, 1, MSG_NOSIGNAL) == 1 && readable(watch.fd, 2000) &&
+            recv(watch.fd, &sample, sizeof(sample), 0) == sizeof(sample) &&
+            sample.notifications && sample.snapshot.channels[1].value == 1,
+            "on-demand sample did not resolve the invalidation");
     require(edge_external_io_read(socket_path, &snapshot) && snapshot.channels[1].value == 1,
             "output status did not change");
     require(!edge_external_io_write(socket_path, "do7", false, allow_write, NULL, &started, &actual) && started,
             "invalid output must fail after invocation");
     interrupted_write(signal_fd);
+    require(kill(service_pid, SIGTERM) == 0 && waitpid(service_pid, NULL, 0) == service_pid,
+            "could not remove IO service");
+    service_pid = 0;
+    require(readable(watch.fd, 2000) && recv(watch.fd, &event, 1, 0) == 0,
+            "subscription did not close when dtu.io disappeared");
+    require(waitpid(watch.pid, NULL, 0) == watch.pid, "subscription was not reaped");
+    close(watch.fd);
     close(signal_fd);
     puts("external IO ubus test passed");
     return 0;

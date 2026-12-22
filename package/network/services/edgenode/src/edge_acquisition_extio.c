@@ -3,13 +3,21 @@
 #include "edge_acquisition_events.h"
 #include "edge_acquisition_driver.h"
 #include "edge_acquisition_ipc.h"
+#include "edge_process.h"
 #include "edge_protocol.h"
 #include "edge_util.h"
 #include "log.h"
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <unistd.h>
+
+/* dtu.io renews its subscription after 30 s of silence. Older services
+ * cannot signal node-only changes, so retain a slow compatibility refresh. */
+#define IO_WATCH_TIMEOUT_MS 45000U
+#define IO_LEGACY_REFRESH_MS 5000U
 
 struct edge_acquisition_extio_state {
     const iot_edge_v1_ExternalIoPointConfig *points[15];
@@ -36,6 +44,10 @@ bool configure_device_extio(const edge_runtime_config *config,
         if (entry->which_item != iot_edge_v1_ConfigItem_external_io_tag)
             continue;
         if (!runtime->extio) {
+            if (!device->io_interval_ms && !device->report_interval_sec) {
+                edge_set_error(error, error_size, "external IO sampling interval is missing");
+                return false;
+            }
             runtime->extio = calloc(1U, sizeof(*runtime->extio));
             if (!runtime->extio) {
                 edge_set_error(error, error_size, "external IO memory allocation failed");
@@ -147,8 +159,10 @@ static bool local_prepare(edge_acquisition *acquisition, edge_acquisition_device
                           char *error, size_t capacity) {
     (void)write;
     const iot_edge_v1_CommandRequest *request = input->request;
-    if (request->node_io_channel[0] ? edge_acq_node_io_request_valid(acquisition, request)
-                                    : edge_acq_external_io_command_point(device, request) != NULL)
+    const size_t platform = edge_acq_platform_index(acquisition, input->platform_id);
+    if (platform != SIZE_MAX && acquisition->platform_io[platform] &&
+        (request->node_io_channel[0] ? edge_acq_node_io_request_valid(acquisition, request)
+                                     : edge_acq_external_io_command_point(device, request) != NULL))
         return true;
     edge_set_error(error, capacity, "external IO point is unavailable or not writable");
     return false;
@@ -172,7 +186,7 @@ static bool external_io_write_permitted(void *context) {
     const edge_acq_output *output = context;
     const edge_acquisition *owner = output->owner;
     const uint64_t now = edge_monotonic_ms();
-    return now && now < output->deadline &&
+    return owner->platform_io[output->platform] && now && now < output->deadline &&
         command_clock_generation_is_current(owner, owner->platform_ids[output->platform],
                                             output->generation);
 }
@@ -291,7 +305,6 @@ static void update_capability(edge_acquisition *acquisition, uint64_t now,
         acquisition->io_reconnect_ms = now + 5000U;
     }
     acquisition->io_connected = connected;
-    acquisition->io_next_read_ms = now + 1000U;
     if (!acquisition->io_capability_seen || io_capability_changed(&acquisition->io_capability, snapshot)) {
         acquisition->io_capability = *snapshot;
         acquisition->io_capability_seen = true;
@@ -361,26 +374,88 @@ static bool local_due(const edge_acquisition_device *device, uint64_t now) {
            io && io->count && !io->pending && now >= io->next_ms;
 }
 
-static void finish_operation(edge_acquisition *acquisition, edge_external_io_reply *reply) {
-    if (acquisition->local_job->writing) {
-        finish_output(acquisition, reply);
-        return;
-    }
-    const uint64_t now = edge_monotonic_ms();
-    update_capability(acquisition, now, &reply->snapshot, reply->success);
+static void finish_sample(edge_acquisition *acquisition, edge_external_io_snapshot *snapshot,
+                          uint64_t now, bool connected) {
+    update_capability(acquisition, now, snapshot, connected);
     for (size_t i = 0; i < acquisition->device_count; ++i) {
         edge_acquisition_device *device = &acquisition->devices[i];
-        if (local_due(device, now) && !prepare_external_io(device, &reply->snapshot, now))
+        if (local_due(device, now) && !prepare_external_io(device, snapshot, now))
             edge_log_local_fault(device->platform_id, device->config->device_id.bytes, 0U,
                                  EDGE_LOCAL_FAULT_WORKER_ENCODE, 3U);
     }
 }
 
+static void finish_operation(edge_acquisition *acquisition, edge_external_io_reply *reply) {
+    if (acquisition->local_job->writing)
+        finish_output(acquisition, reply);
+    else
+        finish_sample(acquisition, &reply->snapshot, edge_monotonic_ms(), reply->success);
+}
+
+static bool watching(const edge_acquisition *acquisition) {
+    return acquisition->io_enabled && acquisition->swap_state == EDGE_ACQ_RUNNING;
+}
+
+/* Close the readiness interest immediately, but keep the PID until SIGCHLD.
+ * A disabled channel or configuration drain is not a service outage. */
+static void stop_watch(edge_acquisition *acquisition, uint64_t now) {
+    struct edge_acq_local_job *jobs = acquisition->local_job;
+    edge_external_io_cancel(&jobs->watch);
+    close_fd(&jobs->watch.fd);
+    jobs->sampling = false;
+    if (watching(acquisition))
+        finish_sample(acquisition, &(edge_external_io_snapshot){0}, now, false);
+}
+
 void edge_acq_local_exited(edge_acquisition *acquisition) {
-    edge_external_io_job *job = &acquisition->local_job->bus;
+    struct edge_acq_local_job *jobs = acquisition->local_job;
     edge_external_io_reply reply;
-    if (job->pid && edge_external_io_collect(job, &reply))
+    if (jobs->bus.pid && edge_external_io_collect(&jobs->bus, &reply))
         finish_operation(acquisition, &reply);
+    if (jobs->watch.pid && edge_process_reap_nonblock(&jobs->watch.pid) && jobs->watch.fd >= 0)
+        stop_watch(acquisition, edge_monotonic_ms());
+}
+
+uint64_t edge_acq_local_interest(edge_acquisition *acquisition, struct pollfd *fd, uint64_t now) {
+    struct edge_acq_local_job *jobs = acquisition->local_job;
+    edge_external_io_job *watch = &jobs->watch;
+    *fd = (struct pollfd){.fd = -1, .events = POLLIN};
+    if (jobs->bus.pid && now >= jobs->bus.deadline_ms)
+        edge_external_io_cancel(&jobs->bus);
+    uint64_t next = jobs->bus.pid ? jobs->bus.deadline_ms : UINT64_MAX;
+    if (watch->pid && watch->fd >= 0) {
+        if (now >= watch->deadline_ms || (!jobs->sampling && !watching(acquisition))) {
+            stop_watch(acquisition, now);
+        } else {
+            if (!edge_acq_ipc_pending(acquisition)) fd->fd = watch->fd;
+            if (watch->deadline_ms < next) next = watch->deadline_ms;
+        }
+    }
+    return next;
+}
+
+void edge_acq_local_ready(edge_acquisition *acquisition, uint64_t now) {
+    struct edge_acq_local_job *jobs = acquisition->local_job;
+    edge_external_io_job *watch = &jobs->watch;
+    edge_external_io_sample sample;
+    const ssize_t size = recv(watch->fd, &sample, sizeof(sample), MSG_TRUNC);
+    if (size < 0 && (errno == EAGAIN || errno == EINTR)) return;
+    if (size == 1) {
+        const uint8_t event = *(const uint8_t *)&sample;
+        if (event == EDGE_IO_CHANGED) acquisition->io_next_read_ms = 0;
+        /* A stream of invalidations cannot extend a pending RPC deadline. */
+        if (!jobs->sampling) watch->deadline_ms = now + IO_WATCH_TIMEOUT_MS;
+        return;
+    }
+    if (size != sizeof(sample) || !jobs->sampling) {
+        stop_watch(acquisition, now);
+        return;
+    }
+    jobs->sampling = false;
+    watch->deadline_ms = now + IO_WATCH_TIMEOUT_MS;
+    if (!watching(acquisition)) return;
+    if (!sample.notifications) acquisition->io_next_read_ms = now + IO_LEGACY_REFRESH_MS;
+    finish_sample(acquisition, &sample.snapshot, now, true);
 }
 
 void edge_acq_local_stop(edge_acquisition *acquisition) {
@@ -388,6 +463,10 @@ void edge_acq_local_stop(edge_acquisition *acquisition) {
     if (jobs->bus.pid) {
         edge_external_io_cancel(&jobs->bus);
         close_fd(&jobs->bus.fd);
+    }
+    if (jobs->watch.pid) {
+        edge_external_io_cancel(&jobs->watch);
+        close_fd(&jobs->watch.fd);
     }
     while (jobs->head) {
         edge_acq_output *output = jobs->head;
@@ -399,17 +478,15 @@ void edge_acq_local_stop(edge_acquisition *acquisition) {
 
 static uint64_t next_operation(const edge_acquisition *acquisition) {
     const struct edge_acq_local_job *jobs = acquisition->local_job;
-    if (jobs->bus.pid) return jobs->bus.deadline_ms;
+    if (jobs->bus.pid || jobs->sampling) return UINT64_MAX;
     if (jobs->head) return 0;
     if (acquisition->swap_state != EDGE_ACQ_RUNNING) return UINT64_MAX;
-    uint64_t next = UINT64_MAX;
-    /* Discover advertised IO once before negotiation. Further status samples
-     * (including node-only channels) require at least one enabled platform. */
-    if (acquisition->io_enabled || (jobs->advertised && !acquisition->io_capability_seen)) {
-        next = acquisition->io_next_read_ms;
-        if (!acquisition->io_connected && next < acquisition->io_reconnect_ms)
-            next = acquisition->io_reconnect_ms;
-    }
+    if (!acquisition->io_enabled)
+        return jobs->advertised && !acquisition->io_capability_seen ? 0 : UINT64_MAX;
+    if (!jobs->watch.pid)
+        return acquisition->io_connected ? 0 : acquisition->io_reconnect_ms;
+    if (jobs->watch.fd < 0) return UINT64_MAX;
+    uint64_t next = acquisition->io_next_read_ms;
     for (size_t i = 0; i < acquisition->device_count; ++i) {
         const edge_acquisition_device *device = &acquisition->devices[i];
         if (local_due(device, next))
@@ -436,8 +513,23 @@ static void local_tick_shared(edge_acquisition *acquisition, uint64_t now) {
     struct edge_acq_local_job *jobs = acquisition->local_job;
     if (now >= next_operation(acquisition)) {
         edge_acq_output *output = jobs->head;
-        if (jobs->bus.pid) {
-            edge_external_io_cancel(&jobs->bus);
+        jobs->advertised = false;
+        if (!output && acquisition->io_enabled) {
+            edge_external_io_job *watch = &jobs->watch;
+            acquisition->io_next_read_ms = UINT64_MAX;
+            if (!watch->pid) {
+                jobs->sampling = edge_external_io_watch_start(watch, NULL);
+                if (!jobs->sampling)
+                    finish_sample(acquisition, &(edge_external_io_snapshot){0}, now, false);
+            } else {
+                const uint8_t request = 1;
+                if (send(watch->fd, &request, sizeof(request), MSG_NOSIGNAL) != sizeof(request)) {
+                    stop_watch(acquisition, now);
+                } else {
+                    jobs->sampling = true;
+                    watch->deadline_ms = now + EDGE_EXTERNAL_IO_DEADLINE_MS;
+                }
+            }
         } else {
             jobs->writing = output != NULL;
             const char *channel = !output ? NULL :

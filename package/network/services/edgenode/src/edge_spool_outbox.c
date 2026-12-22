@@ -5,7 +5,7 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
-#include <syslog.h>
+#include "edge_syslog.h"
 #include <unistd.h>
 
 #include <pb_encode.h>
@@ -84,12 +84,12 @@ static bool load_outbox(edge_spool *spool, const char *directory) {
         if (preserve) {
             free(data);
             closedir(input);
-            syslog(LOG_ERR, "cannot restore outbox message: %s", path);
+            edge_syslog(LOG_ERR, "cannot restore outbox message: %s", path);
             return false;
         }
         if (!entry_ok) {
             unlink(path);
-            syslog(LOG_WARNING, "removed invalid or over-limit tmpfs outbox message: %s", path);
+            edge_syslog(LOG_WARNING, "removed invalid or over-limit tmpfs outbox message: %s", path);
             edge_log_local_fault(spool->platform_id, NULL, 0U,
                                  EDGE_LOCAL_FAULT_OUTBOX_CORRUPT, 2U);
         }
@@ -173,7 +173,7 @@ bool edge_spool_make_room(edge_spool *spool, size_t size) {
         if (!edge_spool_outbox_ack(spool, oldest->message_id)) return false;
         if (released) edge_spool_resume_delivery(spool);
         if (i == 0U) {
-            syslog(LOG_WARNING, "platform outbox limit reached; evicting oldest regular messages");
+            edge_syslog(LOG_WARNING, "platform outbox limit reached; evicting oldest regular messages");
             edge_log_local_fault(spool->platform_id, NULL, 0U, EDGE_LOCAL_FAULT_OUTBOX_EVICT, 1U);
         }
     }

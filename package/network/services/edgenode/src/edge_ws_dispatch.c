@@ -1,12 +1,12 @@
 #include "edge_ws_internal.h"
+#include "edge_app_services.h"
 #include "edge_ws_handlers.h"
 #include "edge_ws_reports.h"
 #include "edge_ws_system.h"
-#include "edge_capability.h"
 #include "edge_util.h"
 #include "log.h"
 #include <string.h>
-#include <syslog.h>
+#include "edge_syslog.h"
 
 static bool valid_origin(const edge_session *session, const iot_edge_v1_Envelope *envelope) {
     return edge_protocol_same_id(&envelope->platform_id, session->platform.config->id) &&
@@ -56,6 +56,7 @@ static void dispatch_platform_message(edge_session *session,
         return;
     }
     session->heartbeat.last_inbound_ms = edge_monotonic_ms();
+    edge_app_status_changed(session->app);
     if (!edge_ws_admit(session, envelope))
         return;
 
@@ -113,8 +114,7 @@ static void dispatch_platform_message(edge_session *session,
         edge_ws_handle_serial_debug(session, &envelope->payload.serial_debug_request);
         break;
     case iot_edge_v1_Envelope_terminal_open_tag:
-        if (edge_capability_has_terminal())
-            edge_ws_handle_terminal_open(session, &envelope->payload.terminal_open);
+        edge_ws_handle_terminal_open(session, &envelope->payload.terminal_open);
         break;
     case iot_edge_v1_Envelope_terminal_data_tag:
         edge_ws_handle_terminal_data(session, &envelope->payload.terminal_data);
@@ -129,13 +129,13 @@ static void dispatch_platform_message(edge_session *session,
         edge_ws_handle_terminal_close(session, &envelope->payload.terminal_close);
         break;
     case iot_edge_v1_Envelope_enrollment_pending_tag:
-        syslog(LOG_INFO, "platform %s enrollment pending", session->platform.config->name);
+        edge_syslog(LOG_INFO, "platform %s enrollment pending", session->platform.config->name);
         // 待审批是有效应用响应，不应每 30 秒重连。仅发送心跳等待原连接获批。
         edge_retry_application_ready(&session->retry, edge_monotonic_ms());
         edge_ws_start_status_reports(session, 300U, false);
         break;
     case iot_edge_v1_Envelope_enrollment_rejected_tag:
-        syslog(LOG_WARNING, "platform %s enrollment rejected", session->platform.config->name);
+        edge_syslog(LOG_WARNING, "platform %s enrollment rejected", session->platform.config->name);
         edge_log_local_fault(session->platform.config->id, NULL, 0U,
                              EDGE_LOCAL_FAULT_NETWORK, 14U);
         edge_ws_transport_close(&session->transport, 1008,
@@ -154,7 +154,7 @@ void edge_ws_receive(void *user, void *data, size_t size, bool binary) {
     const char *error = NULL;
     const bool decoded = binary && edge_protocol_decode(data, size, incoming, &error);
     if (!decoded || !valid_origin(session, incoming)) {
-        syslog(LOG_WARNING, "platform %s sent invalid nanopb envelope: %s",
+        edge_syslog(LOG_WARNING, "platform %s sent invalid nanopb envelope: %s",
                session->platform.config->name, error != NULL ? error : "wrong origin or frame type");
         edge_log_local_fault(session->platform.config->id, NULL, 0U,
                              EDGE_LOCAL_FAULT_PROTOCOL_DECODE, 8U);
