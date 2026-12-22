@@ -11,9 +11,12 @@
 #include "edge_ws_handlers.h"
 #include "edge_ws_system.h"
 #include "edge_network.h"
+#include "edge_capability.h"
 
 static pid_t loop_pid;
 static bool installed, stall_probe, io_enabled;
+static edge_external_io_snapshot legacy_io;
+static bool di_available;
 static unsigned flush_acks;
 int __real_access(const char *path, int mode);
 int __wrap_access(const char *path, int mode) {
@@ -51,13 +54,22 @@ bool edge_acquisition_set_external_io(edge_acquisition *acquisition,
 void edge_acquisition_refresh_external_io(edge_acquisition *acquisition) {
     (void)acquisition;
     assert(io_enabled);
+    if (legacy_io.supported)
+        legacy_io.channels[0].available = di_available;
 }
 void edge_app_sync_acquisition_io(edge_app *app) {
     assert(io_enabled && app->sessions[0].identity.external_io);
 }
 const edge_external_io_snapshot *edge_acquisition_io_capability(const edge_acquisition *acquisition) {
     (void)acquisition;
-    return NULL;
+    return legacy_io.supported ? &legacy_io : NULL;
+}
+bool edge_capability_has_terminal(void) { return false; }
+bool edge_capability_collect_network(iot_edge_v1_CapabilityReport *report, const char *name) {
+    (void)report;
+    (void)name;
+    assert(getpid() != loop_pid);
+    return true;
 }
 void edge_acquisition_status_for_platform(edge_acquisition *acquisition, const uint8_t id[16],
                                            iot_edge_v1_DeviceStatusReport *report) {
@@ -200,7 +212,9 @@ static void check_report(edge_session *session, uint64_t epoch,
     assert(report->has_vpn_traffic && report->vpn_traffic.download_bytes == vpn_download);
     assert(report->tcp_traffic.sample_id == 1U && report->vpn_traffic.sample_id == vpn_id);
     assert(report->active_config_version == 42U && session->heartbeat.last_report_ms != 0U);
-    if (session->app->config.modem_status_path[0])
+    if (stall_probe)
+        assert(!report->modem_available && report->signal_csq == 99U);
+    else if (session->app->config.modem_status_path[0])
         assert(report->modem_available && report->signal_csq == 17U);
     edge_protocol_release(&incoming);
     free(packet);
@@ -218,11 +232,54 @@ static void open_transport(edge_session *session) {
     assert(edge_ws_send_hello(session));
 }
 
+static void check_hello(edge_session *session, bool external_io, bool modem) {
+    edge_ws_bridge *bridge = session->transport.worker;
+    edge_ws_packet *packet = bridge->queue.head;
+    assert(packet && !packet->next && session->websocket_open);
+    iot_edge_v1_Envelope incoming = iot_edge_v1_Envelope_init_zero;
+    assert(edge_protocol_decode(packet->bytes, packet->size, &incoming, NULL));
+    assert(incoming.which_payload == iot_edge_v1_Envelope_hello_tag);
+    assert(incoming.payload.hello.supports_external_io == external_io);
+    assert(incoming.payload.hello.supports_external_io_milliamps == external_io);
+    assert(incoming.payload.hello.supports_node_io == external_io);
+    assert(incoming.payload.hello.modem_available == modem);
+    edge_protocol_release(&incoming);
+    free(packet);
+    bridge->queue = (edge_ws_queue){0};
+}
+
+static void check_legacy_capability(edge_session *session, edge_ws_bridge *bridge) {
+    iot_edge_v1_HeartbeatAck ack = iot_edge_v1_HeartbeatAck_init_zero;
+    ack.request_capability_report = true;
+    edge_ws_handle_heartbeat_ack(session, &ack);
+    edge_capability_queue *queue = &session->app->capabilities;
+    ev_timer_stop(bridge->loop, &queue->timer);
+    ev_invoke(bridge->loop, &queue->timer, EV_TIMER);
+    while (edge_task_active(&queue->collection))
+        ev_run(bridge->loop, EVRUN_ONCE);
+    edge_ws_packet *packet = bridge->queue.head;
+    assert(packet && !packet->next);
+    iot_edge_v1_Envelope incoming = iot_edge_v1_Envelope_init_zero;
+    assert(edge_protocol_decode(packet->bytes, packet->size, &incoming, NULL));
+    assert(incoming.which_payload == iot_edge_v1_Envelope_capability_report_tag);
+    const iot_edge_v1_CapabilityReport *report = &incoming.payload.capability_report;
+    assert(report->supports_external_io && report->external_io_channels_count == 1U);
+    assert(!strcmp(report->external_io_channels[0].channel, "DI0"));
+    assert(report->external_io_channels[0].available == di_available);
+    edge_protocol_release(&incoming);
+    free(packet);
+    bridge->queue = (edge_ws_queue){0};
+}
+
 static void verify_reconnect(edge_session *session, edge_ws_bridge *bridge) {
     loop_pid = getpid();
     session->websocket_open = false;
     edge_ws_prepare_hello(session, open_transport);
+    edge_task *task = session->heartbeat.status;
+    assert(task);
     edge_ws_heartbeat_disconnect(session);
+    while (edge_task_active(task))
+        ev_run(bridge->loop, EVRUN_ONCE);
     assert(!session->websocket_open && !bridge->queue.head);
 
     char *path = session->app->config.modem_status_path;
@@ -234,30 +291,30 @@ static void verify_reconnect(edge_session *session, edge_ws_bridge *bridge) {
 
     /* No config reload: install, uninstall, then an inaccessible service.
      * An installation change during approval cannot alter the actual offer. */
-    for (unsigned i = 0; i < 3; ++i) {
+    for (unsigned i = 0; i < 4; ++i) {
         installed = i != 1;
-        stall_probe = i == 2;
+        const bool external_only = i == 2;
+        stall_probe = i == 3;
         const bool expected = installed && !stall_probe;
         edge_command_clock_reset(&session->heartbeat.clock);
         edge_ws_prepare_hello(session, open_transport);
-        edge_task *task = &session->heartbeat.status;
-        assert(edge_task_active(task) && !session->websocket_open && !bridge->queue.head);
-        if (stall_probe)
+        task = session->heartbeat.status;
+        assert(task && edge_task_active(task) && !session->websocket_open && !bridge->queue.head);
+        if (stall_probe) {
+            /* Withhold SIGCHLD delivery through timeout, reconnect and
+             * enrollment: none may depend on the kernel releasing the PID. */
+            const pid_t pid = task->child.pid;
             ev_invoke(bridge->loop, &task->deadline, EV_TIMER);
-        while (edge_task_active(task))
-            ev_run(bridge->loop, EVRUN_ONCE);
-        edge_ws_packet *packet = bridge->queue.head;
-        assert(packet && !packet->next && session->websocket_open);
-        iot_edge_v1_Envelope incoming = iot_edge_v1_Envelope_init_zero;
-        assert(edge_protocol_decode(packet->bytes, packet->size, &incoming, NULL));
-        assert(incoming.which_payload == iot_edge_v1_Envelope_hello_tag);
-        assert(incoming.payload.hello.supports_external_io == expected);
-        assert(incoming.payload.hello.supports_external_io_milliamps == expected);
-        assert(incoming.payload.hello.supports_node_io == expected);
-        assert(incoming.payload.hello.modem_available == !stall_probe);
-        edge_protocol_release(&incoming);
-        free(packet);
-        bridge->queue = (edge_ws_queue){0};
+            check_hello(session, false, false);
+            edge_ws_heartbeat_disconnect(session);
+            session->websocket_open = false;
+            edge_ws_prepare_hello(session, open_transport);
+            assert(!session->heartbeat.status && edge_task_active(task) && task->child.pid == pid);
+        } else {
+            while (edge_task_active(task))
+                ev_run(bridge->loop, EVRUN_ONCE);
+        }
+        check_hello(session, expected, !stall_probe);
 
         installed = !expected;
         iot_edge_v1_HelloAck ack = iot_edge_v1_HelloAck_init_zero;
@@ -266,16 +323,51 @@ static void verify_reconnect(edge_session *session, edge_ws_bridge *bridge) {
         ack.assigned_node_id.bytes[0] = 2;
         ack.session_epoch = i + 1U;
         ack.heartbeat_interval_sec = 900U;
-        ack.raw_telemetry = ack.external_io = ack.node_io = true;
+        ack.raw_telemetry = ack.external_io = true;
+        ack.node_io = !external_only;
         edge_ws_handle_hello_ack(session, &ack);
-        assert(session->identity.external_io == expected && session->identity.node_io == expected);
+        assert(session->identity.external_io == expected);
+        assert(session->identity.node_io == (expected && ack.node_io));
         assert(io_enabled == expected);
         edge_ws_clear_report_snapshots(session);
         edge_ws_report_transport_writable(session);
-        assert(!bridge->queue.head && edge_task_active(task));
-        while (edge_task_active(task))
-            ev_run(bridge->loop, EVRUN_ONCE);
-        check_initial_report(session, ack.session_epoch);
+        if (stall_probe) {
+            assert(edge_task_active(task) && !session->heartbeat.status);
+            check_initial_report(session, ack.session_epoch);
+            while (edge_task_active(task))
+                ev_run(bridge->loop, EVRUN_ONCE);
+            assert(!bridge->queue.head && !session->heartbeat.modem_valid);
+            stall_probe = false;
+            ev_invoke(bridge->loop, &session->heartbeat.timer, EV_TIMER);
+            assert(session->heartbeat.status);
+            while (session->heartbeat.status)
+                ev_run(bridge->loop, EVRUN_ONCE);
+            check_report(session, ack.session_epoch, 1U, 19U);
+        } else {
+            assert(!bridge->queue.head && session->heartbeat.status);
+            while (session->heartbeat.status)
+                ev_run(bridge->loop, EVRUN_ONCE);
+            check_initial_report(session, ack.session_epoch);
+        }
+        if (external_only) {
+            /* No sample points or notifications: the ordinary heartbeat
+             * is the only opportunity to refresh the legacy service. */
+            di_available = true;
+            legacy_io = (edge_external_io_snapshot){
+                .supported = true, .count = 1,
+                .channels = {{.channel = "DI0", .kind = iot_edge_v1_ExternalIoKind_EXTERNAL_IO_DI,
+                              .available = true}},
+            };
+            check_legacy_capability(session, bridge);
+            di_available = false;
+            ev_invoke(bridge->loop, &session->heartbeat.timer, EV_TIMER);
+            while (session->heartbeat.status)
+                ev_run(bridge->loop, EVRUN_ONCE);
+            check_report(session, ack.session_epoch, 1U, 19U);
+            check_legacy_capability(session, bridge);
+            legacy_io.supported = false;
+            edge_ws_clear_report_snapshots(session);
+        }
         edge_ws_heartbeat_disconnect(session);
         session->websocket_open = session->identity.enrolled = false;
         session->identity.epoch = 0;
@@ -385,6 +477,7 @@ int main(void) {
     edge_ws_bridge bridge = {.loop = app->loop, .polling = true, .connected = true,
                              .limit = EDGE_WS_IPC_MESSAGE_LIMIT};
     session->transport.worker = &bridge;
+    edge_ws_reports_init(app);
     edge_ws_heartbeat_init(session);
     verify_reconnect(session, &bridge);
     edge_ws_start_status_reports(session, 300U, false);

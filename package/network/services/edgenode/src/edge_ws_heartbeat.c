@@ -43,8 +43,26 @@ static bool read_status(void *context, void *reply) {
 
 static void send_when_ready(edge_session *session);
 
+/* Only this read-only probe can be abandoned before SIGCHLD. Leave the
+ * watcher and mapping in its slot, but never retain a disconnected session. */
+static void release_status(edge_session *session) {
+    edge_task *task = session->heartbeat.status;
+    if (!task)
+        return;
+    session->heartbeat.status = NULL;
+    task->context = NULL;
+    if (edge_task_active(task)) {
+        struct ev_loop *loop = edge_ws_loop(session);
+        ev_timer_stop(loop, &task->deadline);
+        edge_task_abort(loop, task, true);
+    }
+}
+
 static void status_ready(void *context, bool success, const void *reply) {
     edge_session *session = context;
+    if (!session)
+        return; /* Reap only; the deadline or disconnect consumed the probe. */
+    release_status(session);
     edge_ws_heartbeat *heartbeat = &session->heartbeat;
     const local_status *status = reply;
     heartbeat->modem_valid = success && status->modem_valid;
@@ -62,9 +80,24 @@ static void status_ready(void *context, bool success, const void *reply) {
     }
 }
 
+static void status_expired(struct ev_loop *loop, ev_timer *timer, int events) {
+    (void)loop;
+    (void)events;
+    edge_task *task = timer->data;
+    status_ready(task->context, false, NULL);
+}
+
 static bool sample_status(edge_session *session) {
-    return edge_task_start(edge_ws_loop(session), &session->heartbeat.status, "edge-status", 1.,
-                           read_status, status_ready, session, sizeof(local_status));
+    /* The default loop outlives SIGHUP. Even repeated reconnects or reloads
+     * cannot accumulate workers stuck in uninterruptible I/O. */
+    static edge_task slots[EDGE_MAX_PLATFORMS];
+    edge_task *task = &slots[session - edge_app_sessions(session->app)];
+    if (!edge_task_start(edge_ws_loop(session), task, "edge-status", 1.,
+                         read_status, status_ready, session, sizeof(local_status)))
+        return false;
+    ev_set_cb(&task->deadline, status_expired);
+    session->heartbeat.status = task;
+    return true;
 }
 
 /* Probe at each connect, before the transport can accept inbound frames.
@@ -79,7 +112,7 @@ void edge_ws_prepare_hello(edge_session *session, void (*start_transport)(edge_s
 void edge_ws_heartbeat_disconnect(edge_session *session) {
     edge_ws_heartbeat *heartbeat = &session->heartbeat;
     ev_timer_stop(edge_ws_loop(session), &heartbeat->timer);
-    edge_task_cancel(edge_ws_loop(session), &heartbeat->status);
+    release_status(session);
     heartbeat->start_transport = NULL;
     heartbeat->offers_external_io = false;
     heartbeat->modem_valid = false;
@@ -262,13 +295,13 @@ failed:
  * three sources have completed or timed out. */
 static bool sampling(const edge_session *session) {
     return session->heartbeat.awaiting_traffic || edge_ws_vpn_sample_pending(session) ||
-           edge_task_active(&session->heartbeat.status);
+           session->heartbeat.status != NULL;
 }
 
 static bool request_heartbeat(edge_session *session) {
     if (sampling(session))
         return true;
-    if (session->identity.enrolled && session->identity.external_io && session->identity.node_io)
+    if (session->identity.enrolled && session->identity.external_io)
         edge_acquisition_refresh_external_io(edge_app_acquisition(session->app));
     if (edge_ws_node_config(session)->modem_status_path[0] && !sample_status(session))
         session->heartbeat.modem_valid = false;
@@ -331,6 +364,7 @@ void edge_ws_heartbeat_init(edge_session *session) {
 
 void edge_ws_report_transport_writable(void *context) {
     edge_session *session = context;
+    edge_ws_transport_flush_results(&session->transport);
     edge_ws_capability_transport_writable(session);
     if (session->heartbeat.initial_pending ||
         (session->heartbeat.flush_pending && session->firmware.traffic_reports_left))

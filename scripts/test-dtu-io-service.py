@@ -56,6 +56,13 @@ with tempfile.TemporaryDirectory(prefix='dtu-io-') as directory, ExitStack() as 
                                        timeout=2)
         return json.loads(text) if text else None
 
+    def failed_output(value):
+        result = subprocess.run([*cli, 'call', 'dtu.io', 'set_output',
+                                 json.dumps({'channel': 'do1', 'value': value})],
+                                capture_output=True, timeout=2)
+        assert result.returncode, result
+        event('W')
+
     def event(expected, timeout=2):
         ready(owner.stdout, timeout)
         line = owner.stdout.readline().decode().strip()
@@ -99,8 +106,38 @@ with tempfile.TemporaryDirectory(prefix='dtu-io-') as directory, ExitStack() as 
     observer = spawn(*cli[:3], 'subscribe', 'dtu.io')
     event('S')
     assert call('set_output', {'channel': 'do0', 'value': True}) == {'value': True}
+    event('W')
     event('D')
     notification()
+
+    # Never repeat a command, including when a successful write could not
+    # be verified. A new line request or any extra SET emits O or W.
+    for fault, requested, actual in [('fail-write', True, False),
+                                     ('fail-do-read', True, True),
+                                     ('ignore-write', False, True)]:
+        (work / fault).touch()
+        failed_output(requested)
+        if fault != 'fail-write':
+            event('D')
+        notification()
+        event('D')  # read-only retry, without any RPC
+        notification()
+        outputs = call()['do']
+        assert all(item['available'] for item in outputs)
+        assert [item['value'] for item in outputs] == [True, actual] + [False] * 5
+
+    (work / 'fail-di-read').touch()
+    os.write(edges, b'F')  # one DI1 rising edge, no subsequent events
+    event('I')
+    notification()
+    event('I')  # recover availability
+    notification()
+    event('I')  # settle the new candidate after a full quiet interval
+    notification()
+    inputs = call()['di']
+    assert all(item['available'] for item in inputs)
+    assert inputs[1]['raw'] and not inputs[1]['value']
+    print('PASS transient GPIO failures: read-only recovery, notifications and no startup replay')
 
     with config.open('r+') as locked:
         fcntl.flock(locked, fcntl.LOCK_EX)
@@ -111,10 +148,13 @@ with tempfile.TemporaryDirectory(prefix='dtu-io-') as directory, ExitStack() as 
         # An independent RPC, input edges and UART conversion must all finish
         # while libuci is blocked. No periodic GPIO reads may intervene.
         assert call()['do'][0]['value']
-        os.write(edges, b'\x01')
+        os.write(edges, b'G')  # DI0 rises; at its deadline a DI2 burst reveals a sequence gap
         event('I')
         di = call()['di'][0]
         assert di['raw'] and di['value']
+        event('I')
+        di = call()['di'][0]
+        assert di['raw'] and di['value']  # lost DI0 bounce restarts the quiet period
         event('I')
         notification()
         assert not call()['di'][0]['value']
@@ -157,7 +197,23 @@ with tempfile.TemporaryDirectory(prefix='dtu-io-') as directory, ExitStack() as 
     status = call()
     assert not status['di'][0]['value'] and status['do'][0]['value']
     assert not status['ai'][0]['available'] and 'timeout' in status['ai'][0]['error']
+
+    # An outage can outlast the retry burst. Once exhausted, only a
+    # request should provoke another GET, never another SET.
+    hold = work / 'hold-do-read'
+    hold.touch()
+    failed_output(False)
+    event('D')
+    for _ in range(3):
+        event('D')
+    assert all(not item['available'] for item in call()['do'])
+    event('D')
+    hold.unlink()
+    outputs = call()['do']
+    event('D')
+    assert outputs[0]['value'] and not outputs[1]['value']
+    print('PASS persistent GPIO failure: bounded retries and demand-driven recovery')
     owner.terminate()
-    assert event('Z') == owner.pid
+    assert event('W') == event('Z') == owner.pid
     assert owner.wait(timeout=2) == 0
     print('PASS blocked ubusd: live edge/debounce and ADC deadline, re-registration without DO reset')

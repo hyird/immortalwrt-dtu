@@ -41,9 +41,10 @@ int __wrap_rename(const char *from, const char *to) {
 
 static bool rollback_called, fail_rollback;
 
-static bool rollback(void) {
-    rollback_called = true;
-    return !fail_rollback;
+static bool resolve(const char *directory, bool rollback) {
+    (void)directory;
+    rollback_called = rollback;
+    return !rollback || !fail_rollback;
 }
 
 static void check_replay(const edge_spool *spool, uint64_t revision, const uint8_t digest[32],
@@ -89,7 +90,7 @@ int main(int argc, char **argv) {
             limit.rlim_cur = 0;
             require(!setrlimit(RLIMIT_NOFILE, &limit), "cannot exhaust descriptors");
         }
-        const bool restored = edge_spool_read_checkpoint(id, checkpoint, rollback);
+        const bool restored = edge_spool_read_checkpoint(id, checkpoint, resolve);
         if (emfile)
             require(!setrlimit(RLIMIT_NOFILE, &original), "cannot restore descriptor limit");
         require(!restored && !fail_alloc && rollback_called == fail_rollback,
@@ -97,7 +98,7 @@ int main(int argc, char **argv) {
         free(checkpoint);
         return 0;
     }
-    require(edge_spool_read_checkpoint(id, checkpoint, rollback), "snapshot recovery failed");
+    require(edge_spool_read_checkpoint(id, checkpoint, resolve), "snapshot recovery failed");
     require(rollback_called == !strcmp(action, "rolled_back"), "wrong gateway recovery decision");
     require(edge_spool_open(&spool, id, 4096), "spool initialization failed");
     require(edge_spool_restore_checkpoint(&spool, checkpoint), "checkpoint restore failed");

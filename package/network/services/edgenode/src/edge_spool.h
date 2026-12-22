@@ -29,8 +29,10 @@ typedef struct {
     size_t size;
     uint8_t bytes[EDGE_DTU_CHECKPOINT_MAX];
 } edge_checkpoint;
+/* Resolve a companion publication after validating the recovery sources
+ * but before removing or renaming either snapshot. */
 bool edge_spool_read_checkpoint(const uint8_t platform_id[16], edge_checkpoint *out,
-                                bool (*rollback)(void));
+                                bool (*resolve)(const char *directory, bool rollback_active));
 bool edge_spool_restore_checkpoint(edge_spool *spool, const edge_checkpoint *checkpoint);
 
 /* Restore before accepting writes or delivering messages. Each step consumes

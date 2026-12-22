@@ -32,25 +32,15 @@
 #endif
 #define OVERLAY_BINARY_BACKUP EDGE_FIRMWARE_DIRECTORY "/edgenode-overlay-backup"
 #define FIRMWARE_STATUS_MAGIC 0x45444745U
-#ifndef FIRMWARE_SYSUPGRADE_HANDOFF_GRACE_MS
-#define FIRMWARE_SYSUPGRADE_HANDOFF_GRACE_MS 120000U
-#endif
 #ifndef FIRMWARE_WRITE_TIMEOUT_MS
 #define FIRMWARE_WRITE_TIMEOUT_MS 15000U
 #endif
-#ifndef FIRMWARE_VERIFY_TIMEOUT_MS
-#define FIRMWARE_VERIFY_TIMEOUT_MS 120000U
-#endif
-#define FIRMWARE_RESTORE_TIMEOUT_MS 30000U
 #define FIRMWARE_MAX_SIZE (128U * 1024U * 1024U)
 #define FIRMWARE_TRAFFIC_FLUSHED EDGE_FIRMWARE_DIRECTORY "/firmware-traffic-flushed"
 #define FIRMWARE_TRAFFIC_FLUSH_TIMEOUT_MS 10000U
 #define FIRMWARE_VERIFYING EDGE_FIRMWARE_DIRECTORY "/firmware.verifying"
 #ifndef FIRMWARE_FLASH_DELAY_MS
 #define FIRMWARE_FLASH_DELAY_MS 2000U
-#endif
-#ifndef FIRMWARE_UPGRADE_TIMEOUT_MS
-#define FIRMWARE_UPGRADE_TIMEOUT_MS 300000U
 #endif
 
 /* Independent of the latest deliverable snapshot. ACKing VERIFYING must
@@ -404,7 +394,7 @@ static _Noreturn void firmware_child(const firmware_transfer *job) {
     /* Only this commit authorizes exec. A death while hiding the overlay is
      * definitely pre-handoff; after commit even SIGKILL is ambiguous. */
     owner.handoff_ms = edge_monotonic_ms() + FIRMWARE_UPGRADE_TIMEOUT_MS +
-        FIRMWARE_SYSUPGRADE_HANDOFF_GRACE_MS + 2000U; /* TERM/KILL allowance */
+        FIRMWARE_SYSUPGRADE_HANDOFF_GRACE_MS + FIRMWARE_KILL_GRACE_MS;
     if (!edge_file_write_atomic(FIRMWARE_VERIFYING, FIRMWARE_VERIFYING ".tmp",
                                 &owner, sizeof(owner), false))
         child_failure(job, "cannot persist firmware handoff state");
@@ -448,7 +438,7 @@ static bool supervise(pid_t pid, uint64_t deadline, bool verifying, bool *timed_
         *timed_out = true;
         (void)kill(pid, SIGKILL);
         if (fd >= 0)
-            (void)edge_process_wait_readable(fd, edge_monotonic_ms() + 2000U);
+            (void)edge_process_wait_readable(fd, edge_monotonic_ms() + FIRMWARE_KILL_GRACE_MS);
     }
     if (fd >= 0)
         close(fd);
@@ -573,14 +563,21 @@ bool edge_firmware_start(const uint8_t platform_id[16],
         edge_set_error(error, error_size, "previous firmware result is awaiting delivery");
         return false;
     }
+    /* Only the exclusive owner, after resolving any stage2 handoff, can
+     * reclaim a partial image left by a dead downloader. Charge the new
+     * image against the space actually available after reclamation. */
+    if (unlink(FIRMWARE_IMAGE) != 0 && errno != ENOENT) {
+        close(lock);
+        edge_set_error(error, error_size, "cannot remove previous firmware image");
+        return false;
+    }
     if (!firmware_space(request->size_bytes, 0U)) {
         close(lock);
         edge_set_error(error, error_size, "insufficient free space for firmware update");
         return false;
     }
     edge_firmware_clear_traffic_flush();
-    unlink(FIRMWARE_IMAGE);
-    const int image = open(FIRMWARE_IMAGE, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    const int image = open(FIRMWARE_IMAGE, O_WRONLY | O_CREAT | O_EXCL, 0600);
     if (image < 0) {
         (void)flock(lock, LOCK_UN);
         close(lock);
@@ -595,9 +592,9 @@ bool edge_firmware_start(const uint8_t platform_id[16],
     if (!write_status(&transfer, iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_DOWNLOADING,
                       "receiving firmware over WebSocket")) {
         close(image);
+        unlink(FIRMWARE_IMAGE);
         (void)flock(lock, LOCK_UN);
         close(lock);
-        unlink(FIRMWARE_IMAGE);
         reset_transfer();
         edge_set_error(error, error_size, "cannot persist firmware transfer state");
         return false;
@@ -795,7 +792,8 @@ int edge_firmware_writer_fd(const uint8_t platform_id[16]) {
     return transfer.timed_out ? transfer.writer_pidfd : transfer.writer_fd;
 }
 
-edge_firmware_chunk_result edge_firmware_writer_ready(const uint8_t platform_id[16], int fd) {
+edge_firmware_chunk_result edge_firmware_writer_ready(const uint8_t platform_id[16], int fd,
+                                                       pid_t *supervisor) {
     if (!edge_firmware_receiving(platform_id) || !transfer.pending)
         return EDGE_FIRMWARE_CHUNK_WAIT;
     /* The write deadline may have won the race with a queued ACK. Only
@@ -841,6 +839,8 @@ edge_firmware_chunk_result edge_firmware_writer_ready(const uint8_t platform_id[
     }
     if (worker == 0)
         firmware_supervisor(&transfer);
+    if (supervisor)
+        *supervisor = worker;
     /* LOCK_UN here would also release the supervisor's inherited lock. */
     close(transfer.lock_fd);
     reset_transfer();
@@ -869,8 +869,23 @@ bool edge_firmware_read_status(const uint8_t platform_id[16],
         unlink(claimed);
         return false;
     }
-    if (verifying && value.state == iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED)
-        return false;
+    if (value.state == iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED) {
+        if (verifying)
+            return false;
+        /* A failed overlay restore supersedes the child's failure, even
+         * when the latter was claimed while the supervisor still ran.
+         * Replace the claim atomically so retries see only the final cause. */
+        status_path(platform_id, path);
+        input = open(path, O_RDONLY | O_CLOEXEC);
+        firmware_status latest;
+        if (input >= 0 && read_status_record(input, &latest) &&
+            latest.state == value.state &&
+            !memcmp(latest.request_id, value.request_id, sizeof(value.request_id))) {
+            if (rename(path, claimed) != 0)
+                return false;
+            value = latest;
+        }
+    }
     memset(result, 0, sizeof(*result));
     result->request_id.size = 16U;
     memcpy(result->request_id.bytes, value.request_id, 16U);

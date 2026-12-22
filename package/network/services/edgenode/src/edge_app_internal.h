@@ -11,7 +11,7 @@ typedef struct edge_network_watch edge_network_watch;
 
 typedef struct {
     edge_session *session;
-    uint64_t revision, epoch;
+    uint64_t revision, epoch, connection_generation;
     uint8_t digest[32];
 } edge_config_commit;
 

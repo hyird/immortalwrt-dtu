@@ -46,19 +46,23 @@ static bool queue_has_room(const edge_ws_queue *queue, size_t size) {
     return queue->packets < EDGE_WS_QUEUE_PACKETS && size <= EDGE_WS_QUEUE_LIMIT - queue->bytes;
 }
 
+static void queue_append(edge_ws_queue *queue, edge_ws_packet *packet) {
+    packet->next = NULL;
+    if (queue->tail) queue->tail->next = packet;
+    else queue->head = packet;
+    queue->tail = packet;
+    queue->bytes += packet->size;
+    ++queue->packets;
+}
+
 static bool queue_push(edge_ws_queue *queue, const void *data, size_t size, size_t prefix) {
     if (!data || !size || !queue_has_room(queue, size))
         return false;
     edge_ws_packet *packet = malloc(sizeof(*packet) + prefix + size);
     if (!packet) return false;
-    packet->next = NULL;
     packet->size = size;
     memcpy(packet->bytes + prefix, data, size);
-    if (queue->tail) queue->tail->next = packet;
-    else queue->head = packet;
-    queue->tail = packet;
-    queue->bytes += size;
-    ++queue->packets;
+    queue_append(queue, packet);
     return true;
 }
 
@@ -691,15 +695,43 @@ void edge_ws_transport_set_writable_callback(edge_ws_transport *transport, void 
 bool edge_ws_transport_send(edge_ws_transport *transport, const void *data, size_t size) {
     edge_ws_bridge *bridge = transport->worker;
     if (!bridge || !bridge->connected || bridge->closing || bridge->notified ||
-        size > bridge->limit || !queue_push(&bridge->queue, data, size, 0U))
+        bridge->results.head || size > bridge->limit || !queue_push(&bridge->queue, data, size, 0U))
         return false;
     if (!bridge->polling)
         bridge_update_io(bridge);
     return true;
 }
 
+bool edge_ws_transport_send_result(edge_ws_transport *transport, const void *data, size_t size) {
+    edge_ws_bridge *bridge = transport->worker;
+    if (!bridge || !bridge->connected || bridge->closing || bridge->notified || size > bridge->limit)
+        return false;
+    if (!bridge->results.head && queue_has_room(&bridge->queue, size))
+        return edge_ws_transport_send(transport, data, size);
+    /* Only defer on credit exhaustion: allocation failure alone would never
+     * produce a writable event. Do not retain full protobuf workspaces. */
+    return bridge->results.packets < 32U && size <= 64U * 1024U - bridge->results.bytes &&
+           queue_push(&bridge->results, data, size, 0U);
+}
+
+void edge_ws_transport_flush_results(edge_ws_transport *transport) {
+    edge_ws_bridge *bridge = transport->worker;
+    if (!bridge || !bridge->results.head) return;
+    edge_ws_queue *results = &bridge->results;
+    while (results->head && queue_has_room(&bridge->queue, results->head->size)) {
+        edge_ws_packet *packet = results->head;
+        results->head = packet->next;
+        if (!results->head) results->tail = NULL;
+        queue_release(results, packet->size);
+        queue_append(&bridge->queue, packet);
+    }
+    if (!bridge->polling)
+        bridge_update_io(bridge);
+}
+
 size_t edge_ws_transport_queued_bytes(const edge_ws_transport *transport) {
-    return transport->worker ? transport->worker->queue.bytes : 0;
+    const edge_ws_bridge *bridge = transport->worker;
+    return bridge ? bridge->queue.bytes + bridge->results.bytes : 0;
 }
 
 int edge_ws_transport_socket_fd(const edge_ws_transport *transport) {
@@ -728,6 +760,7 @@ void edge_ws_transport_destroy(edge_ws_transport *transport) {
     close(bridge->fd);
     bridge->fd = -1;
     queue_clear(&bridge->queue);
+    queue_clear(&bridge->results);
     bridge->io.fd = -1;
     if (!edge_process_reap_nonblock(&bridge->pid)) {
         (void)kill(bridge->pid, SIGKILL);

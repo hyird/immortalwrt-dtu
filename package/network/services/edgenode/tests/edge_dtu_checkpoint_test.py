@@ -42,6 +42,10 @@ with tempfile.TemporaryDirectory(prefix='edgenode-dtu-') as directory:
     active.mkdir()
     (active / 'begin.pb').write_bytes(b'broken replacement')
     run('read', 4)
+    active.rename(previous)
+    active.write_bytes(b'not a directory')
+    run('ack', 4)
+    assert active.is_dir() and not previous.exists()
 
     # Fail at the final publication, after all checkpoint bytes can be written.
     checkpoint.mkdir(parents=True)
@@ -49,6 +53,20 @@ with tempfile.TemporaryDirectory(prefix='edgenode-dtu-') as directory:
     run('read', 4)
     run('retry_publish', 6)
     run('read', 6)
+    # A non-directory root cannot be probed for checkpoint.pending. Do not
+    # remove it on transient flash failure or follow a link into another tree.
+    shutil.rmtree(active)
+    active.write_bytes(b'bad root')
+    run('emfile', 0)
+    assert active.read_bytes() == b'bad root'
+    run('ack', 6)
+    assert not active.exists()
+    unrelated = root / 'other'
+    unrelated.mkdir()
+    (unrelated / 'data').write_bytes(b'keep')
+    active.symlink_to(unrelated, target_is_directory=True)
+    run('ack', 6)
+    assert (unrelated / 'data').read_bytes() == b'keep' and not active.is_symlink()
     shutil.rmtree(root / 'spool')
     run('read', 6)
 
@@ -112,4 +130,23 @@ with tempfile.TemporaryDirectory(prefix='edgenode-dtu-') as directory:
     run('write', 15)
     shutil.rmtree(root / 'spool')
     run('ack', 15)
+
+    # The checkpoint was published, pending cleared, then cleanup of the
+    # predecessor stopped midway. A later flash failure must not lose active.
+    run('write', 16)
+    committed = (active / 'commit.pb').read_bytes()
+    for damaged in (False, True):
+        previous.mkdir()
+        (previous / 'begin.pb').write_bytes((active / 'begin.pb').read_bytes())
+        if damaged:
+            checkpoint.write_bytes(b'corrupt')
+        else:
+            checkpoint.unlink()
+        run('ack', 16)
+        assert not previous.exists() and (active / 'commit.pb').read_bytes() == committed
+    # An explicit pending marker still wins over an unusable predecessor.
+    run('interrupt', 17, 74)
+    (previous / 'commit.pb').unlink()
+    run('rolled_back', 0)
+    assert not active.exists()
 print('PASS config validation, cross-media recovery, transient failures, rollback and replay')

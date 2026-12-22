@@ -27,7 +27,7 @@ static void send_config_result(edge_session *session, uint64_t revision, bool ap
         edge_copy_text(out->payload.config_rejected.message,
                   sizeof(out->payload.config_rejected.message), message);
     }
-    edge_ws_send_envelope(session, out);
+    edge_ws_send_result(session, out);
     char detail[257];
     snprintf(detail, sizeof(detail),
              "platform=%s revision=%" PRIu64 " state=%s endpoints=%u devices=%u message=%s",
@@ -72,13 +72,26 @@ void edge_ws_handle_config(edge_session *session,
         return;
     }
     if (edge_app_commit_pending(session)) {
-        const uint64_t revision = envelope->which_payload == iot_edge_v1_Envelope_config_begin_tag
-            ? envelope->payload.config_begin.revision
-            : envelope->which_payload == iot_edge_v1_Envelope_config_item_tag
-                ? envelope->payload.config_item.revision : envelope->payload.config_commit.revision;
-        if (revision != session->platform.spool.staging_config.revision)
+        const edge_memory_config_set *staging = &session->platform.spool.staging_config;
+        switch (edge_protocol_config_replay(envelope, staging->revision, staging->digest)) {
+        case EDGE_CONFIG_REPLAY_IGNORE:
+            return;
+        case EDGE_CONFIG_REPLAY_CONFLICT:
+            send_config_result(session, staging->revision, false, "config_replay_conflict",
+                               "same revision has a different digest");
+            return;
+        case EDGE_CONFIG_NOT_REPLAY: {
+            const uint64_t revision = envelope->which_payload == iot_edge_v1_Envelope_config_begin_tag
+                ? envelope->payload.config_begin.revision
+                : envelope->which_payload == iot_edge_v1_Envelope_config_item_tag
+                    ? envelope->payload.config_item.revision : envelope->payload.config_commit.revision;
             send_config_result(session, revision, false, "io_outbox_busy", "configuration change in progress");
-        return;
+            return;
+        }
+        case EDGE_CONFIG_REPLAY_ACK:
+            /* A matching ConfigCommit subscribes to the pending outcome below. */
+            break;
+        }
     }
     if (envelope->which_payload == iot_edge_v1_Envelope_config_begin_tag) {
         iot_edge_v1_ConfigBegin *begin = &envelope->payload.config_begin;

@@ -37,7 +37,7 @@ struct edge_ws_bridge {
     int fd;
     int socket_fd;
     size_t limit;
-    edge_ws_queue queue;
+    edge_ws_queue queue, results;
     ev_tstamp last_progress;
     edge_ws_ipc rx;
     bool connected;

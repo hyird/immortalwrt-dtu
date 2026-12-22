@@ -171,7 +171,8 @@ static bool persist(void *context, void *output) {
     const edge_config_commit *commit = app->commits;
     edge_apply_result *result = output;
     edge_map_change change;
-    if (!edge_gateway_publish(app->plan->map, &change)) {
+    const edge_spool *owner = commit->session ? &commit->session->platform.spool : NULL;
+    if (!edge_gateway_publish(app->plan->map, &change, owner)) {
         *result = EDGE_APPLY_GATEWAY;
         return true;
     }
@@ -191,8 +192,14 @@ static bool recover(void *context, void *output) {
     if (edge_modbus_gateway_dirty(app->plan->map)) {
         if (committed)
             edge_gateway_finish(EDGE_MAP_REPLACED, true);
-        else if (!edge_gateway_recover())
+        else if (session) {
+            /* Recovery moved any uncommitted promotion back to staging.
+             * A writer killed before publication may not own the backup. */
+            if (!edge_gateway_resolve_checkpoint(session->platform.spool.directory, false))
+                return false;
+        } else if (!edge_gateway_recover()) {
             return false;
+        }
     }
     *(edge_apply_result *)output = committed ? EDGE_APPLY_OK : EDGE_APPLY_CONFIG;
     return true;
@@ -220,11 +227,15 @@ bool edge_app_acquisition_busy(const edge_app *app) {
     return app->commit_count != 0;
 }
 
-bool edge_app_commit_pending(const edge_session *session) {
+static edge_config_commit *pending_commit(const edge_session *session) {
     for (size_t i = 0; i < session->app->commit_count; ++i)
         if (session->app->commits[i].session == session)
-            return true;
-    return false;
+            return &session->app->commits[i];
+    return NULL;
+}
+
+bool edge_app_commit_pending(const edge_session *session) {
+    return pending_commit(session) != NULL;
 }
 
 static void complete(edge_app *app, edge_apply_result result, const char *error) {
@@ -249,7 +260,8 @@ static void complete(edge_app *app, edge_apply_result result, const char *error)
     }
     edge_session *session = commit.session;
     edge_app_status_changed(app);
-    if (session->identity.enrolled && session->identity.epoch == commit.epoch)
+    if (session->identity.enrolled && session->identity.epoch == commit.epoch &&
+        session->connection_generation == commit.connection_generation)
         edge_ws_config_complete(session, commit.revision, result, error);
     else if (result == EDGE_APPLY_OK)
         edge_ws_config_applied(session);
@@ -360,7 +372,14 @@ void edge_app_acquisition_start(edge_app *app) {
 edge_apply_result edge_app_apply(edge_app *app, edge_session *replacement,
                                  uint64_t revision, const uint8_t digest[32],
                                  char *error, size_t error_size) {
-    if (app->stopping || edge_gateway_busy(app) || edge_app_commit_pending(replacement)) {
+    edge_config_commit *commit = pending_commit(replacement);
+    if (commit && commit->revision == revision && !memcmp(commit->digest, digest, 32U)) {
+        /* Only the receipt moves to the new connection. Never restart a writer. */
+        commit->epoch = replacement->identity.epoch;
+        commit->connection_generation = replacement->connection_generation;
+        return EDGE_APPLY_PENDING;
+    }
+    if (app->stopping || edge_gateway_busy(app) || commit) {
         edge_set_error(error, error_size, "configuration change in progress");
         return EDGE_APPLY_IO_BUSY;
     }
@@ -368,9 +387,10 @@ edge_apply_result edge_app_apply(edge_app *app, edge_session *replacement,
         edge_set_error(error, error_size, "configuration digest or item count failed");
         return EDGE_APPLY_CONFIG;
     }
-    edge_config_commit *commit = &app->commits[app->commit_count++];
+    commit = &app->commits[app->commit_count++];
     commit->session = replacement;
     commit->epoch = replacement->identity.epoch;
+    commit->connection_generation = replacement->connection_generation;
     commit->revision = revision;
     memcpy(commit->digest, digest, sizeof(commit->digest));
     if (app->commit_count == 1)

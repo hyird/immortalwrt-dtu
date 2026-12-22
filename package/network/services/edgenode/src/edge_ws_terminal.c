@@ -6,6 +6,7 @@
 
 #define EDGE_TERMINAL_OPEN_TIMEOUT_SEC 5.0
 #define EDGE_TERMINAL_EXIT_TIMEOUT_MS 1000U
+#define EDGE_TERMINAL_WRITE_TIMEOUT_MS 15000U
 #define EDGE_TERMINAL_ACK_TIMEOUT_MS 15000U
 
 /* Closed PTYs outlive their sessions across reload. The deadline watcher
@@ -37,6 +38,7 @@ void edge_ws_reset_terminal_flow(edge_session *session) {
         edge_terminal_close(term->id);
     reap_closed(edge_ws_loop(session));
     term->input_deadline_ms = 0;
+    term->write_deadline_ms = 0;
     term->exit_deadline_ms = 0;
     term->opening = false;
     term->open = false;
@@ -113,8 +115,15 @@ static void terminal_sync_watchers(edge_session *session) {
     edge_ws_terminal_state *term = &session->terminal;
     const int fd = edge_terminal_fd(term->id);
     int events = term->output_size ? 0 : EV_READ;
-    if (edge_terminal_has_pending_input(term->id))
+    if (edge_terminal_has_pending_input(term->id)) {
         events |= EV_WRITE;
+        /* Partial writes and transport wakeups must not extend this frame's
+         * deadline. The ACK has its own budget once all bytes are written. */
+        if (!term->write_deadline_ms)
+            term->write_deadline_ms = edge_monotonic_ms() + EDGE_TERMINAL_WRITE_TIMEOUT_MS;
+    } else {
+        term->write_deadline_ms = 0;
+    }
     if (fd < 0 || events == 0 || term->exit_deadline_ms) {
         ev_io_stop(edge_ws_loop(session), &term->io);
     } else if (!ev_is_active(&term->io) ||
@@ -134,6 +143,8 @@ static void terminal_sync_watchers(edge_session *session) {
     uint64_t deadline = term->output_size ? term->output_deadline_ms : term->exit_deadline_ms;
     if (term->input_ack_sequence && (!deadline || term->input_deadline_ms < deadline))
         deadline = term->input_deadline_ms;
+    if (term->write_deadline_ms && (!deadline || term->write_deadline_ms < deadline))
+        deadline = term->write_deadline_ms;
     if (deadline) {
         const uint64_t now = edge_monotonic_ms();
         edge_timer_once(edge_ws_loop(session), &term->timer,
@@ -165,6 +176,15 @@ static void terminal_transport_writable(edge_session *session) {
 static void edge_ws_fail_terminal(edge_session *session, const char *reason) {
     edge_ws_reset_terminal_flow(session);
     send_terminal_close(session, session->terminal.id, -1, reason);
+}
+
+/* EV_WRITE and the deadline can be ready in the same loop iteration. */
+static bool terminal_write_timed_out(edge_session *session) {
+    const uint64_t deadline = session->terminal.write_deadline_ms;
+    if (!deadline || edge_monotonic_ms() < deadline)
+        return false;
+    edge_ws_fail_terminal(session, "terminal input write timed out");
+    return true;
 }
 
 void edge_ws_handle_terminal_open(edge_session *session,
@@ -297,6 +317,8 @@ static void edge_ws_terminal_io(struct ev_loop *loop, struct ev_io *watcher,
     if (!term->open)
         return;
     if ((events & EV_WRITE) != 0) {
+        if (terminal_write_timed_out(session))
+            return;
         uint64_t input_acked_sequence = 0U;
         const edge_terminal_input_result input_result =
             edge_terminal_flush(term->id, &input_acked_sequence);
@@ -346,7 +368,7 @@ static void edge_ws_terminal_timer(struct ev_loop *loop, struct ev_timer *timer,
         edge_ws_fail_terminal(session, "terminal startup timed out");
         return;
     }
-    if (!term->open)
+    if (!term->open || terminal_write_timed_out(session))
         return;
     if (term->exit_deadline_ms && edge_monotonic_ms() >= term->exit_deadline_ms) {
         edge_ws_fail_terminal(session, "terminal exit timed out");

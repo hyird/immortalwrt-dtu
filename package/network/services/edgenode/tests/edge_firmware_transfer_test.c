@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -21,9 +22,13 @@
 #include "edge_sha256.h"
 
 static unsigned *available;
+static bool charge_partial;
 int __wrap_statvfs(const char *path, struct statvfs *fs) {
     assert(!strcmp(path, EDGE_FIRMWARE_DIRECTORY));
     *fs = (struct statvfs){.f_blocks = 100U, .f_bavail = *available, .f_frsize = 4096U};
+    struct stat image;
+    if (charge_partial && stat(FIRMWARE_IMAGE, &image) == 0 && image.st_size > 0)
+        --fs->f_bavail;
     return 0;
 }
 
@@ -69,7 +74,7 @@ static edge_firmware_chunk_result send_chunk(const uint8_t platform[16],
            EDGE_FIRMWARE_CHUNK_WRITING);
     const int fd = edge_firmware_writer_fd(platform);
     assert(fd >= 0 && edge_process_wait_readable(fd, fixture_now_ms + 2000U) == 1);
-    return edge_firmware_writer_ready(platform, fd);
+    return edge_firmware_writer_ready(platform, fd, NULL);
 }
 
 static void failed_status(const uint8_t platform[16], uint64_t bytes) {
@@ -103,11 +108,30 @@ int main(void) {
     assert(strstr(error, "space") && !edge_firmware_active());
     assert(access(FIRMWARE_IMAGE, F_OK) != 0 && !edge_firmware_has_status(platform_a));
 
+    /* A real downloader exits without cleanup. Exactly one image fits:
+     * 15 reserve + 4 metadata + 11 image blocks. The old file costs one. */
+    iot_edge_v1_FirmwareChunk initial = chunk(1U, 0U);
+    *available = 30U;
+    charge_partial = true;
+    const pid_t downloader = fork();
+    assert(downloader >= 0);
+    if (!downloader) {
+        assert(edge_firmware_start(platform_a, &large, error, sizeof(error)));
+        assert(send_chunk(platform_a, &initial) == EDGE_FIRMWARE_CHUNK_NEXT);
+        _exit(0);
+    }
+    int exit_status;
+    assert(waitpid(downloader, &exit_status, 0) == downloader);
+    assert(WIFEXITED(exit_status) && WEXITSTATUS(exit_status) == 0);
+    struct stat image;
+    assert(stat(FIRMWARE_IMAGE, &image) == 0 && image.st_size == 4);
+    assert(edge_firmware_start(platform_a, &large, error, sizeof(error)));
+    assert(stat(FIRMWARE_IMAGE, &image) == 0 && image.st_size == 0);
+    charge_partial = false;
+
     /* Another writer consumes the spare space after admission. No partial
      * image or lock survives and no unrelated outbox data is sacrificed. */
     *available = 100U;
-    assert(edge_firmware_start(platform_a, &large, error, sizeof(error)));
-    iot_edge_v1_FirmwareChunk initial = chunk(1U, 0U);
     assert(send_chunk(platform_a, &initial) == EDGE_FIRMWARE_CHUNK_NEXT);
     *available = 20U;
     initial.offset = 4U;

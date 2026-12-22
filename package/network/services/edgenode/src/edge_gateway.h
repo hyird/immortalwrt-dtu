@@ -52,10 +52,15 @@ typedef enum {
     EDGE_MAP_REPLACED,
 } edge_map_change;
 
-bool edge_gateway_publish(edge_modbus_gateway *map, edge_map_change *change);
+bool edge_gateway_publish(edge_modbus_gateway *map, edge_map_change *change, const edge_spool *owner);
 void edge_gateway_finish(edge_map_change change, bool committed);
 /* Worker-only recovery for an interrupted dirty-map publication. */
 bool edge_gateway_recover(void);
+/* A matching staging owner always rolls back. Set rollback_active only
+ * when startup has decided to reject the promoted snapshot as well. */
+bool edge_gateway_resolve_checkpoint(const char *directory, bool rollback_active);
+/* At startup discard unclaimed backups only after resolving every platform. */
+void edge_gateway_discard_backup(void);
 void edge_gateway_activate(edge_gateway *gateway, edge_modbus_gateway *map);
 void edge_gateway_close(edge_gateway *gateway);
 bool edge_gateway_busy(const edge_app *app);

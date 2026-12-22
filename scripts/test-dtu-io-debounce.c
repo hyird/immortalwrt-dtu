@@ -24,7 +24,7 @@ int main(void)
 	assert(input.stable);
 	input_sample(&input, false, false, 60, 1200);
 	assert(!input.stable);
-	/* A read failure or interpretation change invalidates the previous sample. */
+	/* An interpretation change invalidates the previous sample. */
 	input.valid = false;
 	input_sample(&input, false, true, 1000, 1220);
 	assert(!input.raw && input.stable);

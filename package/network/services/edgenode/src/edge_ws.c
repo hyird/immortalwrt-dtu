@@ -70,8 +70,7 @@ iot_edge_v1_Envelope *edge_ws_begin_reply(edge_session *session, pb_size_t tag,
     return reply;
 }
 
-bool edge_ws_send_envelope(edge_session *session,
-                           iot_edge_v1_Envelope *envelope) {
+static size_t encode_envelope(edge_session *session, const iot_edge_v1_Envelope *envelope) {
     edge_ws_buffers *buffers = edge_ws_workspace(session);
     size_t wire_size = 0U;
     const char *error = NULL;
@@ -82,9 +81,24 @@ bool edge_ws_send_envelope(edge_session *session,
         edge_log_local_fault(session->platform.config->id, NULL, 0U,
                              EDGE_LOCAL_FAULT_NETWORK,
                              session->websocket_open ? 12U : 11U);
-        return false;
+        return 0;
     }
-    return edge_ws_send_wire(session, buffers->wire, wire_size, envelope->which_payload);
+    return wire_size;
+}
+
+bool edge_ws_send_envelope(edge_session *session,
+                           iot_edge_v1_Envelope *envelope) {
+    const size_t size = encode_envelope(session, envelope);
+    return size && edge_ws_send_wire(session, edge_ws_workspace(session)->wire, size,
+                                     envelope->which_payload);
+}
+
+void edge_ws_send_result(edge_session *session, const iot_edge_v1_Envelope *envelope) {
+    const size_t size = encode_envelope(session, envelope);
+    if (!size || !edge_ws_transport_send_result(&session->transport, edge_ws_workspace(session)->wire, size)) {
+        edge_syslog(LOG_ERR, "cannot retain configuration response for %s", session->platform.config->name);
+        edge_ws_transport_close(&session->transport, 1011, "configuration response unavailable");
+    }
 }
 
 bool edge_ws_send_wire(edge_session *session, const uint8_t *wire, size_t size, pb_size_t tag) {

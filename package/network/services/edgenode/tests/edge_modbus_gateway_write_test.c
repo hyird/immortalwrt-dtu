@@ -9,6 +9,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 /* Exercise the production local-command adapter and result consumer without
@@ -16,7 +17,11 @@
 #include "edge_app_internal.h"
 #include "edge_ws_handlers.h"
 #include "edge_acquisition_wire.h"
+#include "edge_modbus_gateway_map.h"
+#include "edge_sha256.h"
+#include "edge_spool_files.h"
 #include "edge_util.h"
+#include <pb_encode.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -318,26 +323,7 @@ static unsigned pending_count(const fixture *test) {
     return test->app->gateway.pending.active ? 1U : 0U;
 }
 
-static void setup(fixture *test, bool short_period, point_set points, bool derived, bool raw,
-                   double word_scale) {
-    memset(test, 0, sizeof(*test));
-    test->points = points;
-    const bool external_io = points == ONE_OUTPUT || points == TWO_OUTPUTS;
-    test->derived = derived;
-    test->raw = raw;
-    test->plc_fd = -1;
-    test->platform[0] = 3U;
-    test->loop = EV_DEFAULT;
-    assert(test->loop != NULL);
-    test->app = calloc(1U, sizeof(*test->app));
-    assert(test->app != NULL);
-    test->app->loop = test->loop;
-    strcpy(test->directory, "gateway-write-XXXXXX");
-    assert(mkdtemp(test->directory) != NULL);
-    snprintf(test->map_path, sizeof(test->map_path), "%s/map", test->directory);
-    test->plc_listener = listener(&test->plc_port);
-    const int reserve = listener(&test->gateway_port);
-    close(reserve);
+static void configure_plc(fixture *test, bool short_period, double word_scale) {
     iot_edge_v1_EndpointConfig *endpoint = &test->items[0].item.endpoint;
     test->items[0].kind = iot_edge_v1_ConfigItemKind_CONFIG_ITEM_ENDPOINT;
     test->items[0].which_item = iot_edge_v1_ConfigItem_endpoint_tag;
@@ -381,6 +367,29 @@ static void setup(fixture *test, bool short_period, point_set points, bool deriv
         }
         point->writable = i != 0U;
     }
+}
+
+static void setup(fixture *test, bool short_period, point_set points, bool derived, bool raw,
+                   double word_scale) {
+    memset(test, 0, sizeof(*test));
+    test->points = points;
+    const bool external_io = points == ONE_OUTPUT || points == TWO_OUTPUTS;
+    test->derived = derived;
+    test->raw = raw;
+    test->plc_fd = -1;
+    test->platform[0] = 3U;
+    test->loop = EV_DEFAULT;
+    assert(test->loop != NULL);
+    test->app = calloc(1U, sizeof(*test->app));
+    assert(test->app != NULL);
+    test->app->loop = test->loop;
+    strcpy(test->directory, "gateway-write-XXXXXX");
+    assert(mkdtemp(test->directory) != NULL);
+    snprintf(test->map_path, sizeof(test->map_path), "%s/map", test->directory);
+    test->plc_listener = listener(&test->plc_port);
+    const int reserve = listener(&test->gateway_port);
+    close(reserve);
+    configure_plc(test, short_period, word_scale);
     if (external_io) {
         test->items[6].kind = iot_edge_v1_ConfigItemKind_CONFIG_ITEM_EXTERNAL_IO;
         test->items[6].which_item = iot_edge_v1_ConfigItem_external_io_tag;
@@ -986,13 +995,12 @@ iot_edge_v1_Envelope *edge_ws_begin_message(edge_session *session, pb_size_t tag
     return output;
 }
 
-bool edge_ws_send_envelope(edge_session *session, iot_edge_v1_Envelope *output) {
+void edge_ws_send_result(edge_session *session, const iot_edge_v1_Envelope *output) {
     edge_ws_buffers *workspace = edge_ws_workspace(session);
     size_t size;
     assert(output->which_payload == iot_edge_v1_Envelope_modbus_gateway_result_tag);
     assert(edge_protocol_encode(output, workspace->wire, sizeof(workspace->wire), &size, NULL));
     ++replies;
-    return true;
 }
 
 static void disable_paused(struct ev_loop *loop, ev_signal *signal, int events) {
@@ -1410,8 +1418,143 @@ static void verify_same_interface_event_preserves_recovery(void) {
     teardown(&test);
 }
 
+enum crash_point { NO_CRASH, MAP_RENAMED, ACTIVE_PROMOTED, CHECKPOINT_PUBLISHED };
+static enum crash_point crash;
+
+int __real_rename(const char *from, const char *to);
+int __wrap_rename(const char *from, const char *to) {
+    const int result = __real_rename(from, to);
+    if (!result && ((crash == MAP_RENAMED && !strcmp(to, EDGE_GATEWAY_MAP_PATH)) ||
+                    (crash == ACTIVE_PROMOTED && strstr(from, "/staging") && strstr(to, "/active")) ||
+                    (crash == CHECKPOINT_PUBLISHED && !strncmp(to, EDGE_DTU_CONFIG_ROOT "/",
+                                                               sizeof(EDGE_DTU_CONFIG_ROOT)))))
+        _exit(74);
+    return result;
+}
+
+static edge_modbus_gateway *prepare_snapshot_map(fixture *test) {
+    const edge_acquisition_source source = {.platform_id = test->platform, .config = &test->config};
+    edge_modbus_gateway *map = edge_modbus_gateway_prepare(EDGE_GATEWAY_MAP_PATH, &source, 1);
+    assert(map);
+    return map;
+}
+
+static void publish_snapshot(fixture *test, uint64_t revision, bool dirty, enum crash_point when) {
+    const pid_t writer = fork();
+    assert(writer >= 0);
+    if (!writer) {
+        edge_spool spool;
+        assert(edge_spool_open(&spool, test->platform, 4096));
+        uint8_t wire[EDGENODE_MAX_WS_MESSAGE], hashes[sizeof(test->items) / sizeof(test->items[0]) * 32U];
+        const uint32_t count = (uint32_t)test->config.item_count;
+        for (uint32_t i = 0; i < count; ++i) {
+            iot_edge_v1_ConfigItem *item = &test->items[i];
+            item->index = i;
+            item->revision = revision;
+            pb_ostream_t output = pb_ostream_from_buffer(wire, sizeof(wire));
+            assert(pb_encode(&output, iot_edge_v1_ConfigItem_fields, item));
+            assert(!edge_sha256(wire, output.bytes_written, item->sha256.bytes, 0));
+            item->sha256.size = 32;
+            memcpy(hashes + i * 32U, item->sha256.bytes, 32);
+        }
+        uint8_t digest[32];
+        assert(!edge_sha256(hashes, count * 32U, digest, 0));
+        assert(edge_spool_config_begin(&spool, revision, count, digest));
+        for (uint32_t i = 0; i < count; ++i)
+            assert(edge_spool_config_put(&spool, &test->items[i], wire, sizeof(wire)));
+
+        edge_modbus_gateway *map = prepare_snapshot_map(test);
+        assert(edge_modbus_gateway_dirty(map) == dirty);
+        edge_map_change change;
+        crash = when;
+        assert(edge_gateway_publish(map, &change, &spool));
+        assert(edge_spool_config_persist(&spool, revision, digest));
+        edge_gateway_finish(change, true);
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(writer, &status, 0) == writer && WIFEXITED(status));
+    assert(WEXITSTATUS(status) == (when == NO_CRASH ? 0 : 74));
+}
+
+static void restart_snapshot(fixture *test, uint64_t revision) {
+    edge_checkpoint *checkpoint = malloc(sizeof(*checkpoint));
+    assert(checkpoint);
+    assert(edge_spool_read_checkpoint(test->platform, checkpoint, edge_gateway_resolve_checkpoint));
+    edge_gateway_discard_backup();
+    edge_spool spool;
+    assert(edge_spool_open(&spool, test->platform, 4096));
+    assert(edge_spool_restore_checkpoint(&spool, checkpoint));
+    assert(spool.active_config.revision == revision);
+    edge_spool_free(&spool);
+    free(checkpoint);
+    assert(access("map.previous", F_OK) && errno == ENOENT);
+}
+
+static void verify_checkpoint_map_owner(void) {
+    fixture test = {.platform = {3}, .plc_port = 502};
+    const int original = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    strcpy(test.directory, "gateway-restart-XXXXXX");
+    assert(original >= 0 && mkdtemp(test.directory) && !chdir(test.directory));
+    configure_plc(&test, false, 1.0);
+    test.items[6] = test.items[2]; /* Add "readonly" in the second publication. */
+    test.items[2] = (iot_edge_v1_ConfigItem){
+        .kind = iot_edge_v1_ConfigItemKind_CONFIG_ITEM_DTU,
+        .which_item = iot_edge_v1_ConfigItem_dtu_tag,
+    };
+    id(&test.items[2].item.dtu.channel_id, 4);
+    test.items[2].item.dtu.north_port = 9000;
+    test.config = (edge_runtime_config){.items = test.items, .item_count = 6,
+                                        .endpoint_count = 1, .device_count = 1};
+    publish_snapshot(&test, 1, true, NO_CRASH);
+    test.config.item_count = 7;
+    publish_snapshot(&test, 2, true, CHECKPOINT_PUBLISHED);
+    /* Retain the exact pair to also exercise a failed cleanup, not just
+     * a startup that can unlink the committed transaction's backup. */
+    assert(!link("map.previous", "old-map"));
+    assert(!link(EDGE_SPOOL_ROOT "/gateway.pending", "old-owner"));
+    restart_snapshot(&test, 2);
+    edge_modbus_gateway *map = prepare_snapshot_map(&test);
+    const uint8_t *device = test.items[1].item.device.device_id.bytes;
+    iot_edge_v1_ModbusGatewayPoint reserved = {0};
+    assert(!edge_modbus_gateway_dirty(map));
+    assert(edge_modbus_gateway_describe(map, test.platform, device, "readonly", &reserved, 1));
+    edge_modbus_gateway_free(map);
+
+    test.config.item_count = 6; /* Removal retains the persistent sorting token. */
+    publish_snapshot(&test, 3, false, NO_CRASH);
+    ++test.items[2].item.dtu.north_port;
+    assert(!rename("old-map", "map.previous"));
+    assert(!rename("old-owner", EDGE_SPOOL_ROOT "/gateway.pending"));
+    publish_snapshot(&test, 4, false, ACTIVE_PROMOTED);
+    restart_snapshot(&test, 3);
+    test.config.item_count = 7;
+    map = prepare_snapshot_map(&test);
+    iot_edge_v1_ModbusGatewayPoint restored = {0};
+    assert(!edge_modbus_gateway_dirty(map));
+    assert(edge_modbus_gateway_describe(map, test.platform, device, "readonly", &restored, 1));
+    assert(restored.address == reserved.address);
+    edge_modbus_gateway_free(map);
+
+    /* A real uncommitted addition must still be undone on either side of
+     * the staging rename, not simply left in the map to mask lost tokens. */
+    strcpy(test.items[6].item.modbus_register.element_id, "uncommitted");
+    for (enum crash_point when = MAP_RENAMED; when <= ACTIVE_PROMOTED; ++when) {
+        publish_snapshot(&test, 4, true, when);
+        restart_snapshot(&test, 3);
+        map = edge_modbus_gateway_load(EDGE_GATEWAY_MAP_PATH);
+        assert(map && edge_gateway_find(map, test.platform, device, "uncommitted") == map->count);
+        assert(edge_gateway_find(map, test.platform, device, "readonly") < map->count);
+        edge_modbus_gateway_free(map);
+    }
+    assert(!fchdir(original));
+    close(original);
+    assert(spool_remove_tree(test.directory));
+}
+
 int main(void) {
     main_pid = getpid();
+    verify_checkpoint_map_owner();
     saves = mmap(NULL, sizeof(*saves), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     assert(saves != MAP_FAILED);
     verify_settings_rollback();

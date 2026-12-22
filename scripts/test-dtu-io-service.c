@@ -71,6 +71,7 @@ static int board_ioctl(int fd, unsigned long op, ...)
 {
 	if (op == TIOCEXCL || op == TIOCNXCL)
 		return ioctl(fd, op);
+	int result = 0;
 	va_list args;
 	va_start(args, op);
 	if (op == GPIO_GET_CHIPINFO_IOCTL) {
@@ -100,17 +101,27 @@ static int board_ioctl(int fd, unsigned long op, ...)
 		struct gpio_v2_line_values *values = va_arg(args, struct gpio_v2_line_values *);
 		if (op == GPIO_V2_LINE_SET_VALUES_IOCTL) {
 			assert(fd == do_fd);
-			output_levels = (output_levels & ~values->mask) | (values->bits & values->mask);
-			if (!output_levels)
-				event('Z');
+			event('W');
+			if (!unlink("fail-write")) {
+				result = -1;
+			} else if (unlink("ignore-write")) {
+				output_levels = (output_levels & ~values->mask) | (values->bits & values->mask);
+				if (!output_levels)
+					event('Z');
+			}
 		} else {
 			assert(op == GPIO_V2_LINE_GET_VALUES_IOCTL);
 			values->bits = (fd == do_fd ? output_levels : input_levels) & values->mask;
 			event(fd == do_fd ? 'D' : 'I');
+			if (!unlink(fd == do_fd ? "fail-do-read" : "fail-di-read") ||
+			    (fd == do_fd && !access("hold-do-read", F_OK)))
+				result = -1;
 		}
 	}
 	va_end(args);
-	return 0;
+	if (result)
+		errno = EIO;
+	return result;
 }
 
 static ssize_t board_read(int fd, void *buffer, size_t size)
@@ -121,15 +132,33 @@ static ssize_t board_read(int fd, void *buffer, size_t size)
 			event('A');
 		return n;
 	}
+	static uint32_t seqno;
+	static bool overflow;
+	struct gpio_v2_line_event *edge = buffer;
+	assert(size >= 2 * sizeof(*edge));
 	unsigned char level;
 	ssize_t n = read(fd, &level, 1);
+	if (n < 0 && errno == EAGAIN && overflow) {
+		/* At DI0's settle deadline, two DI0 transitions have been
+		 * evicted. Only DI2 edges survive; neither level has changed. */
+		overflow = false;
+		seqno += 2;
+		edge[0] = (struct gpio_v2_line_event){.seqno = ++seqno, .offset = inputs[2].offset,
+			.id = GPIO_V2_LINE_EVENT_RISING_EDGE};
+		edge[1] = (struct gpio_v2_line_event){.seqno = ++seqno, .offset = inputs[2].offset,
+			.id = GPIO_V2_LINE_EVENT_FALLING_EDGE};
+		return 2 * sizeof(*edge);
+	}
 	if (n != 1)
 		return n;
-	struct gpio_v2_line_event *edge = buffer;
-	assert(size >= sizeof(*edge));
-	*edge = (struct gpio_v2_line_event){.offset = inputs[0].offset,
+	overflow = level == 'G';
+	unsigned int index = level == 'F' ? 1 : 0;
+	*edge = (struct gpio_v2_line_event){.seqno = ++seqno, .offset = inputs[index].offset,
 		.id = level ? GPIO_V2_LINE_EVENT_RISING_EDGE : GPIO_V2_LINE_EVENT_FALLING_EDGE};
-	input_levels = level;
+	if (level)
+		input_levels |= UINT64_C(1) << index;
+	else
+		input_levels &= ~(UINT64_C(1) << index);
 	return sizeof(*edge);
 }
 

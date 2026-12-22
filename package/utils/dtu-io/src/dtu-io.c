@@ -35,6 +35,8 @@
 #define CONFIG_TIMEOUT_MS 1500
 #define TRANSPORT_TIMEOUT_MS 3000
 #define RESTART_MS 500
+#define GPIO_RETRY_MS 100
+#define GPIO_RETRIES 3
 #define AI_SAMPLE_MS 1000
 #define AI_TIMEOUT_MS 1000
 #define AI_FRESH_MS 5000
@@ -74,7 +76,9 @@ struct configuration {
 static struct configuration config;
 static struct input_state state[INPUTS];
 static struct blob_buf reply;
-static struct uloop_timeout debounce_timer;
+static struct uloop_timeout debounce_timer, output_retry;
+static unsigned int di_retries, do_retries;
+static uint32_t di_seqno;
 static struct uloop_fd di_port = {.fd = -1};
 static struct uloop_timeout ai_timer, ai_deadline;
 static struct uloop_fd ai_port = {.fd = -1};
@@ -477,14 +481,25 @@ out:
 		close(chip);
 }
 
+/* Only retry reads on already claimed lines. After a bounded burst, leave
+ * persistent faults to the next status request or hardware event. */
+static void retry_gpio(struct uloop_timeout *timer, unsigned int *attempts)
+{
+	if (!timer->pending && *attempts < GPIO_RETRIES) {
+		uloop_timeout_set(timer, GPIO_RETRY_MS << *attempts);
+		(*attempts)++;
+	}
+}
+
 static void inputs_lost(void)
 {
-	uloop_timeout_cancel(&debounce_timer);
-	for (unsigned int i = 0; i < INPUTS; i++)
-		state[i].valid = false;
+	if (di_valid || di_port.fd < 0)
+		uloop_timeout_cancel(&debounce_timer);
 	if (di_valid)
 		queue_notification(true);
 	di_valid = false;
+	if (di_port.fd >= 0)
+		retry_gpio(&debounce_timer, &di_retries);
 }
 
 /* Consume a bounded batch of both-edge events and reconcile the entire
@@ -505,6 +520,15 @@ static void refresh_inputs(void)
 		inputs_lost();
 		return;
 	}
+	bool restart_quiet = !di_valid || (n < 0 && errno == EINTR);
+	/* The FIFO is shared. Missing records could include a bounce on
+	 * any line, even if all surviving edges belong to another input.
+	 * Account for consumed events even when the following GET fails. */
+	for (ssize_t j = 0; j < n / (ssize_t)sizeof(*edges); j++) {
+		if (edges[j].seqno != di_seqno + 1U)
+			restart_quiet = true;
+		di_seqno = edges[j].seqno;
+	}
 	if (ioctl(di_port.fd, GPIO_V2_LINE_GET_VALUES_IOCTL, &di) < 0) {
 		snprintf(di_error, sizeof(di_error), "Read DI: %s", strerror(errno));
 		inputs_lost();
@@ -513,13 +537,22 @@ static void refresh_inputs(void)
 	uint64_t now = monotonic_ms(), due = UINT64_MAX;
 	bool notify = !di_valid;
 	di_valid = true;
+	di_retries = 0;
 	di_error[0] = 0;
 	for (unsigned int i = 0; i < INPUTS; i++) {
 		struct input_state *item = &state[i];
 		bool stable = item->stable;
-		for (ssize_t j = 0; j < n / (ssize_t)sizeof(*edges); j++)
-			if (edges[j].offset == inputs[i].offset)
-				item->since = now;
+		/* Retain the last stable interpretation through a read fault,
+		 * but count no time without reliable observations as quiet. */
+		if (restart_quiet) {
+			item->since = now;
+		} else {
+			for (ssize_t j = 0; j < n / (ssize_t)sizeof(*edges); j++)
+				if (edges[j].offset == inputs[i].offset) {
+					item->since = now;
+					break;
+				}
+		}
 		input_sample(item, !!(di.bits & (UINT64_C(1) << i)),
 			     config.di[i].inverted, config.di[i].debounce_ms, now);
 		notify |= stable != item->stable;
@@ -548,23 +581,39 @@ static void settle(struct uloop_timeout *timer)
 	refresh_inputs();
 }
 
-/* Outputs are exclusively owned. Read the whole bank on acquisition and
- * after a masked write; never replay cached bits over unrelated channels. */
+static void outputs_lost(void)
+{
+	if (do_valid)
+		queue_notification(true);
+	do_valid = false;
+	retry_gpio(&output_retry, &do_retries);
+}
+
+/* Only the immediate readback validates a command. Recovery reports the
+ * actual bank, never replays the command or reapplies startup levels. */
 static bool read_outputs(uint64_t mask, uint64_t expected)
 {
 	struct gpio_v2_line_values values = {.mask = (1U << OUTPUTS) - 1};
-	bool valid = !ioctl(do_fd, GPIO_V2_LINE_GET_VALUES_IOCTL, &values) &&
-		(values.bits & mask) == expected;
-	if (valid != do_valid || (valid && do_bits != values.bits))
-		queue_notification(true);
-	do_valid = valid;
-	if (valid) {
-		do_bits = values.bits;
-		do_error[0] = 0;
-	} else {
+	if (ioctl(do_fd, GPIO_V2_LINE_GET_VALUES_IOCTL, &values) < 0 ||
+	    (values.bits & mask) != expected) {
 		snprintf(do_error, sizeof(do_error), "DO readback failed");
+		outputs_lost();
+		return false;
 	}
-	return valid;
+	uloop_timeout_cancel(&output_retry);
+	do_retries = 0;
+	if (!do_valid || do_bits != values.bits)
+		queue_notification(true);
+	do_valid = true;
+	do_bits = values.bits;
+	do_error[0] = 0;
+	return true;
+}
+
+static void recover_outputs(struct uloop_timeout *timer)
+{
+	(void)timer;
+	read_outputs(0, 0);
 }
 
 static void pin_metadata(const struct pin *pin, const struct channel_config *item,
@@ -657,10 +706,8 @@ static int set_output(unsigned int index, bool value)
 	values.mask = UINT64_C(1) << index;
 	values.bits = value ? values.mask : 0;
 	if (ioctl(do_fd, GPIO_V2_LINE_SET_VALUES_IOCTL, &values) < 0) {
-		if (do_valid)
-			queue_notification(true);
-		do_valid = false;
 		snprintf(do_error, sizeof(do_error), "Write DO: %s", strerror(errno));
+		outputs_lost();
 		return UBUS_STATUS_UNKNOWN_ERROR;
 	}
 	if (!read_outputs(values.mask, values.bits))
@@ -863,6 +910,12 @@ static void receive_command(struct uloop_fd *fd, unsigned int events)
 		}
 		break;
 	case STATUS:
+		if (!di_valid && di_port.fd >= 0 && !debounce_timer.pending)
+			refresh_inputs();
+		if (!do_valid && do_fd >= 0 && !output_retry.pending)
+			read_outputs(0, 0);
+		if (channel.fd < 0)
+			break;
 		build_status();
 		respond(cmd.slot, UBUS_STATUS_OK, reply.head);
 		break;
@@ -911,6 +964,7 @@ int main(int argc, char **argv)
 	lease.cb = renew_lease;
 	di_port.cb = input_edge;
 	debounce_timer.cb = settle;
+	output_retry.cb = recover_outputs;
 	ai_timer.cb = ai_query;
 	ai_deadline.cb = ai_timeout;
 	if (start_reader())
@@ -923,6 +977,7 @@ int main(int argc, char **argv)
 	if (config_fd >= 0)
 		close(config_fd);
 	uloop_timeout_cancel(&debounce_timer);
+	uloop_timeout_cancel(&output_retry);
 	uloop_timeout_cancel(&ai_timer);
 	uloop_timeout_cancel(&ai_deadline);
 	ai_close();

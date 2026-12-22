@@ -102,8 +102,9 @@ static bool read_checkpoints(void *context, void *output) {
     edge_checkpoint *checkpoints = output;
     for (size_t i = 0; i < app->config.platform_count; ++i)
         if (!edge_spool_read_checkpoint(app->config.platforms[i].id, &checkpoints[i],
-                                        edge_gateway_recover))
+                                        edge_gateway_resolve_checkpoint))
             return false;
+    edge_gateway_discard_backup();
     return true;
 }
 

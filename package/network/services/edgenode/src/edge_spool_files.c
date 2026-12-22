@@ -147,24 +147,24 @@ uint8_t *spool_read_file(const char *path, size_t maximum, size_t *size, bool *i
 }
 
 bool spool_remove_tree(const char *path) {
+    /* A damaged snapshot root is not necessarily a directory. Treat it
+     * exactly like a child, including never following a symbolic link. */
+    struct stat info;
+    if (lstat(path, &info))
+        return errno == ENOENT;
+    if (!S_ISDIR(info.st_mode))
+        return unlink(path) == 0;
     DIR *directory = opendir(path);
     if (directory == NULL)
-        return errno == ENOENT;
+        return false;
     bool ok = true;
     struct dirent *entry;
     while ((entry = readdir(directory)) != NULL) {
         if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
             continue;
         char child[256];
-        struct stat info;
-        if (!spool_path(child, sizeof(child), path, entry->d_name) || lstat(child, &info) != 0) {
+        if (!spool_path(child, sizeof(child), path, entry->d_name) || !spool_remove_tree(child))
             ok = false;
-            continue;
-        }
-        if (S_ISDIR(info.st_mode))
-            ok = spool_remove_tree(child) && ok;
-        else
-            ok = unlink(child) == 0 && ok;
     }
     closedir(directory);
     return rmdir(path) == 0 && ok;

@@ -31,10 +31,16 @@ static pid_t loop_pid;
 static unsigned *collected, delivered[2];
 static bool seen_up[2], seen_vpn[2];
 static int notify_fd;
-static bool rollback_ready, job_rejected;
+static bool rollback_ready, rollback_failed, ack_blocked, peer_blocked, job_rejected;
 static unsigned applied[2], confirmed[2], restored[2], rejected[2], probes[2];
 static uint8_t network_requester = 1;
-static const uint8_t change_id[16] = {42};
+static uint8_t change_id[16] = {42};
+enum report_phase { SAVED, ACCEPTED, RESTORED, RECOVERY_FAILED, REJECTED };
+static struct {
+    uint8_t id;
+    enum report_phase phase;
+} reports[2][64];
+static unsigned report_count[2];
 
 bool edge_ws_transport_send(edge_ws_transport *transport, const void *data, size_t size) {
     if (transport == &application->sessions[0].transport && blocked)
@@ -45,17 +51,32 @@ bool edge_ws_transport_send(edge_ws_transport *transport, const void *data, size
     const unsigned slot = incoming.platform_id.bytes[0] - 1U;
     assert(slot < 2U && transport == &application->sessions[slot].transport);
     if (incoming.which_payload == iot_edge_v1_Envelope_network_config_result_tag) {
+        if (slot == 1 && peer_blocked) {
+            edge_protocol_release(&incoming);
+            return false;
+        }
         const iot_edge_v1_NetworkConfigResult *result = &incoming.payload.network_config_result;
-        assert(result->request_id.size == 16 && !memcmp(result->request_id.bytes, change_id, 16));
+        assert(result->request_id.size == 16 && !memcmp(result->request_id.bytes, change_id, 15));
+        assert(incoming.session_epoch == application->sessions[slot].identity.epoch);
+        const unsigned index = report_count[slot]++;
+        assert(index < sizeof(reports[slot]) / sizeof(reports[slot][0]));
+        reports[slot][index].id = result->request_id.bytes[15];
         if (result->success && !strcmp(result->message, "network configuration confirmed")) {
             assert(confirmed[slot] < applied[slot]);
             ++confirmed[slot];
+            reports[slot][index].phase = ACCEPTED;
         } else if (result->success) {
             ++applied[slot];
-        } else if (result->rolled_back)
+            reports[slot][index].phase = SAVED;
+        } else if (result->rolled_back) {
             ++restored[slot];
-        else
+            reports[slot][index].phase = RESTORED;
+        } else if (!strcmp(result->message, "network rollback failed; backup retained for recovery")) {
+            reports[slot][index].phase = RECOVERY_FAILED;
+        } else {
             ++rejected[slot];
+            reports[slot][index].phase = REJECTED;
+        }
         edge_protocol_release(&incoming);
         return true;
     }
@@ -114,6 +135,7 @@ bool edge_network_start(const iot_edge_v1_NetworkConfigRequest *request,
                         int fd, char *error, size_t error_size) {
     (void)protected_name; (void)error; (void)error_size;
     assert(owner[0] == network_requester && !memcmp(request->request_id.bytes, change_id, 16));
+    assert(!rollback_ready);
     notify_fd = dup(fd);
     assert(notify_fd >= 0);
     return true;
@@ -121,13 +143,15 @@ bool edge_network_start(const iot_edge_v1_NetworkConfigRequest *request,
 bool edge_network_read_rollback(edge_network_marker *marker, bool *success) {
     if (!rollback_ready)
         return false;
-    memcpy(marker->platform_id, application->sessions[0].platform.config->id, 16);
+    memcpy(marker->platform_id, application->sessions[network_requester - 1U].platform.config->id, 16);
     memcpy(marker->request_id, change_id, 16);
-    *success = true;
+    *success = !rollback_failed;
     return true;
 }
 bool edge_network_ack_rollback(const edge_network_marker *marker, bool success) {
-    assert(rollback_ready && success && !memcmp(marker->request_id, change_id, 16));
+    assert(rollback_ready && success == !rollback_failed && !memcmp(marker->request_id, change_id, 16));
+    if (ack_blocked)
+        return false;
     rollback_ready = false;
     return true;
 }
@@ -186,6 +210,148 @@ static void complete_change(edge_app *app, bool activated) {
     assert(!app->network_job);
 }
 
+static void begin_peer_change(edge_app *app, uint8_t id) {
+    edge_session *peer = &app->sessions[1];
+    iot_edge_v1_NetworkConfigRequest request = iot_edge_v1_NetworkConfigRequest_init_zero;
+    change_id[15] = id;
+    request.request_id.size = 16;
+    memcpy(request.request_id.bytes, change_id, 16);
+    edge_ws_handle_network_config(peer, &request);
+    assert(app->network_job);
+    transaction_pending = true;
+    complete_change(app, true);
+    ev_run(app->loop, EVRUN_NOWAIT);
+    assert(peer->network_probe.nonce);
+}
+
+static void settle_peer_change(edge_app *app, enum report_phase phase) {
+    edge_session *peer = &app->sessions[1];
+    if (phase == ACCEPTED) {
+        edge_ws_network_pong(peer, peer->network_probe.nonce);
+        transaction_pending = false;
+    } else {
+        transaction_pending = false;
+        edge_ws_network_disarm(peer);
+        rollback_ready = true;
+        rollback_failed = phase == RECOVERY_FAILED;
+        (void)edge_ws_report_network_rollback(app, NULL);
+        assert(rollback_ready == ack_blocked);
+    }
+    ev_timer_stop(app->loop, &app->capabilities.timer);
+}
+
+static void expect_report(unsigned slot, unsigned index, uint8_t id, enum report_phase phase) {
+    assert(index < report_count[slot]);
+    assert(reports[slot][index].id == id && reports[slot][index].phase == phase);
+}
+
+static void network_replay_checks(edge_app *app) {
+    edge_session *observer = &app->sessions[0];
+    edge_session *peer = &app->sessions[1];
+    unsigned first = report_count[0], second = report_count[1];
+
+    /* A blocked rollback must not prevent B's next change. An unlink
+     * failure must not duplicate the outcome already accepted by B. */
+    blocked = true;
+    begin_peer_change(app, 1);
+    ack_blocked = true;
+    settle_peer_change(app, RESTORED);
+    observer->websocket_open = false;
+    ack_blocked = blocked = false;
+    (void)edge_ws_report_network_rollback(app, NULL);
+    assert(!rollback_ready);
+    begin_peer_change(app, 2);
+    settle_peer_change(app, ACCEPTED);
+    assert(report_count[0] == first && report_count[1] == second + 4U);
+    expect_report(1, second + 1U, 1, RESTORED);
+    expect_report(1, second + 3U, 2, ACCEPTED);
+    observer->websocket_open = true;
+    ++observer->identity.epoch;
+    edge_ws_network_writable(observer);
+    expect_report(0, first, 1, SAVED);
+    expect_report(0, first + 1U, 1, RESTORED);
+    assert(report_count[0] == first + 2U);
+
+    /* Even if nobody has accepted the watchdog copy, a new request must
+     * not overwrite the queued rollback or depend on transport credit. */
+    second = report_count[1];
+    observer->websocket_open = false;
+    peer_blocked = rollback_ready = true;
+    change_id[15] = 3;
+    (void)edge_ws_report_network_rollback(app, NULL);
+    assert(rollback_ready && report_count[1] == second);
+    begin_peer_change(app, 3);
+    assert(!rollback_ready && report_count[1] == second);
+    peer_blocked = false;
+    edge_ws_network_writable(peer);
+    settle_peer_change(app, ACCEPTED);
+    expect_report(1, second, 3, RESTORED);
+    expect_report(1, second + 1U, 3, SAVED);
+    expect_report(1, second + 2U, 3, ACCEPTED);
+    assert(report_count[1] == second + 3U);
+    observer->websocket_open = true;
+
+    /* Four transactions used to exhaust eight message slots. Also exercise
+     * a completely full transaction ring and its wraparound on reenrollment. */
+    for (unsigned n = 4; n <= EDGE_WS_NETWORK_RESULTS; n *= 2U) {
+        first = report_count[0];
+        second = report_count[1];
+        blocked = true;
+        for (unsigned i = 0; i < n; ++i) {
+            begin_peer_change(app, 10U + i);
+            settle_peer_change(app, ACCEPTED);
+        }
+        observer->identity.enrolled = false;
+        blocked = false;
+        begin_peer_change(app, 20);
+        settle_peer_change(app, ACCEPTED);
+        assert(report_count[0] == first && report_count[1] == second + 2U * (n + 1U));
+        observer->identity.enrolled = true;
+        ++observer->identity.epoch;
+        if (n == EDGE_WS_NETWORK_RESULTS) {
+            /* A is online again, but the writable callback has not run. */
+            begin_peer_change(app, 21);
+            settle_peer_change(app, ACCEPTED);
+            expect_report(0, first + 2U * n, 21, SAVED);
+            expect_report(0, first + 2U * n + 1U, 21, ACCEPTED);
+        }
+        edge_ws_network_writable(observer);
+        edge_ws_network_writable(observer);
+        assert(report_count[0] == first + 2U * n + (n == EDGE_WS_NETWORK_RESULTS ? 2U : 0U));
+        for (unsigned i = 0; i < n; ++i) {
+            expect_report(0, first + 2U * i, 10U + i, SAVED);
+            expect_report(0, first + 2U * i + 1U, 10U + i, ACCEPTED);
+        }
+    }
+
+    /* Credit arrives before disconnection. Even with no unsent applying
+     * message, A is still a participant when B settles the transaction. */
+    const enum report_phase outcomes[] = {ACCEPTED, RESTORED, RECOVERY_FAILED};
+    for (unsigned i = 0; i < sizeof(outcomes) / sizeof(outcomes[0]); ++i) {
+        first = report_count[0];
+        second = report_count[1];
+        blocked = true;
+        begin_peer_change(app, 30U + i);
+        assert(report_count[0] == first);
+        blocked = false;
+        edge_ws_network_writable(observer);
+        expect_report(0, first, 30U + i, SAVED);
+        edge_ws_network_disarm(observer);
+        observer->websocket_open = false;
+        settle_peer_change(app, outcomes[i]);
+        assert(report_count[0] == first + 1U);
+        observer->websocket_open = true;
+        ++observer->identity.epoch;
+        edge_ws_network_writable(observer);
+        edge_ws_network_writable(observer);
+        edge_ws_network_writable(peer);
+        assert(report_count[0] == first + 2U && report_count[1] == second + 2U);
+        expect_report(0, first + 1U, 30U + i, outcomes[i]);
+        expect_report(1, second + 1U, 30U + i, outcomes[i]);
+    }
+    change_id[15] = 0;
+}
+
 static void network_job_checks(edge_app *app) {
     edge_session *owner = &app->sessions[0];
     iot_edge_v1_NetworkConfigRequest request = iot_edge_v1_NetworkConfigRequest_init_zero;
@@ -230,14 +396,14 @@ static void network_job_checks(edge_app *app) {
     assert(rollback_ready);
     peer->websocket_open = true;
     (void)edge_ws_report_network_rollback(app, NULL);
-    assert(rollback_ready && restored[0] == 1 && restored[1] == 2);
+    assert(!rollback_ready && restored[0] == 1 && restored[1] == 2);
     (void)edge_ws_report_network_rollback(app, NULL);
     edge_ws_network_writable(peer);
-    assert(rollback_ready && restored[0] == 1 && restored[1] == 2);
+    assert(!rollback_ready && restored[0] == 1 && restored[1] == 2);
     owner->websocket_open = false;
     blocked = false;
     (void)edge_ws_report_network_rollback(app, NULL);
-    assert(rollback_ready && restored[0] == 1 && restored[1] == 2);
+    assert(!rollback_ready && restored[0] == 1 && restored[1] == 2);
     owner->websocket_open = true;
     edge_ws_network_writable(owner);
     assert(!rollback_ready && restored[0] == 2 && restored[1] == 2);
@@ -250,6 +416,8 @@ static void network_job_checks(edge_app *app) {
     (void)edge_ws_report_network_rollback(app, NULL);
     assert(!rollback_ready && restored[0] == 2 && restored[1] == 3);
     owner->identity.enrolled = true;
+    edge_ws_network_writable(owner);
+    assert(restored[0] == 3 && restored[1] == 3);
 
     edge_ws_handle_network_config(owner, &request);
     owner->identity.epoch = 2; /* re-enrolled before pending was visible */
@@ -292,6 +460,7 @@ static void network_job_checks(edge_app *app) {
     edge_ws_network_writable(owner);
     edge_ws_network_writable(peer);
     assert(applied[0] == 2 && applied[1] == 2 && confirmed[0] == 2 && confirmed[1] == 2);
+    network_replay_checks(app);
     network_requester = 1;
 
     /* Stopping must release the parent endpoint without reporting failure

@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include "edge_syslog.h"
 #include <unistd.h>
 
@@ -105,8 +106,11 @@ static spool_read_result read_part(const char *directory, const char *name,
 }
 
 static spool_read_result load_snapshot(const char *directory, edge_memory_config_set *candidate) {
-    if (access(directory, F_OK))
+    struct stat root;
+    if (lstat(directory, &root))
         return errno == ENOENT ? SPOOL_READ_MISSING : SPOOL_READ_RETRY;
+    if (!S_ISDIR(root.st_mode))
+        return SPOOL_READ_INVALID;
     uint8_t data[EDGENODE_MAX_WS_MESSAGE];
     size_t size;
     spool_read_result result = read_part(directory, "begin.pb", data, iot_edge_v1_ConfigBegin_size, &size);
@@ -290,7 +294,7 @@ static bool finish_promotion(const char *active, const char *previous) {
 }
 
 bool edge_spool_read_checkpoint(const uint8_t platform_id[16], edge_checkpoint *out,
-                                bool (*rollback)(void)) {
+                                bool (*resolve)(const char *directory, bool rollback_active)) {
     char uuid[37], directory[160], path[192], active[192], previous[192];
     edge_format_uuid_bytes(platform_id, uuid);
     if (!spool_path(path, sizeof(path), EDGE_DTU_CONFIG_ROOT, uuid) ||
@@ -305,12 +309,11 @@ bool edge_spool_read_checkpoint(const uint8_t platform_id[16], edge_checkpoint *
     bool ok = false, pending = false;
     edge_memory_config_set candidate = {0};
     const spool_read_result current = load_snapshot(active, &candidate);
-    if (current == SPOOL_READ_RETRY || !checkpoint_pending(active, &pending))
+    if (current == SPOOL_READ_RETRY ||
+        (current == SPOOL_READ_OK && !checkpoint_pending(active, &pending)))
         goto done;
-    if (current == SPOOL_READ_OK && checkpoint_matches(&candidate, out->bytes, out->size)) {
-        ok = finish_promotion(active, previous);
-        goto done;
-    }
+    if (current == SPOOL_READ_OK && checkpoint_matches(&candidate, out->bytes, out->size))
+        goto keep_active;
 
     /* A different checkpoint is authoritative only after full validation.
      * A corrupt one must not displace an already committed tmpfs snapshot. */
@@ -327,19 +330,14 @@ bool edge_spool_read_checkpoint(const uint8_t platform_id[16], edge_checkpoint *
         edge_syslog(LOG_ERR, "invalid DTU checkpoint rejected for %s", uuid);
         out->size = 0;
     }
-    if (current == SPOOL_READ_OK && !pending && !out->size) {
-        /* Older writers left no pending marker. An interrupted first DTU
-         * replacement can still be recognized by the retained predecessor.
-         * A lone, completed tmpfs snapshot survives loss of the flash file. */
-        if (contains_dtu(&candidate)) {
-            pending = access(previous, F_OK) == 0;
-            if (!pending && errno != ENOENT)
-                goto done;
-        }
-        if (!pending) {
-            ok = pack_snapshot(&candidate, out) && spool_remove_tree(previous);
+    const bool unmarked = current == SPOOL_READ_OK && !pending && !out->size;
+    if (unmarked) {
+        /* Keep the verified bytes while reusing candidate for the old
+         * snapshot. A half-removed directory is not a transaction marker. */
+        if (!pack_snapshot(&candidate, out))
             goto done;
-        }
+        if (!contains_dtu(&candidate))
+            goto keep_active;
     }
 
     /* Neither the gateway nor either directory may be changed on a
@@ -348,20 +346,33 @@ bool edge_spool_read_checkpoint(const uint8_t platform_id[16], edge_checkpoint *
     const spool_read_result fallback = load_snapshot(previous, &candidate);
     if (fallback == SPOOL_READ_RETRY)
         goto done;
+    /* Legacy writers did not mark an interrupted first DTU addition.
+     * Only a complete, pre-DTU predecessor supports that inference. */
+    if (unmarked && (fallback != SPOOL_READ_OK || contains_dtu(&candidate)))
+        goto keep_active;
     const bool restore = fallback == SPOOL_READ_OK &&
-        (!out->size || checkpoint_matches(&candidate, out->bytes, out->size));
-    if (restore && !out->size && !pack_snapshot(&candidate, out))
+        (flash != SPOOL_READ_OK || checkpoint_matches(&candidate, out->bytes, out->size));
+    if (restore && flash != SPOOL_READ_OK && !pack_snapshot(&candidate, out))
         goto done;
-    if (current == SPOOL_READ_OK && (pending || restore) && rollback && !rollback())
+    if (resolve && !resolve(directory, current == SPOOL_READ_OK))
         goto done;
     if (current == SPOOL_READ_INVALID) {
-        edge_syslog(LOG_WARNING, "discarded incomplete tmpfs active configuration for platform %s", uuid);
+        edge_syslog(LOG_WARNING, "invalid tmpfs active configuration for platform %s", uuid);
         edge_log_local_fault(platform_id, NULL, 0U, EDGE_LOCAL_FAULT_CONFIG, 11U);
+        if (!out->size) {
+            /* No validated replacement: leave the damaged tree for diagnosis. */
+            ok = true;
+            goto done;
+        }
     }
     if (current != SPOOL_READ_MISSING && !spool_remove_tree(active))
         goto done;
     ok = restore ? rename(previous, active) == 0 :
          fallback == SPOOL_READ_MISSING || spool_remove_tree(previous);
+    goto done;
+
+keep_active:
+    ok = (!resolve || resolve(directory, false)) && finish_promotion(active, previous);
 done:
     edge_memory_config_free(&candidate);
     return ok;

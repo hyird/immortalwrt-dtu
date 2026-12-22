@@ -81,6 +81,8 @@ static void close_watcher(edge_session *session, ev_io *watcher) {
 static void stop_verifier_watch(edge_session *session) {
     close_watcher(session, &session->firmware.notify);
     close_watcher(session, &session->firmware.worker);
+    ev_timer_stop(edge_ws_loop(session), &session->firmware.timer);
+    session->firmware.fallback_step = 0U;
 }
 
 static void set_deadline(struct ev_loop *loop, ev_timer *timer, uint64_t deadline) {
@@ -102,6 +104,8 @@ static struct {
     ev_timer deadline;
 } download;
 
+static void deliver_status(edge_session *session);
+static void watch_fd(edge_session *session, ev_io *watcher, int fd);
 static void writer_ready(struct ev_loop *loop, ev_io *io, int events);
 static void download_timer(struct ev_loop *loop, ev_timer *timer, int events);
 
@@ -123,6 +127,10 @@ static void attach_download(edge_session *session) {
     const uint8_t *id = session->platform.config->id;
     if (!edge_firmware_receiving(id))
         return;
+    /* Starting this transfer can itself expire the old one before its
+     * timer runs. Hand off the old result before replacing its watcher. */
+    if (download.session && download.session != session)
+        deliver_status(download.session);
     struct ev_loop *loop = edge_ws_loop(session);
     ev_io_stop(loop, &download.writer);
     ev_timer_stop(loop, &download.deadline);
@@ -141,7 +149,6 @@ static void queue_progress(edge_session *session, ev_tstamp delay) {
     }
 }
 
-static void deliver_status(edge_session *session);
 static void observe_verifier(edge_session *session, bool resume_traffic);
 
 void edge_ws_handle_firmware_update(edge_session *session,
@@ -201,7 +208,11 @@ static void writer_ready(struct ev_loop *loop, ev_io *io, int events) {
     (void)events;
     edge_session *session = download.session;
     ev_io_stop(loop, io);
-    const edge_firmware_chunk_result result = edge_firmware_writer_ready(download.id, io->fd);
+    pid_t supervisor = -1;
+    const edge_firmware_chunk_result result =
+        edge_firmware_writer_ready(download.id, io->fd, &supervisor);
+    if (session && result == EDGE_FIRMWARE_CHUNK_COMPLETE)
+        watch_fd(session, &session->firmware.worker, edge_process_pidfd_open(supervisor));
     if (session && result == EDGE_FIRMWARE_CHUNK_NEXT) {
         if (session->identity.enrolled)
             (void)send_firmware_chunk_request(session, true);
@@ -281,6 +292,23 @@ static void watch_fd(edge_session *session, ev_io *watcher, int fd) {
     }
 }
 
+/* A reload can lose the supervisor pidfd before the worker publishes a
+ * PID. If neither subscription is possible, reconcile at preflight expiry
+ * and at the outer handoff/restore limit. Never poll an unkillable owner. */
+static void guard_verifier(edge_session *session) {
+    static const uint32_t limits[] = {
+        FIRMWARE_VERIFY_TIMEOUT_MS,
+        FIRMWARE_UPGRADE_TIMEOUT_MS + FIRMWARE_SYSUPGRADE_HANDOFF_GRACE_MS +
+            FIRMWARE_RESTORE_TIMEOUT_MS + 3U * FIRMWARE_KILL_GRACE_MS
+    };
+    edge_ws_firmware *fw = &session->firmware;
+    if (ev_is_active(&fw->notify) || ev_is_active(&fw->worker) || ev_is_active(&fw->timer) ||
+        fw->fallback_step >= sizeof(limits) / sizeof(limits[0]))
+        return;
+    ev_timer_set(&fw->timer, limits[fw->fallback_step++] / 1000., 0.);
+    ev_timer_start(edge_ws_loop(session), &fw->timer);
+}
+
 static void observe_verifier(edge_session *session, bool resume_traffic) {
     const uint8_t *id = session->platform.config->id;
     edge_ws_firmware *fw = &session->firmware;
@@ -301,6 +329,7 @@ static void observe_verifier(edge_session *session, bool resume_traffic) {
          * on SIGKILL, which produces no terminal publication. */
         if (resume_traffic && pid > 0 && !ev_is_active(&fw->worker))
             watch_fd(session, &fw->worker, edge_process_pidfd_open(pid));
+        guard_verifier(session);
         if (resume_traffic && session->identity.enrolled && !edge_firmware_wait_traffic_flush(0U)) {
             /* ACK any outstanding sample first, then report final bytes.
              * Re-enrollment must reissue a lost, unacknowledged report. */
@@ -362,7 +391,6 @@ void edge_ws_firmware_stop(edge_session *session) {
         download.session = NULL;
         arm_download(edge_ws_loop(session));
     }
-    ev_timer_stop(edge_ws_loop(session), &session->firmware.timer);
     ev_timer_stop(edge_ws_loop(session), &session->firmware.progress);
     stop_verifier_watch(session);
 }

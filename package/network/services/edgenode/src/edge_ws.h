@@ -25,6 +25,7 @@ typedef struct {
     size_t output_size;
     uint64_t output_sequence;
     uint64_t output_deadline_ms, input_deadline_ms, exit_deadline_ms;
+    uint64_t write_deadline_ms;
     uint64_t input_ack_sequence;
     bool opening;
     bool open;
@@ -54,18 +55,19 @@ typedef struct {
     edge_report_snapshot snapshots[EDGE_DTU_MAX_CHANNELS];
 } edge_ws_dtu_state;
 
-/* Two success reports per transaction. Keep IDs, not encoded envelopes:
- * retries must use the current enrollment epoch. */
+/* One record per transaction, encoded only at the current enrollment epoch. */
 #define EDGE_WS_NETWORK_RESULTS 8U
 typedef struct {
     uint8_t request_id[16];
-    bool confirmed;
+    bool applying_pending, confirmed, rolled_back;
 } edge_ws_network_result;
 
 typedef struct {
     edge_ws_network_result results[EDGE_WS_NETWORK_RESULTS];
+    /* Reserved through the terminal decision, even after sending "applying". */
+    edge_ws_network_result *active;
     uint8_t head, count;
-    bool rollback_pending, rollback_sent;
+    bool rollback_recorded;
 } edge_ws_network_delivery;
 
 typedef struct {
@@ -91,7 +93,7 @@ typedef struct {
 typedef struct {
     ev_timer timer;
     edge_command_clock clock;
-    edge_task status;
+    edge_task *status;
     void (*start_transport)(edge_session *);
     edge_modem_info modem;
     uint64_t last_report_ms, last_inbound_ms, hello_sent_monotonic_ms;
@@ -112,7 +114,7 @@ typedef struct {
 typedef struct {
     ev_timer timer, progress;
     ev_io notify, worker;
-    uint8_t traffic_reports_left;
+    uint8_t traffic_reports_left, fallback_step;
     bool delivery_pending;
 } edge_ws_firmware;
 

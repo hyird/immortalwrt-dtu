@@ -1,14 +1,19 @@
 #define _GNU_SOURCE
 #undef NDEBUG
 #include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "edge_app_internal.h"
 #include "edge_capability.h"
+#include "edge_process.h"
 #include "edge_terminal.h"
+#include "edge_util.h"
 #include "edge_ws_handlers.h"
 #include "edge_ws_reports.h"
 #include "edge_ws_system.h"
@@ -237,6 +242,158 @@ static void check_terminal(edge_session *session) {
     assert(!session->transport.worker->queue.head);
 }
 
+static void unexpected_exit(struct ev_loop *loop, ev_child *watcher, int events) {
+    (void)loop; (void)watcher; (void)events;
+    abort();
+}
+
+/* A live child holds the read end without consuming anything. A pipe gives
+ * deterministic backpressure without PTY echo or line discipline buffering. */
+static int attach_idle_terminal(edge_session *session, const uint8_t id[16]) {
+    int ends[2];
+    assert(pipe2(ends, O_NONBLOCK | O_CLOEXEC) == 0);
+    const pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        edge_process_reset_signals();
+        edge_process_close_inherited_fds(ends[0]);
+        alarm(5);
+        pause();
+        _exit(1);
+    }
+    assert(edge_terminal_test_attach(ends[1], id));
+    edge_terminal_test_set_child(id, pid);
+    edge_ws_terminal_state *term = &session->terminal;
+    memcpy(term->id, id, sizeof(term->id));
+    term->open = true;
+    ev_child_init(&term->child, unexpected_exit, pid, 0);
+    ev_child_start(edge_ws_loop(session), &term->child);
+    return ends[0];
+}
+
+static void send_input(edge_session *session, uint64_t sequence, uint8_t byte) {
+    iot_edge_v1_TerminalData data = iot_edge_v1_TerminalData_init_zero;
+    assert(edge_protocol_set_id(&data.terminal_id, session->terminal.id));
+    data.sequence = sequence;
+    data.data.size = 1U;
+    data.data.bytes[0] = byte;
+    edge_ws_handle_terminal_data(session, &data);
+}
+
+static void check_input(edge_session *session, int reader, uint64_t sequence, uint8_t byte) {
+    iot_edge_v1_Envelope *in = dequeue(session);
+    const iot_edge_v1_TerminalDataAck *ack = &in->payload.terminal_data_ack;
+    assert(in->which_payload == iot_edge_v1_Envelope_terminal_data_ack_tag &&
+           edge_protocol_same_id(&ack->terminal_id, session->terminal.id) &&
+           ack->sequence == sequence);
+    edge_protocol_release(in);
+    uint8_t bytes[2];
+    assert(read(reader, bytes, sizeof(bytes)) == 1 && bytes[0] == byte);
+    assert(!session->transport.worker->queue.head);
+}
+
+static void fill_input(const uint8_t id[16]) {
+    const int writer = edge_terminal_fd(id);
+    const uint8_t filler[4096] = {0};
+    ssize_t n;
+    do {
+        n = write(writer, filler, sizeof(filler));
+    } while (n > 0 || (n < 0 && errno == EINTR));
+    assert(n == -1 && errno == EAGAIN);
+}
+
+static void drain_filler(int reader) {
+    uint8_t bytes[4096];
+    ssize_t n;
+    while ((n = read(reader, bytes, sizeof(bytes))) > 0)
+        assert(!memchr(bytes, 'x', (size_t)n));
+    assert(n == -1 && errno == EAGAIN);
+}
+
+static void check_terminal_stall(edge_session *session) {
+    struct ev_loop *loop = edge_ws_loop(session);
+    edge_ws_terminal_state *term = &session->terminal;
+    edge_session *other = &session->app->sessions[1];
+    edge_ws_bridge bridge = {.polling = true, .connected = true, .limit = EDGE_WS_IPC_MESSAGE_LIMIT};
+    other->app = session->app;
+    other->app->config.platforms[1].id[0] = 42;
+    other->platform.config = &other->app->config.platforms[1];
+    other->transport.worker = &bridge;
+    other->websocket_open = true;
+    other->identity.enrolled = true;
+    other->identity.node_id[0] = 8U;
+    other->identity.epoch = 9U;
+    edge_ws_terminal_init(other);
+    const uint8_t id[16] = {9}, other_id[16] = {10};
+    const int healthy = attach_idle_terminal(other, other_id);
+    const int blocked = attach_idle_terminal(session, id);
+    fill_input(id);
+    send_input(session, 1U, 'x');
+    assert(edge_terminal_has_pending_input(id) && (term->io.events & EV_WRITE));
+    assert(term->write_deadline_ms > edge_monotonic_ms() && ev_is_active(&term->timer));
+    assert(!term->input_ack_sequence && !session->transport.worker->queue.head);
+
+    /* Another EAGAIN cannot restart the deadline. */
+    const uint64_t shortened = edge_monotonic_ms() + 1000U;
+    term->write_deadline_ms = shortened;
+    ev_invoke(loop, &term->io, EV_WRITE);
+    assert(term->write_deadline_ms == shortened && ev_is_active(&term->timer));
+    assert(ev_timer_remaining(loop, &term->timer) <= 1.0);
+    /* The other terminal recovers normally, with exactly one write and ACK. */
+    fill_input(other_id);
+    send_input(other, 1U, 'a');
+    assert(other->terminal.write_deadline_ms && !bridge.queue.head);
+    drain_filler(healthy);
+    ev_invoke(loop, &other->terminal.io, EV_WRITE);
+    ev_invoke(loop, &other->terminal.io, EV_WRITE);
+    check_input(other, healthy, 1U, 'a');
+    assert(!other->terminal.write_deadline_ms && !ev_is_active(&other->terminal.timer));
+
+    /* No more I/O from this child: only the one-shot deadline can close it. */
+    term->write_deadline_ms = edge_monotonic_ms();
+    ev_invoke(loop, &term->timer, EV_TIMER);
+    assert(!term->open && !term->write_deadline_ms && !ev_is_active(&term->io) &&
+           !ev_is_active(&term->timer) && !ev_is_active(&term->child));
+    assert(edge_terminal_fd(id) == -1 && !edge_terminal_has_pending_input(id));
+    assert(session->websocket_open && session->identity.enrolled);
+    iot_edge_v1_Envelope *in = dequeue(session);
+    const iot_edge_v1_TerminalClose *closed = &in->payload.terminal_close;
+    assert(in->which_payload == iot_edge_v1_Envelope_terminal_close_tag &&
+           edge_protocol_same_id(&closed->terminal_id, id) && closed->exit_code == -1 &&
+           strstr(closed->reason, "timed out"));
+    edge_protocol_release(in);
+    ev_invoke(loop, &term->io, EV_WRITE);
+    ev_invoke(loop, &term->timer, EV_TIMER);
+    assert(!session->transport.worker->queue.head);
+    send_input(other, 2U, 'b');
+    check_input(other, healthy, 2U, 'b');
+
+    /* If write readiness wins dispatch order at expiry, the late byte still
+     * must not reach the reader or get an ACK. */
+    fill_input(other_id);
+    send_input(other, 3U, 'x');
+    assert(other->terminal.write_deadline_ms && !bridge.queue.head);
+    drain_filler(healthy);
+    other->terminal.write_deadline_ms = edge_monotonic_ms();
+    ev_invoke(loop, &other->terminal.io, EV_WRITE);
+    in = dequeue(other);
+    assert(in->which_payload == iot_edge_v1_Envelope_terminal_close_tag &&
+           edge_protocol_same_id(&in->payload.terminal_close.terminal_id, other_id));
+    edge_protocol_release(in);
+    assert(!other->terminal.open && !bridge.queue.head);
+    other->transport.worker = NULL;
+    const pid_t children[] = {term->child.pid, other->terminal.child.pid};
+    for (size_t i = 0; i < 2U; ++i)
+        assert(waitpid(children[i], NULL, 0) == children[i] || errno == ECHILD);
+    uint8_t bytes[4096];
+    ssize_t n;
+    while ((n = read(blocked, bytes, sizeof(bytes))) > 0)
+        assert(!memchr(bytes, 'x', (size_t)n));
+    assert(n == 0 && read(healthy, bytes, sizeof(bytes)) == 0);
+    close(blocked);
+    close(healthy);
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "-l"))
         return write(STDOUT_FILENO, "tail", 4) == 4 ? 37 : 1;
@@ -259,6 +416,7 @@ int main(int argc, char **argv) {
     session->identity.epoch = 7U;
     check_admission(session);
     check_terminal(session);
+    check_terminal_stall(session);
 
     const edge_report_snapshot empty = {0};
     const iot_edge_v1_Envelope *status = edge_ws_begin_message(session, iot_edge_v1_Envelope_device_status_report_tag);

@@ -1,9 +1,13 @@
 #define _GNU_SOURCE
 #undef NDEBUG
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/file.h>
+#include <sys/inotify.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "edge_app_internal.h"
@@ -24,8 +28,49 @@ static unsigned delivered;
 static unsigned verifying, reports;
 static uint8_t expected_id = 3U;
 static const char *expected_error = "source unavailable";
-static enum { REJECT, KILL, STOP, HIDDEN, ORPHANED, HANDOFF, STALLED_WRITE } fault;
+static enum { REJECT, KILL, STOP, HIDDEN, ORPHANED, HANDOFF, RESTORE_FAILED,
+              STALLED_WRITE, NO_WATCH, NO_WATCH_RELOAD, REPLACED } fault;
 static pid_t main_pid;
+static unsigned failed_watches, downloads, pulls;
+static time_t clock_jump;
+static edge_ws_transport *expired_transport;
+static uint8_t expired_id;
+
+int __real_clock_gettime(clockid_t clock, struct timespec *value);
+int __wrap_clock_gettime(clockid_t clock, struct timespec *value) {
+    const int result = __real_clock_gettime(clock, value);
+    if (result == 0 && clock == CLOCK_MONOTONIC)
+        value->tv_sec += clock_jump;
+    return result;
+}
+
+int __real_inotify_add_watch(int fd, const char *path, uint32_t mask);
+int __wrap_inotify_add_watch(int fd, const char *path, uint32_t mask) {
+    if ((fault == NO_WATCH || fault == NO_WATCH_RELOAD) && getpid() == main_pid) {
+        ++failed_watches;
+        errno = ENOSPC;
+        return -1;
+    }
+    return __real_inotify_add_watch(fd, path, mask);
+}
+
+/* A lock held only by the test parent gates the exact publication. Workers
+ * discard inherited descriptors, so no sleeps or scheduling assumptions. */
+int __real_rename(const char *from, const char *to);
+int __wrap_rename(const char *from, const char *to) {
+    const bool restoring = fault == RESTORE_FAILED && !strcmp(to, OVERLAY_BINARY);
+    const bool publishing = (fault == NO_WATCH || fault == NO_WATCH_RELOAD) &&
+                            !strcmp(to, EDGE_FIRMWARE_DIRECTORY "/firmware.verifying");
+    if (getpid() != main_pid && (restoring || publishing)) {
+        const int gate = open("publish-gate", O_RDONLY);
+        assert(gate >= 0 && flock(gate, LOCK_SH) == 0 && close(gate) == 0);
+        if (restoring) {
+            errno = EIO;
+            return -1;
+        }
+    }
+    return __real_rename(from, to);
+}
 
 ssize_t __real_pwrite(int fd, const void *data, size_t size, off_t offset);
 ssize_t __wrap_pwrite(int fd, const void *data, size_t size, off_t offset) {
@@ -62,15 +107,18 @@ int __wrap_edge_process_run(const char *const argv[], int input, int output) {
     assert(input == -1 && output == -1 && !strcmp(argv[0], "sysupgrade") &&
            !strcmp(argv[1], "-T") && !strcmp(argv[2], FIRMWARE_IMAGE));
     assert(edge_firmware_wait_traffic_flush(3000U));
-    return fault == REJECT ? 1 : 0;
+    return fault == REJECT || fault == NO_WATCH || fault == NO_WATCH_RELOAD ? 1 : 0;
 }
 
 int __wrap_edge_process_run_timeout(const char *const argv[], int input, int output,
                                     unsigned timeout_ms) {
-    assert(fault == HANDOFF && input == -1 && output == -1 && timeout_ms);
+    assert((fault == HANDOFF || fault == RESTORE_FAILED) &&
+           input == -1 && output == -1 && timeout_ms);
     assert(!strcmp(argv[0], "sysupgrade") && !strcmp(argv[1], "-v") &&
            !strcmp(argv[2], FIRMWARE_IMAGE));
     assert(access(OVERLAY_BINARY, F_OK) != 0);
+    if (fault == RESTORE_FAILED)
+        return 127;
     raise(SIGKILL);
     return 1;
 }
@@ -85,23 +133,34 @@ void edge_log_write(const char *level, const char *source, const char *message, 
 }
 
 bool edge_ws_transport_send(edge_ws_transport *transport, const void *data, size_t size) {
-    (void)transport;
     if (blocked)
         return false;
     iot_edge_v1_Envelope incoming = iot_edge_v1_Envelope_init_zero;
     assert(edge_protocol_decode(data, size, &incoming, NULL));
+    if (incoming.which_payload == iot_edge_v1_Envelope_firmware_chunk_request_tag) {
+        assert(fault == REPLACED);
+        ++pulls;
+        edge_protocol_release(&incoming);
+        return true;
+    }
     assert(incoming.which_payload == iot_edge_v1_Envelope_firmware_update_result_tag);
     const iot_edge_v1_FirmwareUpdateResult *result = &incoming.payload.firmware_update_result;
-    assert(result->request_id.size == 16U && result->request_id.bytes[0] == expected_id);
+    const uint8_t owner = transport == expired_transport ? expired_id : expected_id;
+    assert(result->request_id.size == 16U && result->request_id.bytes[0] == owner);
     assert(result->total_bytes == 100U);
-    if (result->state == iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_VERIFYING) {
+    if (result->state == iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_DOWNLOADING) {
+        assert(fault == REPLACED && !result->downloaded_bytes);
+        ++downloads;
+    } else if (result->state == iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_VERIFYING) {
         ++verifying;
         assert(result->downloaded_bytes == 100U);
     } else if (result->state == iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FLASHING) {
-        assert(fault == HANDOFF);
+        assert(fault == HANDOFF || fault == RESTORE_FAILED);
     } else {
         assert(result->state == iot_edge_v1_FirmwareUpdateState_FIRMWARE_UPDATE_FAILED);
         assert(!strcmp(result->message, expected_error));
+        if (expired_transport)
+            assert(transport == expired_transport);
         ++delivered;
     }
     edge_protocol_release(&incoming);
@@ -156,13 +215,18 @@ int main(void) {
     assert(overlay >= 0 && write(overlay, "current", 7) == 7 && close(overlay) == 0);
     const int notify = edge_firmware_notifications();
     assert(notify >= 0);
-    for (unsigned i = REJECT; i <= HANDOFF; ++i) {
+    const int gate = open("publish-gate", O_CREAT | O_EXCL | O_RDWR, 0600);
+    assert(gate >= 0);
+    for (unsigned i = REJECT; i <= RESTORE_FAILED; ++i) {
         fault = i;
+        if (i == RESTORE_FAILED)
+            assert(flock(gate, LOCK_EX) == 0);
         expected_id = (uint8_t)(4U + i);
         request.request_id.bytes[0] = chunk.request_id.bytes[0] = expected_id;
         request.keep_settings = i >= HIDDEN;
         expected_error = i == REJECT ? "sysupgrade rejected firmware during validation" :
                          i == STOP ? "firmware verification timed out" :
+                         i == RESTORE_FAILED ? "cannot restore overlay binary; backup retained" :
                                      "firmware worker exited unexpectedly";
         assert(edge_firmware_start(config.id, &request, NULL, 0));
         edge_ws_handle_firmware_chunk(session, &chunk);
@@ -214,11 +278,21 @@ int main(void) {
             edge_ws_firmware_init(session);
             edge_ws_firmware_resume(session);
             assert(!edge_firmware_start(config.id, &request, NULL, 0));
+            assert(access(FIRMWARE_IMAGE, F_OK) == 0 && access(OVERLAY_BINARY, F_OK) != 0);
         }
-        blocked = i == REJECT;
+        if (i == RESTORE_FAILED) {
+            /* The worker has published its own failure. Claim it while the
+             * supervisor is still restoring the hidden executable. */
+            assert(edge_process_wait_readable(pidfd, edge_monotonic_ms() + 1000U) == 1);
+            iot_edge_v1_FirmwareUpdateResult held;
+            assert(!edge_firmware_read_status(config.id, &held));
+            assert(access("firmware-01000000000000000000000000000000.status.send", F_OK) == 0);
+            assert(flock(gate, LOCK_UN) == 0);
+        }
+        blocked = i == REJECT || i == RESTORE_FAILED;
         ev_run(app->loop, 0);
         if (blocked) {
-            assert(delivered == 1U && edge_firmware_has_status(config.id));
+            assert(delivered == 1U + i && edge_firmware_has_status(config.id));
             assert(!edge_firmware_start(config.id, &request, NULL, 0));
             blocked = false;
             edge_ws_firmware_writable(session);
@@ -234,6 +308,10 @@ int main(void) {
         assert(delivered == 2U + i && access(FIRMWARE_IMAGE, F_OK) != 0);
         assert(edge_process_wait_readable(pidfd, edge_monotonic_ms() + 1000U) == 1);
         close(pidfd);
+        if (i == RESTORE_FAILED) {
+            assert(access(OVERLAY_BINARY, F_OK) != 0);
+            assert(__real_rename("edgenode-overlay-backup", OVERLAY_BINARY) == 0);
+        }
         char restored[8] = {0};
         const int fd = open(OVERLAY_BINARY, O_RDONLY);
         assert(fd >= 0 && read(fd, restored, sizeof(restored)) == 7 && close(fd) == 0);
@@ -258,7 +336,72 @@ int main(void) {
     memset(&session->firmware, 0, sizeof(session->firmware));
     edge_ws_firmware_init(session);
     edge_ws_firmware_resume(session);
-    assert(delivered == HANDOFF + 3U && !edge_firmware_has_status(config.id));
+    assert(delivered == RESTORE_FAILED + 3U && !edge_firmware_has_status(config.id));
+
+    /* Neither initial query can see the verifier PID. A traffic ACK is
+     * deliberately the last input before validation fails. A reload also
+     * discards the direct supervisor pidfd, exercising the deadline alone. */
+    for (unsigned i = NO_WATCH; i <= NO_WATCH_RELOAD; ++i) {
+        fault = i;
+        failed_watches = 0U;
+        const unsigned before = delivered;
+        expected_error = "sysupgrade rejected firmware during validation";
+        ++expected_id;
+        request.request_id.bytes[0] = chunk.request_id.bytes[0] = expected_id;
+        assert(flock(gate, LOCK_EX) == 0);
+        assert(edge_firmware_start(config.id, &request, NULL, 0));
+        edge_ws_handle_firmware_chunk(session, &chunk);
+        ev_run(app->loop, EVRUN_ONCE);
+        assert(failed_watches && edge_firmware_verifier(config.id, NULL) == -1);
+        if (i == NO_WATCH_RELOAD) {
+            edge_ws_firmware_stop(session);
+            memset(&session->firmware, 0, sizeof(session->firmware));
+            edge_ws_firmware_init(session);
+            edge_ws_firmware_resume(session);
+            assert(ev_is_active(&session->firmware.timer));
+        }
+        edge_ws_firmware_traffic_ack(session);
+        edge_ws_firmware_traffic_ack(session);
+        assert(edge_firmware_wait_traffic_flush(0U) && delivered == before);
+        assert(flock(gate, LOCK_UN) == 0);
+        ev_run(app->loop, 0);
+        assert(delivered == before + 1U && !edge_firmware_has_status(config.id));
+    }
+    assert(close(gate) == 0 && unlink("publish-gate") == 0);
+
+    /* A has already delivered all progress. B starts before A's pending
+     * timeout dispatch and takes over the only download watcher. */
+    fault = REPLACED;
+    edge_session *other = &app->sessions[1];
+    const edge_platform_config second = {.id = {2U}};
+    other->app = app;
+    other->platform.config = &second;
+    other->websocket_open = other->identity.enrolled = true;
+    edge_ws_firmware_init(other);
+    const unsigned before = delivered;
+    request.request_id.bytes[0] = ++expected_id;
+    assert(edge_firmware_start(config.id, &request, NULL, 0));
+    edge_ws_firmware_resume(session);
+    assert(downloads == 1U && pulls == 1U && !edge_firmware_has_status(config.id));
+    clock_jump = FIRMWARE_TRANSFER_TIMEOUT_MS / 1000U;
+    expected_error = "firmware WS transfer timed out";
+    expired_transport = &session->transport;
+    expired_id = expected_id;
+    request.request_id.bytes[0] = ++expected_id;
+    assert(edge_firmware_start(second.id, &request, NULL, 0));
+    edge_ws_firmware_resume(other);
+    ev_run(app->loop, EVRUN_NOWAIT);
+    assert(delivered == before + 1U && !edge_firmware_has_status(config.id));
+    assert(downloads == 2U && pulls == 2U && edge_firmware_receiving(second.id));
+    expired_transport = NULL;
+    expected_error = "cancelled";
+    strcpy(chunk.error, expected_error);
+    chunk.request_id.bytes[0] = expected_id;
+    edge_ws_handle_firmware_chunk(other, &chunk);
+    assert(edge_firmware_start(config.id, &request, NULL, 0));
+    edge_ws_handle_firmware_chunk(session, &chunk);
+    assert(delivered == before + 3U);
+    edge_ws_firmware_stop(other);
     edge_ws_firmware_stop(session);
     assert(unlink(OVERLAY_BINARY) == 0);
     while (waitpid(-1, NULL, WNOHANG) > 0) {}

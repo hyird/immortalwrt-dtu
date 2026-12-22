@@ -3,6 +3,7 @@
 #include "edge_modbus_gateway_map.h"
 #include "edge_network.h"
 #include "edge_paths.h"
+#include "edge_spool_files.h"
 #include "edge_util.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -83,12 +84,18 @@ edge_modbus_gateway *edge_gateway_prepare(
 /* A settings or snapshot commit can still fail after the map rename. Keep
  * the old inode until that commit succeeds, without copying the map. */
 #define PREVIOUS_MAP EDGE_GATEWAY_MAP_PATH ".previous"
+#define MAP_OWNER EDGE_SPOOL_ROOT "/gateway.pending"
 
-bool edge_gateway_publish(edge_modbus_gateway *map, edge_map_change *change) {
+static bool clear_backup(void) {
+    return (!unlink(PREVIOUS_MAP) || errno == ENOENT) &&
+           (!unlink(MAP_OWNER) || errno == ENOENT);
+}
+
+bool edge_gateway_publish(edge_modbus_gateway *map, edge_map_change *change, const edge_spool *owner) {
     *change = EDGE_MAP_UNCHANGED;
     if (!edge_modbus_gateway_dirty(map))
         return true;
-    if (unlink(PREVIOUS_MAP) && errno != ENOENT)
+    if (!clear_backup())
         return false;
     const bool existing = link(EDGE_GATEWAY_MAP_PATH, PREVIOUS_MAP) == 0;
     if (!existing) {
@@ -101,8 +108,18 @@ bool edge_gateway_publish(edge_modbus_gateway *map, edge_map_change *change) {
             return false;
         close(fd);
     }
+    /* One serialized publisher. Pin the exact staging inode across promotion,
+     * even when a revision/digest is retried. Both links live on tmpfs. */
+    if (owner) {
+        char begin[224];
+        if (!spool_path(begin, sizeof(begin), owner->directory, "staging/begin.pb") ||
+            link(begin, MAP_OWNER)) {
+            edge_gateway_discard_backup();
+            return false;
+        }
+    }
     if (!edge_modbus_gateway_commit(map, EDGE_GATEWAY_MAP_PATH)) {
-        unlink(PREVIOUS_MAP);
+        edge_gateway_discard_backup();
         return false;
     }
     *change = existing ? EDGE_MAP_REPLACED : EDGE_MAP_CREATED;
@@ -118,7 +135,7 @@ bool edge_gateway_recover(void) {
     struct stat backup;
     discard_partial_map();
     if (stat(PREVIOUS_MAP, &backup))
-        return errno == ENOENT;
+        return errno == ENOENT && (!unlink(MAP_OWNER) || errno == ENOENT);
     if (backup.st_size) {
         if (rename(PREVIOUS_MAP, EDGE_GATEWAY_MAP_PATH))
             return false;
@@ -126,15 +143,43 @@ bool edge_gateway_recover(void) {
     } else if (unlink(EDGE_GATEWAY_MAP_PATH) && errno != ENOENT) {
         return false;
     }
-    return !unlink(PREVIOUS_MAP) || errno == ENOENT;
+    return clear_backup();
+}
+
+bool edge_gateway_resolve_checkpoint(const char *directory, bool rollback_active) {
+    struct stat owner;
+    if (lstat(MAP_OWNER, &owner))
+        return errno == ENOENT;
+    /* A crash before promotion still leaves the publishing snapshot staged.
+     * An active snapshot may undo only its own map, never another platform's
+     * or a stale backup from an earlier, already committed publication. */
+    const char *parts[] = {"staging/begin.pb", "active/begin.pb"};
+    for (unsigned i = 0; i < (rollback_active ? 2U : 1U); ++i) {
+        struct stat begin;
+        char path[224];
+        if (!spool_path(path, sizeof(path), directory, parts[i]))
+            return false;
+        if (lstat(path, &begin)) {
+            if (errno == ENOENT || errno == ENOTDIR)
+                continue;
+            return false;
+        }
+        if (owner.st_dev == begin.st_dev && owner.st_ino == begin.st_ino)
+            return edge_gateway_recover();
+    }
+    return true;
+}
+
+void edge_gateway_discard_backup(void) {
+    if (!clear_backup())
+        edge_syslog(LOG_WARNING, "cannot remove previous Modbus map: %m");
 }
 
 void edge_gateway_finish(edge_map_change change, bool committed) {
     if (change == EDGE_MAP_UNCHANGED)
         return;
     if (committed) {
-        if (unlink(PREVIOUS_MAP))
-            edge_syslog(LOG_WARNING, "cannot remove previous Modbus map: %m");
+        edge_gateway_discard_backup();
     } else if (!edge_gateway_recover()) {
         edge_syslog(LOG_ERR, "cannot restore previous Modbus map: %m");
     }
@@ -464,13 +509,13 @@ static bool persist_change(void *context, void *reply) {
     if (change->order) {
         /* No settings or checkpoint follows an order. The atomic rename
          * alone commits it, just as it does for the next boot. */
-        *status = (!unlink(PREVIOUS_MAP) || errno == ENOENT) &&
+        *status = clear_backup() &&
                   edge_modbus_gateway_commit(change->map, EDGE_GATEWAY_MAP_PATH)
                       ? SAVED : MAP_FAILED_TO_SAVE;
         return true;
     }
     edge_map_change publication;
-    if (!edge_gateway_publish(change->map, &publication)) {
+    if (!edge_gateway_publish(change->map, &publication, NULL)) {
         *status = MAP_FAILED_TO_SAVE;
         return true;
     }

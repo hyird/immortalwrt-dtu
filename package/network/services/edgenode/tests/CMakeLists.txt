@@ -199,7 +199,8 @@ if(EDGENODE_WS_TRANSPORT_TESTS)
         "${LIBEV_INCLUDE_DIR}" "${VPN_UCI_INCLUDE_DIR}")
     target_compile_options(edge_ws_firmware_test PRIVATE -ffunction-sections -fdata-sections)
     target_link_options(edge_ws_firmware_test PRIVATE -Wl,--gc-sections -Wl,--wrap=edge_process_run
-        -Wl,--wrap=edge_process_run_timeout -Wl,--wrap=unlink -Wl,--wrap=pwrite)
+        -Wl,--wrap=edge_process_run_timeout -Wl,--wrap=unlink -Wl,--wrap=pwrite
+        -Wl,--wrap=clock_gettime -Wl,--wrap=inotify_add_watch -Wl,--wrap=rename)
     target_link_libraries(edge_ws_firmware_test PRIVATE
         edgenode_nanopb edgenode_gateway_crypto "${LIBEV_LIBRARY}")
     add_test(NAME edge_ws_firmware COMMAND edge_ws_firmware_test)
@@ -208,7 +209,7 @@ if(EDGENODE_WS_TRANSPORT_TESTS)
         "${EDGENODE_ROOT}/src/edge_ws.c" "${EDGENODE_ROOT}/src/edge_retry.c"
         "${EDGENODE_ROOT}/src/edge_ws_modem.c" "${EDGENODE_ROOT}/src/edge_process.c"
         "${EDGENODE_ROOT}/src/edge_ws_heartbeat.c"
-        "${EDGENODE_ROOT}/src/edge_ws_report.c"
+        "${EDGENODE_ROOT}/src/edge_ws_report.c" "${EDGENODE_ROOT}/src/edge_protocol_catalog.c"
         "${EDGENODE_ROOT}/src/edge_report.c" "${EDGENODE_ROOT}/src/edge_ws_transport.c"
         "${EDGENODE_ROOT}/src/edge_device_runtime.c" "${EDGENODE_ROOT}/src/edge_acquisition.c"
         "${EDGENODE_ROOT}/src/edge_modem.c" "${EDGENODE_ROOT}/src/edge_traffic.c"
@@ -366,6 +367,27 @@ if(UNIX)
         find_library(GATEWAY_UBUS_LIBRARY ubus REQUIRED)
         find_library(GATEWAY_UBOX_LIBRARY ubox REQUIRED)
         find_package(json-c CONFIG REQUIRED)
+        if(EDGENODE_WS_TRANSPORT_TESTS)
+            # Exercise the actual WS -> publication -> writable path without starting the daemon.
+            set(receipt_sources ${EDGENODE_SRCS})
+            list(REMOVE_ITEM receipt_sources "${EDGENODE_ROOT}/src/main.c" "${EDGENODE_ROOT}/src/edge_syslog.c")
+            add_executable(edge_ws_receipts_test edge_ws_receipts_test.c ${receipt_sources})
+            target_compile_options(edge_ws_receipts_test PRIVATE -UNDEBUG)
+            target_compile_definitions(edge_ws_receipts_test PRIVATE
+                EDGE_RUNTIME_DIR="runtime" EDGE_PERSIST_DIR="persist" EDGE_DTU_CONFIG_ROOT="checkpoints"
+                EDGE_GATEWAY_MAP_PATH="map" EDGE_GATEWAY_CSV_PATH="map.csv" EDGE_LOG_SPACE_PATH=".")
+            target_include_directories(edge_ws_receipts_test PRIVATE "${EDGENODE_ROOT}/src"
+                "${LWS_INCLUDE_DIR}" "${LWS_CONFIG_INCLUDE_DIR}" "${GATEWAY_LIBEV_INCLUDE_DIR}"
+                "${GATEWAY_UCI_INCLUDE_DIR}" "${GATEWAY_UBUS_INCLUDE_DIR}")
+            target_link_libraries(edge_ws_receipts_test PRIVATE edgenode_nanopb edgenode_gateway_crypto
+                "${LWS_LIBRARY}" "${GATEWAY_LIBEV_LIBRARY}" "${GATEWAY_UCI_LIBRARY}"
+                "${GATEWAY_UBUS_LIBRARY}" "${GATEWAY_UBOX_LIBRARY}" json-c::json-c m)
+            if(UTIL_LIBRARY)
+                target_link_libraries(edge_ws_receipts_test PRIVATE "${UTIL_LIBRARY}")
+            endif()
+            add_test(NAME edge_ws_receipts COMMAND edge_ws_receipts_test)
+            set_tests_properties(edge_ws_receipts PROPERTIES TIMEOUT 10)
+        endif()
         add_executable(edge_modbus_gateway_config_test edge_modbus_gateway_config_test.c
             "${EDGENODE_ROOT}/src/edge_config.c"
             ${EDGENODE_NETWORK_SRCS} "${EDGENODE_ROOT}/src/edge_process.c"
@@ -502,8 +524,10 @@ if(UNIX)
     set_tests_properties(edge_acquisition edge_acquisition_recovery edge_acquisition_external_io
         PROPERTIES RESOURCE_LOCK edge_acquisition_test_logs)
     if(EDGENODE_GATEWAY_NETWORK_TESTS)
+        set(gateway_write_sources ${EDGENODE_ACQUISITION_TEST_SOURCES} ${EDGENODE_STORAGE_SRCS})
+        list(REMOVE_DUPLICATES gateway_write_sources)
         add_executable(edge_modbus_gateway_write_test edge_modbus_gateway_write_test.c
-            ${EDGENODE_ACQUISITION_TEST_SOURCES}
+            ${gateway_write_sources}
             "${EDGENODE_ROOT}/src/edge_app_acquisition.c" "${EDGENODE_ROOT}/src/edge_gateway.c"
             "${EDGENODE_ROOT}/src/edge_ws_gateway.c"
             ${EDGENODE_GATEWAY_SRCS}
@@ -511,9 +535,11 @@ if(UNIX)
         target_compile_options(edge_modbus_gateway_write_test PRIVATE
             -ffunction-sections -fdata-sections -UNDEBUG)
         target_link_options(edge_modbus_gateway_write_test PRIVATE
-            -Wl,--gc-sections -Wl,--wrap=accept4 -Wl,--wrap=bind -Wl,--wrap=send -Wl,--wrap=_exit)
+            -Wl,--gc-sections -Wl,--wrap=accept4 -Wl,--wrap=bind -Wl,--wrap=send -Wl,--wrap=_exit
+            -Wl,--wrap=rename)
         target_compile_definitions(edge_modbus_gateway_write_test PRIVATE
             EDGE_GATEWAY_MAP_PATH="map" EDGE_GATEWAY_CSV_PATH="map.csv"
+            EDGE_SPOOL_ROOT="spool" EDGE_DTU_CONFIG_ROOT="checkpoints"
             EDGE_LOG_ROOT="gateway-write-log" EDGE_LOG_SPACE_PATH=".")
         target_include_directories(edge_modbus_gateway_write_test PRIVATE
             "${EDGENODE_ROOT}/src" "${GATEWAY_LIBEV_INCLUDE_DIR}")
