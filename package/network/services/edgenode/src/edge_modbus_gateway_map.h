@@ -7,8 +7,9 @@
 typedef struct {
     uint8_t platform[16], device[16];
     char element[65];
-    bool active;
-    uint16_t hash_next, value_address, native_quality;
+    bool active, ambiguous_write;
+    uint8_t native_quality;
+    uint16_t hash_next, value_address;
     uint32_t timeout_sec;
     uint64_t native_bits, observed_at_ms, received_at_ms;
     edge_gateway_encoding encoding;

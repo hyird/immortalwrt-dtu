@@ -7,6 +7,8 @@
 #include <stdlib.h>
 #include <signal.h>
 #include <arpa/inet.h>
+#include <linux/rtnetlink.h>
+#include <net/if.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -272,20 +274,13 @@ static void sl651_send_report(int fd, uint8_t function, uint8_t serial, uint8_t 
     bytes[sizeof(bytes)-2] = (uint8_t)(crc >> 8U); bytes[sizeof(bytes)-1] = (uint8_t)crc;
     assert(write(fd, bytes, sizeof(bytes)) == (ssize_t)sizeof(bytes));
 }
-static void verify_sl651_commit(void) {
-    gateway_samples = 0;
-    sl651_allow_report = sl651_allow_command = false;
-    sl651_reports = sl651_results = sl651_images = sl651_raw_frames = 0;
-    int reservation = socket(AF_INET, SOCK_STREAM, 0); assert(reservation >= 0);
-    struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
-    assert(bind(reservation, (struct sockaddr *)&address, sizeof(address)) == 0);
-    socklen_t address_size = sizeof(address); assert(getsockname(reservation, (struct sockaddr *)&address, &address_size) == 0);
-    iot_edge_v1_ConfigItem values[5]; edge_runtime_config config = make_config(values);
+static edge_runtime_config make_sl651_config(iot_edge_v1_ConfigItem values[5], uint16_t port, unsigned mode) {
+    edge_runtime_config config = make_config(values);
     values[0].item.endpoint.protocol = iot_edge_v1_Protocol_PROTOCOL_SL651;
     values[0].item.endpoint.mode = iot_edge_v1_LinkMode_LINK_MODE_TCP_SERVER;
-    values[0].item.endpoint.port = ntohs(address.sin_port);
+    values[0].item.endpoint.port = port;
     values[1].item.device.protocol = iot_edge_v1_Protocol_PROTOCOL_SL651;
-    values[1].item.device.sl651_response_mode = 2;
+    values[1].item.device.sl651_response_mode = mode;
     strcpy(values[1].item.device.device_code, "0000000001"); strcpy(values[1].item.device.timezone, "+08:00");
     values[2] = (iot_edge_v1_ConfigItem)iot_edge_v1_ConfigItem_init_zero;
     values[2].kind = iot_edge_v1_ConfigItemKind_CONFIG_ITEM_SL651_ELEMENT;
@@ -305,6 +300,161 @@ static void verify_sl651_commit(void) {
     values[4].item.sl651_element.guide.size = 2;
     memset(values[4].item.sl651_element.guide.bytes, 0xF3, 2);
     config.item_count = 5;
+    return config;
+}
+
+typedef struct {
+    uint8_t report_id[16], raw_record_id[16], packet_id[16];
+    unsigned values, raw, rejected;
+    bool accept_raw;
+} sl651_link_fixture;
+
+static bool sl651_link_record(void *context, const uint8_t platform[16],
+                              const iot_edge_v1_TelemetryRecord *record) {
+    (void)platform;
+    sl651_link_fixture *fixture = context;
+    assert(record->part_count == 2 && record->report_id.size == 16 && record->record_id.size == 16);
+    if (!record->part_index) {
+        assert(record->values_count == 1 && ++fixture->values == 1);
+        memcpy(fixture->report_id, record->report_id.bytes, 16);
+        return true;
+    }
+    assert(record->part_index == 1 && record->raw_packet_ids_count == 1);
+    assert(record->raw_packet_ids[0]->size == 16 && !memcmp(fixture->report_id, record->report_id.bytes, 16));
+    if (!fixture->raw++) {
+        memcpy(fixture->raw_record_id, record->record_id.bytes, 16);
+        memcpy(fixture->packet_id, record->raw_packet_ids[0]->bytes, 16);
+    } else {
+        assert(!memcmp(fixture->raw_record_id, record->record_id.bytes, 16));
+        assert(!memcmp(fixture->packet_id, record->raw_packet_ids[0]->bytes, 16));
+    }
+    return fixture->accept_raw;
+}
+
+static bool sl651_link_command(void *context, const uint8_t platform[16],
+                               const iot_edge_v1_CommandResult *result) {
+    (void)platform;
+    sl651_link_fixture *fixture = context;
+    assert(result->state == iot_edge_v1_CommandState_COMMAND_STATE_REJECTED);
+    assert(!result->write_ack_missing && strstr(result->message, "SL651"));
+    ++fixture->rejected;
+    return true;
+}
+
+static void sl651_link_event(edge_acquisition_device *device, bool up) {
+    struct {
+        struct nlmsghdr header;
+        struct ifinfomsg info;
+        struct rtattr name;
+        char interface[4];
+    } event = {
+        .header = {.nlmsg_type = RTM_NEWLINK, .nlmsg_len = sizeof(event)},
+        .info = {.ifi_flags = up ? IFF_RUNNING : 0U},
+        .name = {.rta_type = IFLA_IFNAME, .rta_len = RTA_LENGTH(sizeof(event.interface))},
+        .interface = "lo",
+    };
+    int fds[2];
+    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, fds) == 0);
+    assert(send(fds[0], &event, sizeof(event), 0) == (ssize_t)sizeof(event));
+    edge_acq_drain_link_events(device, 1, fds[1]);
+    assert(device->link_state_known && device->link_up == up);
+    close(fds[0]);
+    close(fds[1]);
+}
+
+static void verify_sl651_link_loss(unsigned mode) {
+    sl651_link_fixture fixture = {0};
+    edge_acquisition *parent = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = sl651_link_record, .command = sl651_link_command}, .context = &fixture,
+    });
+    edge_acquisition *worker = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = telemetry, .command = command},
+    });
+    assert(parent && worker);
+    iot_edge_v1_ConfigItem items[5];
+    edge_runtime_config config = make_sl651_config(items, 12345, mode);
+    strcpy(items[0].item.endpoint.interface_name, "lo");
+    char error[256] = {0};
+    const uint64_t now = monotonic_ms();
+    assert(edge_acquisition_apply(worker, &config, now, error, sizeof(error)));
+    int ipc[2], station[2];
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0, ipc) == 0);
+    parent->worker_fd = ipc[0];
+    worker->worker_fd = ipc[1];
+    edge_acq_ipc_bind_worker(worker);
+    edge_acquisition_device *device = &worker->devices[0];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, station) == 0);
+    device->link->fd = station[0];
+    sl651_send_report(station[1], 0x32, 1, 3);
+    device->driver->tick(device, now);
+    bool stop = false;
+    assert(edge_acq_ipc_drain_events(parent) && fixture.values == 1 && fixture.raw == 1);
+    assert(edge_acq_ipc_control(worker, &stop)); /* Only the values reached the outbox. */
+    sl651_link_event(device, false);
+    assert(device->link->fd == -1);
+    close(station[1]);
+    sl651_link_event(device, true);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, station) == 0);
+    device->link->fd = station[0];
+    fixture.accept_raw = true;
+    device->driver->tick(device, now + 3000);
+    assert(edge_acq_ipc_drain_events(parent) && fixture.values == 1 && fixture.raw == 2);
+    assert(edge_acq_ipc_control(worker, &stop));
+    uint8_t bytes[64];
+    assert(recv(station[1], bytes, sizeof(bytes), MSG_DONTWAIT) < 0 && errno == EAGAIN);
+
+    fixture = (sl651_link_fixture){.accept_raw = true};
+    sl651_send_report(station[1], 0x32, 2, 3);
+    device->driver->tick(device, now + 6000);
+    assert(edge_acq_ipc_drain_events(parent) && fixture.values == 1 && fixture.raw == 1);
+    assert(edge_acq_ipc_control(worker, &stop) && edge_acq_ipc_control(worker, &stop));
+    if (mode == 2) {
+        assert(recv(station[1], bytes, sizeof(bytes), MSG_DONTWAIT) == 25 && bytes[15] == 2);
+        iot_edge_v1_CommandRequest request = iot_edge_v1_CommandRequest_init_zero;
+        set_id(&request.device_id, device->config->device_id.bytes);
+        request.has_start_before_ms = true;
+        request.values_count = 1;
+        strcpy(request.values[0].element_id, "write");
+        const edge_acq_command input = {
+            .request = &request, .platform_id = device->platform_id,
+            .start_before_monotonic_ms = now + 30000U, .mapping_valid_until_monotonic_ms = UINT64_MAX,
+            .command_clock_generation = command_clock_current_generation(worker, device->platform_id),
+        };
+        for (uint8_t i = 1; i <= 2; ++i) {
+            set_id(&request.command_id, (uint8_t[16]){i});
+            if (i == 1) {
+                /* A populated scalar is not present without has_expected. */
+                request.values[0].expected.kind = iot_edge_v1_ValueKind_VALUE_STRING;
+                request.values[0].expected.which_value = iot_edge_v1_ScalarValue_string_value_tag;
+                strcpy(request.values[0].expected.value.string_value, "12.34");
+            } else {
+                request.values[0].has_expected = true;
+                scalar_double(&request.values[0].expected, 1.0);
+            }
+            assert(edge_acq_ipc_command(parent, &input, error, sizeof(error)));
+            assert(edge_acq_ipc_control(worker, &stop));
+            assert(edge_acq_ipc_drain_events(parent) && fixture.rejected == i);
+        }
+    }
+    assert(recv(station[1], bytes, sizeof(bytes), MSG_DONTWAIT) < 0 && errno == EAGAIN);
+    close(station[1]);
+    close_fd(&parent->worker_fd);
+    close_fd(&worker->worker_fd);
+    edge_acquisition_destroy(worker);
+    edge_acquisition_destroy(parent);
+}
+
+static void verify_sl651_commit(void) {
+    gateway_samples = 0;
+    sl651_allow_report = sl651_allow_command = false;
+    sl651_reports = sl651_results = sl651_images = sl651_raw_frames = 0;
+    int reservation = socket(AF_INET, SOCK_STREAM, 0); assert(reservation >= 0);
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    assert(bind(reservation, (struct sockaddr *)&address, sizeof(address)) == 0);
+    socklen_t address_size = sizeof(address); assert(getsockname(reservation, (struct sockaddr *)&address, &address_size) == 0);
+    iot_edge_v1_ConfigItem values[5];
+    edge_runtime_config config = make_sl651_config(values, ntohs(address.sin_port), 2);
+    const uint8_t *device_id = values[1].item.device.device_id.bytes;
     edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
         .callbacks = {.telemetry = sl651_store_report, .command = sl651_store_command, .sample = gateway_sample},
     }); assert(acquisition);
@@ -3425,6 +3575,8 @@ static void verify_ipc_frame_boundaries(void) {
 
 static void verify_acquisition_audit_regressions(void) {
     verify_ipc_frame_boundaries();
+    verify_sl651_link_loss(1);
+    verify_sl651_link_loss(2);
     verify_swap_drains_other_platform_writes();
     verify_record_ids_without_entropy();
     verify_stopped_worker_not_renewed_by_dtu();

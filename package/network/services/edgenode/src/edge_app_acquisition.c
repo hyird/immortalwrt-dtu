@@ -85,6 +85,7 @@ static edge_apply_result prepare(edge_app *app, edge_session *replacement,
     };
     options.callbacks.sample = edge_gateway_sample;
     options.callbacks.command = route_result;
+    options.callbacks.is_local_command = edge_gateway_owns_result;
     plan->acquisition = edge_acquisition_create(&options);
     if (!plan->acquisition) {
         edge_set_error(error, error_size, "cannot allocate acquisition runtime");

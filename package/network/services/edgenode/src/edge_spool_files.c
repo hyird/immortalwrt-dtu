@@ -86,12 +86,18 @@ bool spool_file_publish(const spool_file *file) {
     return true;
 }
 
-uint8_t *spool_read_file(const char *path, size_t maximum, size_t *size) {
+uint8_t *spool_read_file(const char *path, size_t maximum, size_t *size, bool *invalid) {
     *size = 0U;
+    if (invalid != NULL)
+        *invalid = false;
     struct stat info;
-    if (stat(path, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size <= 0 ||
-        (uint64_t)info.st_size > maximum)
+    if (stat(path, &info) != 0)
         return NULL;
+    if (!S_ISREG(info.st_mode) || info.st_size <= 0 || (uint64_t)info.st_size > maximum) {
+        if (invalid != NULL)
+            *invalid = true;
+        return NULL;
+    }
     uint8_t *data = malloc((size_t)info.st_size);
     if (data == NULL)
         return NULL;

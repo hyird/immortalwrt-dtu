@@ -454,6 +454,7 @@ static void test_write_plans(void) {
     items[1].item.device.endpoint_id.size = 16;
     items[1].item.device.endpoint_id.bytes[0] = 3;
     items[1].item.device.enabled = true;
+    items[1].item.device.online_timeout_sec = 5;
     const char *types[] = {"BOOL","BOOL","INT16","UINT32","FLOAT32","INT64","UINT64","DOUBLE","FLOAT32"};
     for (unsigned i = 0; i < 9; ++i) {
         items[i+2].which_item = iot_edge_v1_ConfigItem_modbus_register_tag;
@@ -482,10 +483,10 @@ static void test_write_plans(void) {
         const size_t size = write_adu(request, i ? 16 : 6, addresses[i], quantities[i], values[i]);
         check_write_reply(gateway, request, size, 0);
         uint32_t cursor = 0;
-        CHECK(edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write) == 1);
+        CHECK(edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write, 1) == 1);
         CHECK(!strcmp(write.value, expected[i]) && !memcmp(write.platform_id, platform, 16) &&
               !memcmp(write.device_id, device, 16) && !write.external_io);
-        CHECK(edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write) == 0);
+        CHECK(edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write, 1) == 0);
         CHECK(read_native(gateway, 3, addresses[i], quantities[i], response) == 9 + 2 * quantities[i]);
         for (unsigned b = 9; b < 9 + 2 * quantities[i]; ++b) CHECK(response[b] == 0);
     }
@@ -495,10 +496,10 @@ static void test_write_plans(void) {
     check_write_reply(gateway, request, size, 0);
     uint32_t cursor = 0;
     for (unsigned i = 0; i < 3; ++i) {
-        CHECK(edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write) == 1);
+        CHECK(edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write, 1) == 1);
         CHECK(!strcmp(write.value, expected[i]));
     }
-    CHECK(edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write) == 0);
+    CHECK(edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write, 1) == 0);
     request[19] = 0x7f; request[20] = 0xc0; /* Float32 NaN after two valid targets. */
     check_write_reply(gateway, request, size, 3);
     const uint8_t nan[] = {0x7f,0xc0,0,0};
@@ -507,7 +508,7 @@ static void test_write_plans(void) {
     size = write_adu(request, 16, 13, 4, infinity); check_write_reply(gateway, request, size, 3);
     /* Read-only float data is ignored, even when the attempted bits are NaN. */
     size = write_adu(request, 16, 17, 2, nan); check_write_reply(gateway, request, size, 0);
-    cursor = 0; CHECK(!edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write));
+    cursor = 0; CHECK(!edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write, 1));
     const uint8_t replacement[] = {0xab,0xcd};
     size = write_adu(request, 6, 2, 1, replacement);
     check_write_reply(gateway, request, size, 4); /* Partial write has no valid history. */
@@ -517,25 +518,44 @@ static void test_write_plans(void) {
     sample.value.value.unsigned_value = 0x11223344;
     edge_modbus_gateway_update(gateway, platform, &sample, 1);
     check_write_reply(gateway, request, size, 0);
-    cursor = 0; CHECK(edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write) == 1);
+    cursor = 0; CHECK(edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write, 1) == 1);
     char merged[32]; snprintf(merged, sizeof(merged), "%u", 0x1122abcdU);
     CHECK(!strcmp(write.value, merged));
     CHECK(read_native(gateway, 3, 1, 2, response) == 13 &&
           word(response+9) == 0x1122 && word(response+11) == 0x3344);
-    sample.valid = false; edge_modbus_gateway_update(gateway, platform, &sample, 2);
-    check_write_reply(gateway, request, size, 4);
+    CHECK(edge_modbus_gateway_reply(gateway, request, size, response, 5000) == 12);
+    CHECK(edge_modbus_gateway_reply(gateway, request, size, response, 5001) == 9 &&
+          response[7] == 0x86 && response[8] == 4);
+    /* The first target completes just as the second target's untouched word expires. */
+    size = write_adu(request, 16, 0, 2, batch);
+    CHECK(edge_modbus_gateway_reply(gateway, request, size, response, 5000) == 12);
+    cursor = 0;
+    CHECK(edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write, 5000) == 1 &&
+          !strcmp(write.element_id, "write-2"));
+    CHECK(edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write, 5001) == -4);
+    CHECK(edge_modbus_gateway_reply(gateway, request, size, response, 5001) == 9 &&
+          response[7] == 0x90 && response[8] == 4);
+    size = write_adu(request, 16, 1, 2, values[1]);
+    CHECK(edge_modbus_gateway_reply(gateway, request, size, response, 5001) == 12);
+    cursor = 0;
+    CHECK(edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write, 5001) == 1 &&
+          !strcmp(write.value, expected[1]));
+    sample.valid = false; edge_modbus_gateway_update(gateway, platform, &sample, 5002);
+    size = write_adu(request, 6, 2, 1, replacement);
+    CHECK(edge_modbus_gateway_reply(gateway, request, size, response, 5002) == 9 &&
+          response[7] == 0x86 && response[8] == 4);
     const uint8_t on[] = {0xff,0};
     size = write_adu(request, 5, 0, 1, on); check_write_reply(gateway, request, size, 0);
-    cursor = 0; CHECK(edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write) == 1 &&
+    cursor = 0; CHECK(edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write, 1) == 1 &&
                       !strcmp(write.value, "1"));
     CHECK(read_native(gateway, 1, 0, 2, response) == 10 && response[9] == 0);
     size = write_adu(request, 5, 1, 1, on); check_write_reply(gateway, request, size, 0);
-    cursor = 0; CHECK(!edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write));
+    cursor = 0; CHECK(!edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write, 1));
     const uint8_t packed[] = {1,0};
     size = write_adu(request, 15, 0, 10, packed); check_write_reply(gateway, request, size, 0);
-    cursor = 0; CHECK(edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write) == 1 &&
+    cursor = 0; CHECK(edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write, 1) == 1 &&
                       !strcmp(write.value, "1"));
-    CHECK(!edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write));
+    CHECK(!edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write, 1));
     request[12] = 1; check_write_reply(gateway, request, size, 3);
     size = write_adu(request, 5, 0, 1, replacement); check_write_reply(gateway, request, size, 3);
     size = write_adu(request, 5, 65535, 1, on); check_write_reply(gateway, request, size, 0);
@@ -565,14 +585,103 @@ static void test_write_plans(void) {
     CHECK(edge_modbus_gateway_commit(gateway, path));
     size = write_adu(request, 5, 0, 1, on); check_write_reply(gateway, request, size, 0);
     cursor = 0;
-    CHECK(edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write) == 1 &&
+    CHECK(edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write, 1) == 1 &&
           write.external_io && !strcmp(write.element_id, "digital") && !strcmp(write.value, "1"));
     edge_modbus_gateway_free(gateway);
     items[2].item.external_io.kind = iot_edge_v1_ExternalIoKind_EXTERNAL_IO_DI;
     gateway = edge_modbus_gateway_prepare(path, &source, 1); CHECK(gateway);
     check_write_reply(gateway, request, size, 0);
-    cursor = 0; CHECK(!edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write));
+    cursor = 0; CHECK(!edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write, 1));
     edge_modbus_gateway_free(gateway); remove(path);
+}
+
+static void test_duplicate_identity(void) {
+    const char *path = "gateway-duplicate-test.map";
+    remove(path);
+    uint8_t platform[16] = {1};
+    iot_edge_v1_ConfigItem items[4] = {0};
+    items[0].which_item = iot_edge_v1_ConfigItem_endpoint_tag;
+    items[0].item.endpoint.endpoint_id.size = 16;
+    items[0].item.endpoint.endpoint_id.bytes[0] = 3;
+    items[0].item.endpoint.enabled = true;
+    items[1].which_item = iot_edge_v1_ConfigItem_device_tag;
+    iot_edge_v1_DeviceConfig *device = &items[1].item.device;
+    device->device_id.size = 16;
+    device->device_id.bytes[0] = 4;
+    device->endpoint_id.size = 16;
+    device->endpoint_id.bytes[0] = 3;
+    device->enabled = true;
+    device->protocol = iot_edge_v1_Protocol_PROTOCOL_MODBUS;
+    items[2].which_item = iot_edge_v1_ConfigItem_modbus_register_tag;
+    iot_edge_v1_ModbusRegisterConfig *reg = &items[2].item.modbus_register;
+    reg->device_id.size = 16;
+    reg->device_id.bytes[0] = 4;
+    strcpy(reg->element_id, "pressure");
+    strcpy(reg->register_type, "HOLDING_REGISTER");
+    strcpy(reg->data_type, "FLOAT32");
+    reg->quantity = 2;
+    reg->scale = 1;
+    reg->decimals = 1;
+    items[3] = items[2];
+    items[3].item.modbus_register.address = 20;
+    edge_runtime_config config = {.items = items, .item_count = 4};
+    edge_acquisition_source source = {.platform_id = platform, .config = &config};
+    iot_edge_v1_ModbusGatewayRequest page = {.limit = 2};
+    uint8_t request[260];
+    const uint8_t data[] = {0x3f, 0xc0, 0, 0};
+    const size_t size = write_adu(request, 16, 0, 2, data);
+    for (unsigned mask = 0; mask < 4; ++mask) {
+        reg->writable = (mask & 1) != 0;
+        items[3].item.modbus_register.writable = (mask & 2) != 0;
+        edge_modbus_gateway *gateway = edge_modbus_gateway_prepare(path, &source, 1);
+        CHECK(gateway && edge_modbus_gateway_commit(gateway, path));
+        check_write_reply(gateway, request, size, mask ? 4 : 0);
+        iot_edge_v1_ModbusGatewayResult result = iot_edge_v1_ModbusGatewayResult_init_zero;
+        CHECK(edge_modbus_gateway_points(gateway, platform, &config, true, true, &page, &result, 1));
+        CHECK(result.points_count == 2);
+        for (unsigned i = 0; i < 2; ++i) {
+            CHECK(result.points[i].has_mapping && !result.points[i].writable &&
+                  !strcmp(result.points[i].state, mask ? "ambiguous_write" : "active") &&
+                  !strcmp(result.points[i].source_address, i ? "HOLDING_REGISTER:20" : "HOLDING_REGISTER:0"));
+        }
+        edge_modbus_gateway_free(gateway);
+    }
+    /* Fixing the configuration reuses the old slot without a sticky write ban. */
+    config.item_count = 3;
+    edge_modbus_gateway *gateway = edge_modbus_gateway_prepare(path, &source, 1);
+    CHECK(gateway && !edge_modbus_gateway_dirty(gateway));
+    check_write_reply(gateway, request, size, 0);
+    uint32_t cursor = 0;
+    edge_modbus_gateway_write write;
+    CHECK(edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write, 1) == 1 &&
+          !strcmp(write.element_id, "pressure") && !strcmp(write.value, "1.5"));
+    edge_modbus_gateway_free(gateway);
+
+    /* Passive telemetry can share its element across function codes, even
+     * with the source flag set. It remains readable and write-ignored. */
+    device->protocol = iot_edge_v1_Protocol_PROTOCOL_SL651;
+    config.item_count = 4;
+    for (unsigned i = 2; i < 4; ++i) {
+        items[i] = (iot_edge_v1_ConfigItem)iot_edge_v1_ConfigItem_init_zero;
+        items[i].which_item = iot_edge_v1_ConfigItem_sl651_element_tag;
+        iot_edge_v1_Sl651ElementConfig *element = &items[i].item.sl651_element;
+        element->device_id.size = 16;
+        element->device_id.bytes[0] = 4;
+        strcpy(element->element_id, "pressure");
+        strcpy(element->encoding, "BCD");
+        strcpy(element->function_code, i == 2 ? "32" : "33");
+        element->length = 2;
+        element->writable = true;
+    }
+    gateway = edge_modbus_gateway_prepare(path, &source, 1);
+    CHECK(gateway);
+    check_write_reply(gateway, request, size, 0);
+    iot_edge_v1_ModbusGatewayResult result = iot_edge_v1_ModbusGatewayResult_init_zero;
+    CHECK(edge_modbus_gateway_points(gateway, platform, &config, true, true, &page, &result, 1));
+    CHECK(result.points_count == 2 && result.points[0].has_mapping && result.points[1].has_mapping &&
+          !strcmp(result.points[0].state, "active") && !strcmp(result.points[1].state, "active"));
+    edge_modbus_gateway_free(gateway);
+    remove(path);
 }
 
 static void test_scaled_write_plans(void) {
@@ -683,7 +792,7 @@ static void test_scaled_write_plans(void) {
             if (cases[c].raw) {
                 uint32_t cursor = 0;
                 edge_modbus_gateway_write write;
-                CHECK(edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write) == 1);
+                CHECK(edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write, 1) == 1);
                 CHECK(!strcmp(write.value, cases[c].raw));
                 if (c == 0) {
                     edge_acquisition_sample sample = {.valid = true};
@@ -694,7 +803,7 @@ static void test_scaled_write_plans(void) {
                     size = write_adu(request, 6, 0, 1, data);
                     check_write_reply(gateway, request, size, 0);
                     cursor = 0;
-                    CHECK(edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write) == 1 &&
+                    CHECK(edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write, 1) == 1 &&
                           !strcmp(write.value, "200"));
                 }
             }
@@ -724,7 +833,7 @@ static void test_scaled_write_plans(void) {
         if (meter[c].text) {
             uint32_t cursor = 0;
             edge_modbus_gateway_write write;
-            CHECK(edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write) == 1 &&
+            CHECK(edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write, 1) == 1 &&
                   !strcmp(write.value, meter[c].text));
         }
         edge_modbus_gateway_free(gateway);
@@ -754,7 +863,7 @@ static void test_unit_id(void) {
     uint32_t cursor = 0;
     edge_modbus_gateway_write write;
     request[6] = 1; request[7] = 6;
-    CHECK(edge_modbus_gateway_next_write(gateway, request, sizeof(request), &cursor, &write) == -4);
+    CHECK(edge_modbus_gateway_next_write(gateway, request, sizeof(request), &cursor, &write, 0) == -4);
     CHECK(edge_modbus_gateway_set_unit_id(gateway, 0));
     request[7] = 3;
     CHECK(edge_modbus_gateway_reply(gateway, request, sizeof(request), response, 0) == 11);
@@ -934,6 +1043,7 @@ int main(void) {
     test_derived_lifecycle();
     test_unit_id();
     test_write_plans();
+    test_duplicate_identity();
     test_scaled_write_plans();
     test_cross_platform_reorder();
     test_compact_lifecycle();

@@ -28,21 +28,34 @@ static bool load_outbox(edge_spool *spool, const char *directory) {
     DIR *input = opendir(directory);
     if (input == NULL)
         return errno == ENOENT;
-    struct dirent *entry;
-    while ((entry = readdir(input)) != NULL) {
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(input);
+        if (entry == NULL) {
+            const bool complete = errno == 0;
+            closedir(input);
+            return complete;
+        }
         uint8_t message_id[16];
         if (!edge_spool_parse_id(entry->d_name, message_id))
             continue;
         char path[232];
         size_t size = 0U;
         if (!spool_path(path, sizeof(path), directory, entry->d_name)) {
-            continue;
+            closedir(input);
+            return false;
         }
-        uint8_t *data = spool_read_file(path, EDGENODE_MAX_WS_MESSAGE, &size);
+        bool invalid;
+        uint8_t *data = spool_read_file(path, EDGENODE_MAX_WS_MESSAGE, &size, &invalid);
         iot_edge_v1_Envelope envelope;
-        const bool decoded = edge_protocol_decode(data, size, &envelope, NULL);
+        const char *error = NULL;
+        errno = 0;
+        const bool decoded = data && edge_protocol_decode(data, size, &envelope, &error);
+        /* Nanopb 0.4.9.1 reports pointer-field allocation failures through
+         * the decode stream, even for allocators that don't set errno. */
+        bool preserve = data == NULL ? !invalid :
+            !decoded && (errno == ENOMEM || (error && strcmp(error, "realloc failed") == 0));
         bool entry_ok = decoded && edge_protocol_same_id(&envelope.platform_id, spool->platform_id);
-        bool preserve = false;
         if (entry_ok) {
             const uint8_t *ack_id = envelope.message_id.bytes;
             size_t ack_id_size = envelope.message_id.size;
@@ -63,7 +76,9 @@ static bool load_outbox(edge_spool *spool, const char *directory) {
                 entry_ok = false;
             } else if (!edge_memory_outbox_put_priority(&spool->outbox, message_id, data, size, priority)) {
                 entry_ok = false;
-                preserve = priority;
+                /* Only the hard recovery limit permits dropping a regular
+                 * message. An allocation failure must abort recovery. */
+                preserve = priority || size <= spool->outbox.maximum_bytes - spool->outbox.bytes;
             }
         }
         if (decoded)
@@ -71,7 +86,7 @@ static bool load_outbox(edge_spool *spool, const char *directory) {
         if (preserve) {
             free(data);
             closedir(input);
-            syslog(LOG_ERR, "cannot restore protected outbox message: %s", path);
+            syslog(LOG_ERR, "cannot restore outbox message: %s", path);
             return false;
         }
         if (!entry_ok) {
@@ -82,8 +97,6 @@ static bool load_outbox(edge_spool *spool, const char *directory) {
         }
         free(data);
     }
-    closedir(input);
-    return true;
 }
 
 bool edge_spool_restore_outbox(edge_spool *spool, size_t maximum_bytes) {

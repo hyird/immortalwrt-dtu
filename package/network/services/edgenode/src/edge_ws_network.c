@@ -15,9 +15,9 @@ struct edge_ws_network_job {
     uint8_t request_id[16];
 };
 
-static void edge_ws_send_network_result(edge_session *session,
-                                 const uint8_t request_id[16], bool success,
-                                 bool rolled_back, const char *message) {
+static bool edge_ws_send_network_result(edge_session *session,
+                                        const uint8_t request_id[16], bool success,
+                                        bool rolled_back, const char *message) {
     if (!success || rolled_back)
         edge_log_local_fault(session->platform.config->id, NULL, 0U,
                              EDGE_LOCAL_FAULT_NETWORK_CONFIG,
@@ -25,23 +25,25 @@ static void edge_ws_send_network_result(edge_session *session,
     iot_edge_v1_Envelope *output = edge_ws_begin_message(session,
         iot_edge_v1_Envelope_network_config_result_tag);
     if (!output)
-        return;
+        return false;
     edge_protocol_set_id(&output->payload.network_config_result.request_id, request_id);
     output->payload.network_config_result.success = success;
     output->payload.network_config_result.rolled_back = rolled_back;
     edge_copy_text(output->payload.network_config_result.message,
               sizeof(output->payload.network_config_result.message), message);
-    edge_ws_send_envelope(session, output);
+    return edge_ws_send_envelope(session, output);
 }
 
-static void edge_ws_broadcast_network_result(edge_app *app,
-                                      const uint8_t request_id[16], bool success,
-                                      bool rolled_back, const char *message) {
+static bool edge_ws_broadcast_network_result(edge_app *app,
+                                             const uint8_t request_id[16], bool success,
+                                             bool rolled_back, const char *message) {
+    bool queued = false;
     for (size_t index = 0U; index < edge_app_settings(app)->platform_count; ++index) {
         edge_session *session = &edge_app_sessions(app)[index];
         if (session->websocket_open && session->identity.enrolled)
-            edge_ws_send_network_result(session, request_id, success, rolled_back, message);
+            queued |= edge_ws_send_network_result(session, request_id, success, rolled_back, message);
     }
+    return queued;
 }
 
 void edge_ws_arm_network_probe(edge_session *session) {
@@ -68,17 +70,18 @@ bool edge_ws_report_network_rollback(edge_app *app, const uint8_t *expected_id) 
     /* The completion handler owns the outcome until it can correlate the ID. */
     if (edge_app_network_job(app))
         return false;
-    uint8_t owner_platform_id[16];
-    uint8_t request_id[16];
+    edge_network_marker marker;
     bool restored;
-    if (!edge_network_take_rollback(owner_platform_id, request_id, &restored))
+    if (!edge_network_read_rollback(&marker, &restored))
         return false;
-    (void)owner_platform_id;
-    edge_ws_broadcast_network_result(app, request_id, false, restored,
-        restored ? "network configuration rolled back"
-                 : "network rollback failed; backup retained for recovery");
-    edge_ws_network_inventory_changed(app);
-    return expected_id != NULL && memcmp(expected_id, request_id, sizeof(request_id)) == 0;
+    if (edge_ws_broadcast_network_result(app, marker.request_id, false, restored,
+            restored ? "network configuration rolled back"
+                     : "network rollback failed; backup retained for recovery")) {
+        (void)edge_network_ack_rollback(&marker, restored);
+        edge_ws_network_inventory_changed(app);
+    }
+    /* A matching rollback supersedes the worker reply even while offline. */
+    return expected_id && !memcmp(expected_id, marker.request_id, sizeof(marker.request_id));
 }
 
 static void network_timer(struct ev_loop *loop, struct ev_timer *timer, int events) {

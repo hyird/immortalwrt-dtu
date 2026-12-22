@@ -219,6 +219,7 @@ void edge_ws_report_transport_writable(void *context) {
         session->terminal.on_writable(session);
     if (session->heartbeat.initial_pending)
         (void)send_heartbeat(session);
+    edge_ws_send_pending_modem_result(session);
 }
 
 void edge_ws_handle_hello_ack(edge_session *session, const iot_edge_v1_HelloAck *ack) {

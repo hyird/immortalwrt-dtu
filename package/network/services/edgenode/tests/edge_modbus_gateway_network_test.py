@@ -237,6 +237,24 @@ with tempfile.TemporaryDirectory(prefix="edge-gateway-", dir="build") as tempora
                 assert connection.recv(1) == b""
         assert half_closed(port, request(206, 3, 65535, 1))[9:] == b"\x00\x00"
         assert (half_close_directory / "writes.log").read_text().splitlines()[-1] == "short 42"
+    # Reuse a persisted map with a second physical address for each of two
+    # writable identities. Even a valid target before a conflict must not run.
+    with fixture(half_close_directory, "duplicate") as port:
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as connection:
+            assert read(connection, 3, 4, 3) == struct.pack(">HI", 0x1234, 0x12345678)
+            exception(connection, 5, 0, 0xff00, 4)
+            exception(connection, 6, 6, 4, 4)
+            for function, start, count, data in (
+                    (15, 0, 2, b"\x03"),
+                    (16, 4, 3, struct.pack(">HI", 42, 0x00030004))):
+                body = struct.pack(">BHHB", function, start, count, len(data)) + data
+                connection.sendall(struct.pack(">HHHB", 207, 0, len(body) + 1, 1) + body)
+                assert receive_adu(connection)[7:] == bytes([function | 0x80, 4])
+            assert (half_close_directory / "writes.log").read_bytes() == b""
+            packet = request(208, 6, 4, 42)
+            connection.sendall(packet)
+            assert receive_adu(connection) == packet
+            assert (half_close_directory / "writes.log").read_text() == "short 42\n"
     # A real per-process FD limit exercises accept's EMFILE path. Inject the
     # system-wide exhaustion/buffer errors once in the fixture, not production.
     # The original queued connection survives all resource-pressure retries.

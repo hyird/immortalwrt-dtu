@@ -59,7 +59,7 @@ void edge_acq_execute_command(edge_acquisition *acquisition, const edge_acq_comm
                            : iot_edge_v1_CommandState_COMMAND_STATE_REJECTED;
     result.write_ack_missing = started && !device->runtime.write_ack_received;
     result.completed_at_ms = edge_realtime_ms();
-    edge_copy_text(result.message, sizeof(result.message), error);
+    edge_copy_text(result.message, sizeof(result.message), error[0] ? error : "device command rejected");
     edge_log_local_fault(platform, input->device_id, device ? (unsigned)device->config->protocol : 0U,
                          EDGE_LOCAL_FAULT_COMMAND, started ? 2U : 0U);
     (void)acquisition->callbacks.command(acquisition->callback_context, platform, &result);

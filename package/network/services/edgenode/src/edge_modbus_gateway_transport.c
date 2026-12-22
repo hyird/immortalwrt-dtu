@@ -100,13 +100,14 @@ static void next_write(edge_gateway_client *client) {
     edge_modbus_gateway_server *server = client->server;
     if (!client_connected(client))
         return;
-    if (edge_monotonic_ms() >= client->deadline_ms) {
+    const uint64_t now_ms = edge_monotonic_ms();
+    if (now_ms >= client->deadline_ms) {
         close_client(client);
         return;
     }
     edge_modbus_gateway_write write;
     const int next = edge_modbus_gateway_next_write(server->gateway, client->input,
-                                                     client->used, &client->cursor, &write);
+        client->used, &client->cursor, &write, now_ms);
     if (next <= 0) {
         respond(client, next < 0 ? (uint8_t)-next : 0);
         return;
@@ -227,8 +228,9 @@ static void client_ready(struct ev_loop *loop, ev_io *watcher, int events) {
         target = 6 + length;
         if (client->used != target)
             return;
+        const uint64_t now_ms = edge_monotonic_ms();
         client->output_size = edge_modbus_gateway_reply(
-            client->server->gateway, client->input, client->used, client->output, edge_monotonic_ms());
+            client->server->gateway, client->input, client->used, client->output, now_ms);
         if (!client->output_size) {
             close_client(client);
             return;
@@ -240,13 +242,13 @@ static void client_ready(struct ev_loop *loop, ev_io *watcher, int events) {
             uint32_t cursor = 0;
             edge_modbus_gateway_write write;
             const int next = edge_modbus_gateway_next_write(client->server->gateway,
-                client->input, client->used, &cursor, &write);
+                client->input, client->used, &cursor, &write, now_ms);
             if (next < 0) {
                 respond(client, (uint8_t)-next);
             } else if (!next) {
                 respond(client, 0); /* Read-only/unmapped writes are valid no-ops. */
             } else {
-                client->deadline_ms = edge_monotonic_ms() + 30000U;
+                client->deadline_ms = now_ms + 30000U;
                 ev_timer_again(loop, &client->deadline);
                 client->queued = true;
                 pump_writes(client->server);

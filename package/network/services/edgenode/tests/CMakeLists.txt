@@ -192,6 +192,7 @@ if(EDGENODE_WS_TRANSPORT_TESTS)
     set_tests_properties(edge_ws_firmware PROPERTIES TIMEOUT 5)
     add_executable(edge_ws_heartbeat_test edge_ws_heartbeat_test.c ${app_services}
         "${EDGENODE_ROOT}/src/edge_ws.c"
+        "${EDGENODE_ROOT}/src/edge_ws_modem.c" "${EDGENODE_ROOT}/src/edge_process.c"
         "${EDGENODE_ROOT}/src/edge_ws_heartbeat.c"
         "${EDGENODE_ROOT}/src/edge_ws_report.c"
         "${EDGENODE_ROOT}/src/edge_report.c" "${EDGENODE_ROOT}/src/edge_ws_transport.c"
@@ -204,7 +205,7 @@ if(EDGENODE_WS_TRANSPORT_TESTS)
         "${EDGENODE_ROOT}/src" "${LWS_INCLUDE_DIR}" "${LWS_CONFIG_INCLUDE_DIR}"
         "${LIBEV_INCLUDE_DIR}" "${VPN_UCI_INCLUDE_DIR}" "${MBEDTLS_INCLUDE_DIR}")
     target_compile_options(edge_ws_heartbeat_test PRIVATE -ffunction-sections -fdata-sections)
-    target_link_options(edge_ws_heartbeat_test PRIVATE -Wl,--gc-sections)
+    target_link_options(edge_ws_heartbeat_test PRIVATE -Wl,--gc-sections -Wl,--wrap=edge_modem_control)
     target_link_libraries(edge_ws_heartbeat_test PRIVATE edgenode_nanopb edgenode_gateway_crypto "${LIBEV_LIBRARY}")
     add_test(NAME edge_ws_heartbeat COMMAND edge_ws_heartbeat_test)
     set_tests_properties(edge_ws_heartbeat PROPERTIES TIMEOUT 5)
@@ -386,6 +387,10 @@ if(UNIX)
         ${EDGENODE_STORAGE_SRCS})
     target_include_directories(edge_spool_io_test PRIVATE "${EDGENODE_ROOT}/src")
     target_link_libraries(edge_spool_io_test PRIVATE edgenode_nanopb edgenode_gateway_crypto)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_link_options(edge_spool_io_test PRIVATE
+            -Wl,--wrap=open -Wl,--wrap=read -Wl,--wrap=malloc -Wl,--wrap=realloc)
+    endif()
     target_compile_definitions(edge_spool_io_test PRIVATE EDGE_SPOOL_ROOT="spool-io" EDGE_DTU_CONFIG_ROOT="checkpoints-io")
     add_test(NAME edge_spool_io COMMAND edge_spool_io_test)
     add_executable(edge_dtu_fixture edge_dtu_fixture.c "${EDGENODE_ROOT}/src/edge_dtu.c")
@@ -467,7 +472,7 @@ if(UNIX)
         target_compile_options(edge_modbus_gateway_write_test PRIVATE
             -ffunction-sections -fdata-sections -UNDEBUG)
         target_link_options(edge_modbus_gateway_write_test PRIVATE
-            -Wl,--gc-sections -Wl,--wrap=accept4 -Wl,--wrap=bind)
+            -Wl,--gc-sections -Wl,--wrap=accept4 -Wl,--wrap=bind -Wl,--wrap=send)
         target_compile_definitions(edge_modbus_gateway_write_test PRIVATE
             EDGE_GATEWAY_MAP_PATH="map" EDGE_GATEWAY_CSV_PATH="map.csv"
             EDGE_LOG_ROOT="gateway-write-log" EDGE_LOG_SPACE_PATH=".")

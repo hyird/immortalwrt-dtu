@@ -253,10 +253,15 @@ void edge_acq_fill_point_value(edge_acquisition_device *device, edge_acquisition
 
 edge_acquisition_point *edge_acq_find_point(edge_acquisition_device *device,
                                             const char *element_id) {
-    for (size_t i = 0; i < device->point_count; ++i)
-        if (!strcmp(edge_point_describe(device->points[i].item).element_id, element_id))
-            return &device->points[i];
-    return NULL;
+    edge_acquisition_point *match = NULL;
+    for (size_t i = 0; i < device->point_count; ++i) {
+        if (strcmp(edge_point_describe(device->points[i].item).element_id, element_id))
+            continue;
+        if (match)
+            return NULL;
+        match = &device->points[i];
+    }
+    return match;
 }
 
 /* Command readback compares the wire bytes even if local decoding fails.
@@ -605,7 +610,7 @@ bool edge_acq_build_write_command(edge_acquisition *acquisition, edge_acquisitio
     const edge_acquisition_point *point = edge_acq_find_point(device, value->element_id);
     const edge_point_view config = point ? edge_point_describe(point->item) : (edge_point_view){0};
     if (!config.writable) {
-        edge_set_error(error, error_size, "command element is missing or not writable");
+        edge_set_error(error, error_size, "command element is missing, ambiguous or not writable");
         return false;
     }
     if (!value->has_expected ||

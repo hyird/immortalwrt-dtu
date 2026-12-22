@@ -31,10 +31,11 @@ void edge_modbus_gateway_write_result(edge_modbus_gateway_server *server,
     const uint8_t command_id[16], bool success);
 /* The request is structurally/range/conversion validated by reply; cursor starts
  * at zero. 1 yields the next writable target, 0 finishes, negatives are exception
- * codes. Enumeration and validation have no I/O or cache mutation. */
+ * codes. Pass current monotonic time on each dispatch to recheck partial writes.
+ * Enumeration and validation have no I/O or cache mutation. */
 int edge_modbus_gateway_next_write(const edge_modbus_gateway *gateway,
     const uint8_t *request, size_t size, uint32_t *cursor,
-    edge_modbus_gateway_write *write);
+    edge_modbus_gateway_write *write, uint64_t now_ms);
 
 /* Read the saved order and prepare compact views without modifying the file.
  * Removed identities retain only sorting tokens, not primary addresses.

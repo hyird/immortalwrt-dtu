@@ -206,7 +206,7 @@ struct edge_sl651_session {
     uint64_t token, next_token, publication_deadline;
     uint64_t now;
     uint8_t time[6];
-    bool querying, report_matches, report_confirm, command_requested, command_persisted;
+    bool querying, report_matches, command_requested, command_persisted;
     uint8_t command_id[16], query_function;
     uint8_t query[EDGE_SL651_FRAME_MAX];
     size_t query_size;
@@ -257,19 +257,38 @@ edge_sl651_session *edge_sl651_create(unsigned mode, const uint8_t station[5],
     s->next_token = 1;
     return s;
 }
+static bool report_final(const edge_sl651_session *s) {
+    return s->report.total || s->report.ending == 3;
+}
+static void report_free(edge_sl651_session *s) {
+    free(s->report_body);
+    free(s->report_raw);
+    s->report_body = s->report_raw = NULL;
+    s->report_raw_size = 0;
+    s->awaiting_commit = s->report_submitted = s->command_requested = false;
+}
+void edge_sl651_disconnect(edge_sl651_session *s) {
+    if (!s)
+        return;
+    /* A final response needs only local commits. A continuation still needs
+     * the old station connection and cannot be completed on a new one. */
+    if (!s->awaiting_commit || !s->report_matches || !report_final(s)) {
+        query_finish(s, false, "SL651 disconnected");
+        s->report_matches = false;
+    }
+    if (!s->awaiting_commit || !s->report.total)
+        packets_free(s);
+    s->bound = s->quarantined = false;
+    s->receive_size = 0;
+    s->seen_count = s->seen_next = 0;
+}
 void edge_sl651_reset(edge_sl651_session *s) {
     if (!s)
         return;
-    query_finish(s, false, "SL651 disconnected");
-    packets_free(s);
-    free(s->report_body);
-    free(s->report_raw);
-    s->report_raw = NULL;
-    s->report_raw_size = 0;
-    s->report_body = NULL;
-    s->bound = s->quarantined = s->awaiting_commit = s->report_submitted = false;
-    s->receive_size = 0;
-    s->seen_count = s->seen_next = 0;
+    if (s->command_requested)
+        s->querying = false;
+    report_free(s);
+    edge_sl651_disconnect(s);
 }
 void edge_sl651_destroy(edge_sl651_session *s) {
     if (s) {
@@ -344,7 +363,6 @@ static void submit(edge_sl651_session *s, const edge_sl651_frame *f, uint8_t *bo
     s->token = s->next_token++;
     s->publication_deadline = s->now + 3000;
     s->report_matches = s->querying && s->query_function == f->function;
-    s->report_confirm = false;
     s->report_submitted = s->callbacks.report(s->context, s->token, &s->report);
 }
 static void consume_frame(edge_sl651_session *s, const edge_sl651_frame *f) {
@@ -494,19 +512,38 @@ void edge_sl651_receive(edge_sl651_session *s, const uint8_t *p, size_t n, uint6
     memcpy(s->time, time, 6);
     if (n > sizeof(s->receive) - s->receive_size) {
         sl651_fault(s, EDGE_SL651_FAULT_OVERFLOW);
-        edge_sl651_reset(s);
+        edge_sl651_disconnect(s);
         return;
     }
     memcpy(s->receive + s->receive_size, p, n);
     s->receive_size += n;
     drain(s);
 }
+static void acknowledge_report(edge_sl651_session *s, bool final) {
+    if ((s->mode == 2 || s->report.total || s->report_matches) &&
+        s->report.function != 0x2F)
+        (void)confirm(s, &s->report, final ? 4 : 6, 0);
+    if (s->report_matches && !final) {
+        /* A lost next response is recovered by repeating this ACK, not ENQ. */
+        s->query_size = edge_sl651_confirm(&s->report, 6, 0, s->time, s->query, sizeof(s->query));
+        s->retries = 0;
+        s->query_deadline = s->now + s->timeout;
+    }
+    s->seen_confirm[s->seen_next] = s->report_matches;
+    uint8_t *seen = s->seen[s->seen_next];
+    seen[0] = s->report.function;
+    memcpy(seen + 1, s->report.body, 8);
+    memcpy(s->seen_acquisitions[s->seen_next], s->report.acquisition_id, 16);
+    s->seen_next = (s->seen_next + 1) % 64;
+    if (s->seen_count < 64)
+        ++s->seen_count;
+}
 void edge_sl651_commit(edge_sl651_session *s, uint64_t token, uint64_t now, const uint8_t time[6]) {
     if (!s || !s->awaiting_commit || s->token != token)
         return;
     s->now = now;
     memcpy(s->time, time, 6);
-    bool final = s->report.total || s->report.ending == 3;
+    const bool final = report_final(s);
     if (s->report_matches && final && !s->command_persisted) {
         if (!s->command_requested && s->callbacks.command) {
             s->command_requested = true;
@@ -516,33 +553,16 @@ void edge_sl651_commit(edge_sl651_session *s, uint64_t token, uint64_t now, cons
     }
     if (s->report_matches && final)
         s->querying = false;
-    if ((s->mode == 2 || s->report.total || s->report_matches || s->report_confirm) &&
-        s->report.function != 0x2F)
-        (void)confirm(s, &s->report, final ? 4 : 6, 0);
-    if (s->report_matches && !final) {
-        /* A lost next response is recovered by repeating this ACK, not ENQ. */
-        s->query_size = edge_sl651_confirm(&s->report, 6, 0, s->time, s->query, sizeof(s->query));
-        s->retries = 0;
-        s->query_deadline = now + s->timeout;
-    }
-    s->seen_confirm[s->seen_next] = s->report_matches || s->report_confirm;
-    uint8_t *seen = s->seen[s->seen_next];
-    seen[0] = s->report.function;
-    memcpy(seen + 1, s->report.body, 8);
-    memcpy(s->seen_acquisitions[s->seen_next], s->report.acquisition_id, 16);
-    s->seen_next = (s->seen_next + 1) % 64;
-    if (s->seen_count < 64)
-        ++s->seen_count;
-    free(s->report_body);
-    s->report_body = NULL;
-    free(s->report_raw);
-    s->report_raw = NULL;
-    s->report_raw_size = 0;
-    s->awaiting_commit = s->report_submitted = false;
+    /* No frame can rebind the session while this report blocks drain(). */
+    if (s->bound)
+        acknowledge_report(s, final);
+    else
+        packets_free(s);
+    report_free(s);
     drain(s);
 }
 void edge_sl651_tick(edge_sl651_session *s, uint64_t now, const uint8_t time[6]) {
-    if (!s)
+    if (!s || s->command_requested)
         return;
     s->now = now;
     memcpy(s->time, time, 6);
@@ -625,6 +645,6 @@ void edge_sl651_command_committed(edge_sl651_session *s, const uint8_t id[16], u
 }
 
 void edge_sl651_quarantine(edge_sl651_session *s) {
-    if (s)
+    if (s && s->bound)
         s->quarantined = true;
 }

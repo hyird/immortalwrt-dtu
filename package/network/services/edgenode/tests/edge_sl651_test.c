@@ -169,9 +169,62 @@ static void test_missing_packets_and_timeout(void) {
     assert(fault_counts[EDGE_SL651_FAULT_OVERFLOW] == 1U);
     edge_sl651_destroy(s);
 }
+static void test_disconnected_query(void) {
+    const uint8_t station[5] = {0, 0, 0, 0, 1}, time[6] = {0x24, 1, 2, 3, 4, 5};
+    const uint8_t id[16] = {7}, body[10] = {0, 2, 0x24, 1, 2, 3, 4, 5, 0x12, 0x34};
+    edge_sl651_callbacks callbacks = {send_bytes, report, command, trace_packet, record_fault};
+    edge_sl651_session *s = edge_sl651_create(3, station, callbacks, NULL);
+    uint8_t input[64], frames[2][64], ids[2][16];
+    size_t n = upstream(input, 0x32, 3, 1);
+    edge_sl651_receive(s, input, n, 1000, time);
+    edge_sl651_commit(s, token, 1000, time);
+    assert(edge_sl651_query(s, id, 0x32, NULL, 0, 1001, 100, time));
+    reports = commands = failures = 0;
+    sent_size = 0;
+    const size_t sizes[] = {packet(frames[0], 2, 1, 0x17, body, 8),
+                            packet(frames[1], 2, 2, 3, body + 8, 2)};
+    for (size_t i = 0; i < 2; ++i)
+        edge_sl651_receive(s, frames[i], sizes[i], 1002, time);
+    assert(reports == 1 && edge_sl651_report_frame_count(s) == 2);
+    const uint64_t pending = token;
+    for (size_t i = 0; i < 2; ++i)
+        memcpy(ids[i], edge_sl651_report_packet_id(s, i), 16);
+    /* Buffered bytes after the complete report belong to the old socket. */
+    edge_sl651_receive(s, input, n, 1003, time);
+    edge_sl651_disconnect(s);
+    edge_sl651_tick(s, 4002, time);
+    assert(reports == 2 && token == pending && !memcmp(reported_acquisition, id, 16));
+    for (size_t i = 0; i < 2; ++i) {
+        const uint8_t *raw;
+        size_t size;
+        assert(edge_sl651_report_frame(s, i, &raw, &size));
+        assert(size == sizes[i] && !memcmp(raw, frames[i], size));
+        assert(!memcmp(ids[i], edge_sl651_report_packet_id(s, i), 16));
+    }
+    edge_sl651_commit(s, pending, 4003, time);
+    assert(commands == 1 && !failures && !edge_sl651_ready(s));
+    edge_sl651_disconnect(s);
+    edge_sl651_tick(s, 8000, time);
+    edge_sl651_command_committed(s, id, 8001, time);
+    assert(!sent_size && !failures && commands == 1 && reports == 2 && edge_sl651_ready(s));
+    assert(!edge_sl651_query(s, id, 0x37, NULL, 0, 8002, 100, time));
+
+    edge_sl651_receive(s, input, n, 8003, time);
+    edge_sl651_commit(s, token, 8003, time);
+    assert(edge_sl651_query(s, id, 0x37, NULL, 0, 8004, 100, time));
+    sent_size = 0;
+    n = upstream(input, 0x37, 0x17, 3);
+    edge_sl651_receive(s, input, n, 8005, time);
+    edge_sl651_disconnect(s);
+    edge_sl651_commit(s, token, 8006, time);
+    edge_sl651_tick(s, 9000, time);
+    assert(failures == 1 && commands == 1 && !sent_size && edge_sl651_ready(s));
+    edge_sl651_destroy(s);
+}
 int main(void) {
     test_control_request_classification();
     test_missing_packets_and_timeout();
+    test_disconnected_query();
     const uint8_t station[5] = {0, 0, 0, 0, 1}, time[6] = {0x24, 1, 2, 3, 4, 5};
     for (unsigned mode = 1; mode <= 4; ++mode) {
         reports = commands = 0;

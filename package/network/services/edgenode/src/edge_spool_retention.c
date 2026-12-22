@@ -54,7 +54,7 @@ static edge_spool *find_active_spool(const uint8_t platform_id[16]) {
 
 static bool protected_outbox_message(const char *path) {
     size_t size = 0;
-    uint8_t *bytes = spool_read_file(path, EDGENODE_MAX_WS_MESSAGE, &size);
+    uint8_t *bytes = spool_read_file(path, EDGENODE_MAX_WS_MESSAGE, &size, NULL);
     iot_edge_v1_Envelope *envelope = calloc(1, sizeof(*envelope));
     const char *error = NULL;
     bool protected = true;

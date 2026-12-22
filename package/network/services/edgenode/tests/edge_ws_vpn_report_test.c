@@ -28,7 +28,7 @@ static bool blocked, network_ready, transaction_pending, link_up;
 static unsigned collected, delivered[2];
 static bool seen_up[2], seen_vpn[2];
 static int notify_fd;
-static bool rollback_ready;
+static bool rollback_ready, job_rejected;
 static unsigned applied[2], restored[2], rejected[2], probes[2];
 static const uint8_t change_id[16] = {42};
 
@@ -107,13 +107,17 @@ bool edge_network_start(const iot_edge_v1_NetworkConfigRequest *request,
     assert(notify_fd >= 0);
     return true;
 }
-bool edge_network_take_rollback(uint8_t owner[16], uint8_t id[16], bool *success) {
+bool edge_network_read_rollback(edge_network_marker *marker, bool *success) {
     if (!rollback_ready)
         return false;
-    rollback_ready = false;
-    memcpy(owner, application->sessions[0].platform.config->id, 16);
-    memcpy(id, change_id, 16);
+    memcpy(marker->platform_id, application->sessions[0].platform.config->id, 16);
+    memcpy(marker->request_id, change_id, 16);
     *success = true;
+    return true;
+}
+bool edge_network_ack_rollback(const edge_network_marker *marker, bool success) {
+    assert(rollback_ready && success && !memcmp(marker->request_id, change_id, 16));
+    rollback_ready = false;
     return true;
 }
 bool edge_network_probe_ready(const uint8_t owner[16], uint8_t id[16]) {
@@ -127,7 +131,9 @@ void edge_log_local_fault(const uint8_t platform[16], const uint8_t device[16], 
     (void)platform; (void)device; (void)protocol; (void)fault; (void)reason;
 }
 void edge_log_write(const char *level, const char *source, const char *message, const char *detail) {
-    (void)level; (void)source; (void)message; (void)detail;
+    (void)level;
+    if (!strcmp(source, "task") && !strcmp(message, "network-config"))
+        job_rejected = strstr(detail, "state=rejected") != NULL;
 }
 static void expect_delivered(unsigned first, unsigned second) {
     assert(delivered[0] == first && delivered[1] == second);
@@ -165,6 +171,36 @@ static void network_job_checks(edge_app *app) {
     complete_change(app, false);
     assert(!rollback_ready && restored[0] == 1 && restored[1] == 1);
     assert(rejected[0] == 1 && !rejected[1]);
+
+    /* The watchdog can finish before the worker reply is processed. Neither
+     * job completion nor a pending-enrollment heartbeat may drop the result. */
+    edge_session *peer = &app->sessions[1];
+    edge_ws_handle_network_config(owner, &request);
+    owner->identity.enrolled = false;
+    peer->websocket_open = false;
+    rollback_ready = true;
+    job_rejected = false;
+    complete_change(app, true);
+    assert(job_rejected && rollback_ready);
+    assert(!edge_ws_report_network_rollback(app, NULL) && rollback_ready);
+    assert(restored[0] == 1 && restored[1] == 1);
+    owner->identity.enrolled = true;
+    blocked = true;
+    (void)edge_ws_report_network_rollback(app, NULL);
+    assert(rollback_ready);
+    blocked = false;
+    peer->websocket_open = true;
+    (void)edge_ws_report_network_rollback(app, NULL);
+    assert(!rollback_ready && restored[0] == 2 && restored[1] == 2);
+    (void)edge_ws_report_network_rollback(app, NULL);
+    assert(restored[0] == 2 && restored[1] == 2);
+
+    /* A pending heartbeat can still notify another enrolled platform. */
+    owner->identity.enrolled = false;
+    rollback_ready = true;
+    (void)edge_ws_report_network_rollback(app, NULL);
+    assert(!rollback_ready && restored[0] == 2 && restored[1] == 3);
+    owner->identity.enrolled = true;
 
     edge_ws_handle_network_config(owner, &request);
     owner->identity.epoch = 2; /* re-enrolled before pending was visible */

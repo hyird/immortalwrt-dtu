@@ -26,7 +26,7 @@ struct edge_acquisition_sl651_state {
     pb_bytes_array_t *request;
     uint64_t token;
     bool report_encoded;
-    bool report_raw;
+    bool report_raw, report_has_request;
     uint32_t parts;
     bool committed[SL651_PARTS_MAX];
     uint8_t record_ids[SL651_PARTS_MAX][16];
@@ -338,7 +338,7 @@ static bool sl651_report_plan(sl651_report *report) {
         report->result = EDGE_LOCAL_REPORT_EMPTY;
         return false;
     }
-    if (sl->report_raw && sl->query_active)
+    if (sl->report_has_request)
         report->request = sl->request;
     size_t space = 0, largest = 0;
     for (size_t i = 0; i < frames; ++i) {
@@ -451,6 +451,7 @@ static bool edge_acq_sl651_report(void *context, uint64_t token, const edge_sl65
     if (sl->token != token) {
         sl->report_encoded = false;
         sl->report_raw = device->raw_telemetry;
+        sl->report_has_request = sl->report_raw && sl->query_active;
     }
     sl651_report report = {.device = device, .frame = frame, .result = EDGE_LOCAL_REPORT_ALLOCATION};
     report.record.observed_at_ms = sl651_observed(device, frame->body);
@@ -539,7 +540,7 @@ static void edge_acq_sl651_poll(edge_acquisition_device *device, uint64_t now) {
         close_fd(&device->link->fd);
         for (size_t i = 0; i < count; ++i)
             if (devices[i].sl651 && devices[i].link == device->link)
-                edge_sl651_reset(devices[i].sl651->session);
+                edge_sl651_disconnect(devices[i].sl651->session);
         return;
     }
     for (size_t i = 0; i < count; ++i) {
@@ -660,8 +661,10 @@ static bool passive_submit(edge_acquisition *acquisition, edge_acquisition_devic
     for (pb_size_t i = 0; i < request->values_count; ++i) {
         const iot_edge_v1_CommandValue *value = &request->values[i];
         if (!value->has_expected ||
-            value->expected.which_value != iot_edge_v1_ScalarValue_string_value_tag)
+            value->expected.which_value != iot_edge_v1_ScalarValue_string_value_tag) {
+            edge_set_error(error, error_size, "SL651 command requires a string expected value");
             return false;
+        }
         for (size_t j = 0; j < device->point_count; ++j) {
             const iot_edge_v1_Sl651ElementConfig *element =
                 &device->points[j].item->item.sl651_element;
@@ -693,8 +696,10 @@ static bool passive_submit(edge_acquisition *acquisition, edge_acquisition_devic
                 }
                 offset = element->byte_offset - 8;
             } else {
-                if (element->guide.size > sizeof(body) - size)
+                if (element->guide.size > sizeof(body) - size) {
+                    edge_set_error(error, error_size, "SL651 command guide exceeds frame limit");
                     return false;
+                }
                 memcpy(body + size, element->guide.bytes, element->guide.size);
                 offset += element->guide.size;
             }
@@ -716,8 +721,10 @@ static bool passive_submit(edge_acquisition *acquisition, edge_acquisition_devic
         }
     char *end;
     unsigned long code = strtoul(function, &end, 16);
-    if (strlen(function) != 2 || *end || code > 255)
+    if (strlen(function) != 2 || *end || code > 255) {
+        edge_set_error(error, error_size, "invalid SL651 command function code");
         return false;
+    }
     size_t count;
     edge_acquisition_device *devices = edge_acq_devices(device->owner, &count);
     for (size_t i = 0; i < count; ++i) {
@@ -849,7 +856,7 @@ static bool passive_pending(const edge_acquisition_device *device, bool taking_p
 }
 
 static void passive_reset(edge_acquisition_device *device) {
-    edge_sl651_reset(device->sl651->session);
+    edge_sl651_disconnect(device->sl651->session);
 }
 
 static void edge_acq_sl651_commit_command(edge_acquisition_device *device, const uint8_t id[16]) {

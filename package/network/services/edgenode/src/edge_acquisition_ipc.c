@@ -470,12 +470,12 @@ bool edge_acq_ipc_control(edge_acquisition *acquisition, bool *stop) {
     return true;
 }
 
-static void commit_id(edge_acquisition *acquisition, edge_acquisition_message_type type,
+static bool commit_id(edge_acquisition *acquisition, edge_acquisition_message_type type,
                       const uint8_t platform[16], const uint8_t device_id[16], const uint8_t id[16]) {
     edge_acquisition_message *reply = begin_message(acquisition, type, platform, 16U);
     memcpy(reply->device_id, device_id, 16U);
     memcpy(reply->payload.telemetry, id, 16U);
-    (void)transmit(acquisition, MSG_DONTWAIT);
+    return transmit(acquisition, MSG_DONTWAIT);
 }
 
 static void receive_record(edge_acquisition *acquisition, const edge_acquisition_message *message) {
@@ -504,16 +504,35 @@ static void receive_record(edge_acquisition *acquisition, const edge_acquisition
 static void receive_result(edge_acquisition *acquisition, const edge_acquisition_message *message) {
     const iot_edge_v1_CommandResult *result = &message->payload.command_result;
     const uint8_t *platform = message->platform_id;
-    if (!acquisition->callbacks.command(acquisition->callback_context, platform, result) ||
-        result->command_id.size != 16U)
+    if (result->command_id.size != 16U)
         return;
-    const edge_acquisition_device *device = result->device_id.size == 16U
+    void *context = acquisition->callback_context;
+    const edge_acquisition_callbacks *callbacks = &acquisition->callbacks;
+    edge_acquisition_device *device = result->device_id.size == 16U
         ? edge_acq_find_device(acquisition, platform, result->device_id.bytes) : NULL;
     if (message->type == EDGE_ACQUISITION_EVENT_EXTERNAL_IO_COMMAND) {
-        if (device || result->node_io_channel[0])
-            commit_id(acquisition, EDGE_ACQUISITION_CONTROL_EXTERNAL_IO_COMMAND_COMMIT,
-                      platform, result->device_id.bytes, result->command_id.bytes);
-    } else if (device && device->driver == &edge_passive_driver) {
+        const uint8_t *id = result->command_id.bytes;
+        /* A retry may already be queued behind a local result. Never route it
+         * to a platform after the gateway has advanced to another point. */
+        if (device && edge_device_runtime_command_id_seen(&device->runtime, id))
+            return;
+        const bool local = device && callbacks->is_local_command &&
+                           callbacks->is_local_command(context, platform, result);
+        if (!local && !callbacks->command(context, platform, result))
+            return;
+        /* The worker retries the result, not the write, if this queue is full.
+         * Its commit must precede any control sent by the local callback. */
+        if (!device && !result->node_io_channel[0])
+            return;
+        if (!commit_id(acquisition, EDGE_ACQUISITION_CONTROL_EXTERNAL_IO_COMMAND_COMMIT,
+                       platform, result->device_id.bytes, id))
+            return;
+        if (local) {
+            (void)edge_device_runtime_claim_command_id(&device->runtime, id);
+            (void)callbacks->command(context, platform, result);
+        }
+    } else if (callbacks->command(context, platform, result) &&
+               device && device->driver == &edge_passive_driver) {
         commit_id(acquisition, EDGE_ACQUISITION_CONTROL_SL651_COMMAND_COMMIT,
                   platform, result->device_id.bytes, result->command_id.bytes);
     }

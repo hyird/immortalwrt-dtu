@@ -268,6 +268,10 @@ static bool add_point(edge_modbus_gateway *gateway, const uint8_t platform[16],
         gateway->dirty = true;
     }
     edge_gateway_point *point = &gateway->points[slot];
+    /* Keep the legacy read layout, but an identity-only command cannot select
+     * a source. Passive definitions (including SL651) have no gateway writer. */
+    if (point->active && (point->encoding.writable || definition->encoding.writable))
+        point->ambiguous_write = true;
     point->active = true;
     point->encoding = definition->encoding;
     const uint32_t timeout = definition->owner->online_timeout_sec;
@@ -338,7 +342,7 @@ bool edge_modbus_gateway_digest(const edge_modbus_gateway *gateway,
             (uint8_t)point->encoding.native_type, (uint8_t)(point->value_address >> 8),
             (uint8_t)point->value_address,
             point->active ? (uint8_t)native_words(point->encoding.native_type) : 0,
-            point->encoding.writable ? 1 : 0
+            point->ambiguous_write ? 2 : point->encoding.writable ? 1 : 0
         };
         ok = edge_sha256_update(&context, metadata, sizeof(metadata)) == 0 &&
              edge_sha256_update(&context, point->device, 16) == 0 &&

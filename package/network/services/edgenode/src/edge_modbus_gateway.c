@@ -182,7 +182,9 @@ bool edge_modbus_gateway_describe(const edge_modbus_gateway *gateway, const uint
     point_layout(output, point);
     output->quality = point_quality(point, now_ms);
     output->observed_at_ms = (int64_t)point->observed_at_ms;
-    snprintf(output->state, sizeof(output->state), "%s", point->active ? "active" : "disabled");
+    snprintf(output->state, sizeof(output->state), "%s",
+             point->ambiguous_write ? "ambiguous_write" : point->active ? "active" : "disabled");
+    if (point->ambiguous_write) output->writable = false;
     output->value[0] = '\0';
     if (output->quality != 1 && output->quality != 3)
         return true;
@@ -370,7 +372,7 @@ static void write_identity(const edge_gateway_point *point, edge_modbus_gateway_
 
 int edge_modbus_gateway_next_write(const edge_modbus_gateway *gateway,
     const uint8_t *request, size_t size, uint32_t *cursor,
-    edge_modbus_gateway_write *write) {
+    edge_modbus_gateway_write *write, uint64_t now_ms) {
     uint32_t start, quantity;
     if (!gateway || !request || !cursor || !write) return -4;
     if (size < 8U || request[6] != (gateway->unit_id ? gateway->unit_id : 1U)) return -4;
@@ -383,6 +385,7 @@ int edge_modbus_gateway_next_write(const edge_modbus_gateway *gateway,
         while (*cursor < quantity && start + *cursor < gateway->discrete_count) {
             const unsigned offset = (*cursor)++;
             const edge_gateway_point *point = &gateway->points[gateway->discrete[start + offset]];
+            if (point->ambiguous_write) return -4;
             if (!point->encoding.writable) continue;
             const bool value = function == 5 ? read_word(request + 10) != 0
                 : (request[13 + offset / 8] & (1U << (offset % 8))) != 0;
@@ -398,11 +401,12 @@ int edge_modbus_gateway_next_write(const edge_modbus_gateway *gateway,
             const uint32_t point_end = (uint32_t)point->value_address + words;
             if (point->value_address >= end) break;
             *cursor = (point_end < end ? point_end : end) - start;
+            if (point->ambiguous_write) return -4;
             if (!point->encoding.writable) continue;
             const uint32_t first = start > point->value_address ? start : point->value_address;
             const uint32_t last = end < point_end ? end : point_end;
             const bool full = first == point->value_address && last == point_end;
-            if (!full && point->native_quality != 1) return -4;
+            if (!full && point_quality(point, now_ms) != 1) return -4;
             uint64_t bits = full ? 0 : point->native_bits;
             for (uint32_t address = first; address < last; ++address) {
                 const unsigned shift = (words - 1 - (address - point->value_address)) * 16;
@@ -419,11 +423,12 @@ int edge_modbus_gateway_next_write(const edge_modbus_gateway *gateway,
 }
 
 static size_t reply_write(const edge_modbus_gateway *gateway, const uint8_t *request,
-                           size_t size, uint8_t response[260]) {
+                           size_t size, uint8_t response[260], uint64_t now_ms) {
     uint32_t cursor = 0;
     int result;
     edge_modbus_gateway_write write;
-    while ((result = edge_modbus_gateway_next_write(gateway, request, size, &cursor, &write)) > 0) {}
+    while ((result = edge_modbus_gateway_next_write(gateway, request, size, &cursor,
+                                                    &write, now_ms)) > 0) {}
     if (result < 0) {
         write_word(response + 4, 3);
         response[7] |= 0x80;
@@ -443,13 +448,12 @@ bool edge_modbus_gateway_set_unit_id(edge_modbus_gateway *gateway, uint32_t unit
 
 size_t edge_modbus_gateway_reply(const edge_modbus_gateway *gateway, const uint8_t *request,
                                  size_t size, uint8_t response[260], uint64_t now_ms) {
-    (void)now_ms;
     if (!gateway || size < 8 || size > 260 || read_word(request + 2) ||
         read_word(request + 4) != size - 6 ||
         request[6] != (gateway->unit_id ? gateway->unit_id : 1U))
         return 0;
     memcpy(response, request, 8);
-    if (write_function(request[7])) return reply_write(gateway, request, size, response);
+    if (write_function(request[7])) return reply_write(gateway, request, size, response, now_ms);
     if (request[7] == 1 || request[7] == 2) return reply_discrete(gateway, request, size, response);
     uint8_t exception = 0;
     uint16_t start = 0, quantity = 0;

@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -12,13 +13,17 @@
 /* Exercise the production local-command adapter and result consumer without
  * starting remote platform sessions. Unused application sections are discarded. */
 #include "edge_app_internal.h"
+#include "edge_acquisition_wire.h"
 #include "edge_util.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+typedef enum { PLC_ONLY, ONE_OUTPUT, TWO_OUTPUTS, DUPLICATE_WORD } point_set;
+
 typedef struct {
     edge_app *app;
+    point_set points;
     struct ev_loop *loop;
     int plc_listener, plc_fd;
     uint16_t plc_port, gateway_port;
@@ -38,6 +43,22 @@ static fixture *current_fixture;
 static uint8_t north_unit = 1U;
 static bool damage_gateway_listener, block_gateway_bind;
 static uint16_t fault_port;
+extern unsigned *edge_test_io_writes;
+static bool block_commit;
+
+ssize_t __real_send(int fd, const void *buffer, size_t size, int flags);
+ssize_t __wrap_send(int fd, const void *buffer, size_t size, int flags) {
+    if (block_commit && size == acquisition_message_size(16U) &&
+        fd == edge_acquisition_event_fd(current_fixture->app->acquisition)) {
+        const edge_acquisition_message *message = buffer;
+        if (message->type == EDGE_ACQUISITION_CONTROL_EXTERNAL_IO_COMMAND_COMMIT) {
+            block_commit = false;
+            errno = EAGAIN;
+            return -1;
+        }
+    }
+    return __real_send(fd, buffer, size, flags);
+}
 
 int __real_bind(int, const struct sockaddr *, socklen_t);
 int __real_accept4(int, struct sockaddr *, socklen_t *, int);
@@ -220,8 +241,9 @@ static bool store_record(void *context, const uint8_t platform[16],
     assert(!memcmp(platform, current_fixture->platform, 16U));
     assert(record->values_count == (current_fixture->raw ? 0U :
         record->derived_update ? 2U :
-        record->protocol == iot_edge_v1_Protocol_PROTOCOL_EXTERNAL_IO ? 1U :
-        current_fixture->derived ? 6U : 4U));
+        record->protocol == iot_edge_v1_Protocol_PROTOCOL_EXTERNAL_IO ?
+            (current_fixture->points == TWO_OUTPUTS ? 2U : 1U) :
+        current_fixture->derived ? 6U : current_fixture->points == DUPLICATE_WORD ? 5U : 4U));
     if (current_fixture->raw)
         assert(!record->derived_update && record->raw_payloads_count > 0);
     ++current_fixture->reports;
@@ -260,9 +282,11 @@ static unsigned pending_count(const fixture *test) {
     return test->app->gateway.pending.active ? 1U : 0U;
 }
 
-static void setup(fixture *test, bool short_period, bool external_io, bool derived, bool raw,
+static void setup(fixture *test, bool short_period, point_set points, bool derived, bool raw,
                    double word_scale) {
     memset(test, 0, sizeof(*test));
+    test->points = points;
+    const bool external_io = points == ONE_OUTPUT || points == TWO_OUTPUTS;
     test->derived = derived;
     test->raw = raw;
     test->plc_fd = -1;
@@ -334,6 +358,15 @@ static void setup(fixture *test, bool short_period, bool external_io, bool deriv
     }
     test->config = (edge_runtime_config){.items = test->items, .item_count = external_io ? 7U : 6U,
         .endpoint_count = 1U, .device_count = 1U, .revision = 1U};
+    if (points == TWO_OUTPUTS) {
+        test->items[test->config.item_count++] = test->items[6];
+        strcpy(test->items[7].item.external_io.channel, "do1");
+        strcpy(test->items[7].item.external_io.point_id, "00000000-0000-4000-8000-000000000005");
+    } else if (points == DUPLICATE_WORD) {
+        test->items[test->config.item_count++] = test->items[4];
+        test->items[6].item.modbus_register.address = 40U;
+        test->registers[40] = 81U;
+    }
     if (derived) {
         for (unsigned i = 0; i < 2; ++i) {
             iot_edge_v1_ConfigItem *item = &test->items[test->config.item_count++];
@@ -366,7 +399,8 @@ static void setup(fixture *test, bool short_period, bool external_io, bool deriv
     edge_modbus_gateway_set_writer(test->app->gateway.server, edge_gateway_write, test->app);
     current_fixture = test;
     test->app->acquisition = edge_acquisition_create(&(edge_acquisition_options){
-        .callbacks = {.telemetry = store_record, .command = store_result, .sample = store_sample}, .context = test->app,
+        .callbacks = {.telemetry = store_record, .command = store_result, .sample = store_sample,
+                      .is_local_command = edge_gateway_owns_result}, .context = test->app,
     });
     assert(test->app->acquisition != NULL);
     char error[256] = {0};
@@ -378,12 +412,12 @@ static void setup(fixture *test, bool short_period, bool external_io, bool deriv
     test->registers[30] = 9U;
     assert(edge_acquisition_start(test->app->acquisition, error, sizeof(error)));
     const uint64_t until = edge_monotonic_ms() + 3000U;
-    const unsigned initial_samples = external_io ? 5U : 4U;
+    const unsigned initial_samples = points == TWO_OUTPUTS ? 6U : points == PLC_ONLY ? 4U : 5U;
     const unsigned initial_reports = external_io ? 2U : 1U;
     while ((test->samples < initial_samples || test->reports < initial_reports) &&
            edge_monotonic_ms() < until)
         step(test);
-    assert(test->samples == initial_samples && test->reads == 4U &&
+    assert(test->samples == initial_samples && test->reads == (points == DUPLICATE_WORD ? 5U : 4U) &&
            test->reports == initial_reports);
 }
 
@@ -484,7 +518,7 @@ static void release_write(fixture *test) {
 
 static void verify_reads_follow_acquisition(void) {
     fixture test;
-    setup(&test, true, false, false, false, 1.0);
+    setup(&test, true, PLC_ONLY, false, false, 1.0);
     const int north = connect_north(&test);
     const uint16_t original[] = {7U, 0x1122U, 0x3344U, 9U};
     const uint64_t until = edge_monotonic_ms() + 1300U;
@@ -510,7 +544,7 @@ static void verify_reads_follow_acquisition(void) {
 
 static void verify_write_chain(void) {
     fixture test;
-    setup(&test, false, false, false, false, 1.0);
+    setup(&test, false, PLC_ONLY, false, false, 1.0);
     int first = connect_north(&test);
     int second = connect_north(&test);
     int reader = connect_north(&test);
@@ -674,7 +708,7 @@ static void verify_write_chain(void) {
 
 static void verify_external_output_readback(void) {
     fixture test;
-    setup(&test, false, true, false, false, 1.0);
+    setup(&test, false, ONE_OUTPUT, false, false, 1.0);
     const int north = connect_north(&test);
     /* The protocol Bool is bit 0; the external output is the next dense bit. */
     request(north, 1U, 5U, 1U, 0xff00U, NULL, 0U);
@@ -689,9 +723,58 @@ static void verify_external_output_readback(void) {
     teardown(&test);
 }
 
+static void verify_two_outputs(void) {
+    const size_t size = 2U * sizeof(*edge_test_io_writes);
+    edge_test_io_writes = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    assert(edge_test_io_writes != MAP_FAILED);
+    fixture test;
+    setup(&test, false, TWO_OUTPUTS, false, false, 1.0);
+    const int north = connect_north(&test);
+    block_commit = true;
+    request(north, 3U, 15U, 1U, 2U, (const uint8_t[]){3U}, 1U);
+    expect_echo(&test, north, 3U, 15U, 1U, 2U);
+    assert(!block_commit && test.results == 2U && !pending_count(&test));
+    assert(edge_test_io_writes[0] == 1U && edge_test_io_writes[1] == 1U);
+    uint8_t bytes[260];
+    request(north, 4U, 2U, 1U, 2U, NULL, 0U);
+    assert(response(&test, north, 4U, bytes) == 10U && bytes[9] == 3U);
+    close(north);
+    teardown(&test);
+    assert(munmap(edge_test_io_writes, size) == 0);
+    edge_test_io_writes = NULL;
+}
+
+static void verify_duplicate_word(void) {
+    fixture test;
+    setup(&test, false, DUPLICATE_WORD, false, false, 1.0);
+    const int north = connect_north(&test);
+    expect_read(&test, north, 5U, 3U, 1U, (const uint16_t[]){81U});
+    /* A valid UINT32 before the ambiguous UINT16 must not be written either. */
+    request(north, 6U, 16U, 1U, 3U, (const uint8_t[]){0, 1, 0, 2, 0, 3}, 6U);
+    uint8_t bytes[260];
+    assert(response(&test, north, 6U, bytes) == 9U && bytes[7] == 0x90U && bytes[8] == 4U);
+    iot_edge_v1_CommandRequest command = iot_edge_v1_CommandRequest_init_zero;
+    id(&command.command_id, 7U);
+    id(&command.device_id, 2U);
+    command.has_start_before_ms = true;
+    command.values_count = 1U;
+    strcpy(command.values[0].element_id, "word");
+    command.values[0].has_expected = true;
+    command.values[0].expected.which_value = iot_edge_v1_ScalarValue_string_value_tag;
+    strcpy(command.values[0].expected.value.string_value, "13");
+    char error[128] = {0};
+    const uint64_t deadline = edge_monotonic_ms() + 3000U;
+    assert(!edge_acquisition_command_for_platform_until(test.app->acquisition, test.platform,
+        &command, deadline, deadline, error, sizeof(error)));
+    assert(strstr(error, "ambiguous") && !test.writes && !test.results);
+    assert(test.registers[30] == 9U && test.registers[40] == 81U);
+    close(north);
+    teardown(&test);
+}
+
 static void verify_derived_gateway(bool raw) {
     fixture test;
-    setup(&test, false, false, true, raw, 1.0);
+    setup(&test, false, PLC_ONLY, true, raw, 1.0);
     const int north = connect_north(&test);
     const uint16_t initial[] = {0xc022, 0, 0, 0}; /* -9.0 */
     expect_read(&test, north, 100U, 4U, 4U, initial);
@@ -735,7 +818,7 @@ static void verify_derived_gateway(bool raw) {
 
 static void verify_derived_external_io(void) {
     fixture test;
-    setup(&test, false, true, true, false, 1.0);
+    setup(&test, false, ONE_OUTPUT, true, false, 1.0);
     const int north = connect_north(&test);
     const uint16_t initial[] = {0, 0, 0, 0};
     expect_read(&test, north, 120U, 4U, 4U, initial);
@@ -753,7 +836,7 @@ static void verify_derived_external_io(void) {
 
 static void verify_scaled_write_readback(void) {
     fixture test;
-    setup(&test, false, false, false, false, 0.1);
+    setup(&test, false, PLC_ONLY, false, false, 0.1);
     const int north = connect_north(&test);
     const uint8_t twenty[] = {0x40,0x34,0,0,0,0,0,0};
     request(north, 40U, 16U, 3U, 4U, twenty, sizeof(twenty));
@@ -803,7 +886,7 @@ bool edge_config_save_modbus_gateway(const edge_gateway_config *config) {
 
 static void verify_settings_rollback(void) {
     fixture test;
-    setup(&test, false, false, false, false, 1.0);
+    setup(&test, false, PLC_ONLY, false, false, 1.0);
     edge_app *app = test.app;
     app->config.gateway.enabled = true;
     app->config.gateway.port = test.gateway_port;
@@ -849,7 +932,7 @@ static void verify_settings_rollback(void) {
 
 static void verify_same_interface_event_preserves_recovery(void) {
     fixture test;
-    setup(&test, false, false, false, false, 1.0);
+    setup(&test, false, PLC_ONLY, false, false, 1.0);
     test.app->config.gateway.enabled = true;
     test.app->config.gateway.port = test.gateway_port;
     strcpy(test.app->config.gateway.interface_name, "lan");
@@ -892,6 +975,8 @@ int main(void) {
     verify_scaled_write_readback();
     verify_write_chain();
     verify_external_output_readback();
+    verify_two_outputs();
+    verify_duplicate_word();
     puts("Modbus gateway acquisition/write integration tests passed");
     return 0;
 }

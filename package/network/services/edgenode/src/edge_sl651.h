@@ -49,6 +49,8 @@ bool edge_sl651_bcd(const uint8_t *bytes, size_t size, unsigned digits, double *
 edge_sl651_session *edge_sl651_create(unsigned mode, const uint8_t station[5],
                                       edge_sl651_callbacks callbacks, void *context);
 void edge_sl651_destroy(edge_sl651_session *session);
+/* Drop the transport, not a complete report waiting for the outbox. */
+void edge_sl651_disconnect(edge_sl651_session *session);
 void edge_sl651_reset(edge_sl651_session *session);
 void edge_sl651_receive(edge_sl651_session *session, const uint8_t *bytes, size_t size,
                         uint64_t now, const uint8_t time[6]);

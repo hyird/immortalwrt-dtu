@@ -541,12 +541,17 @@ static void finish_worker(pid_t worker, int expected_status) {
 
 static void expect_rollback(const uint8_t platform[16], const uint8_t request[16],
                             bool expected_restored) {
-    uint8_t owner[16], id[16];
+    edge_network_marker marker;
     bool restored;
-    assert(edge_network_take_rollback(owner, id, &restored));
-    assert(!memcmp(owner, platform, 16U) && !memcmp(id, request, 16U));
+    assert(edge_network_read_rollback(&marker, &restored));
+    assert(!memcmp(marker.platform_id, platform, 16U) && !memcmp(marker.request_id, request, 16U));
     assert(restored == expected_restored);
-    assert(!edge_network_take_rollback(owner, id, &restored));
+    ++marker.request_id[0];
+    assert(!edge_network_ack_rollback(&marker, restored));
+    assert(edge_network_read_rollback(&marker, &restored));
+    assert(!memcmp(marker.request_id, request, 16U) && restored == expected_restored);
+    assert(edge_network_ack_rollback(&marker, restored));
+    assert(!edge_network_read_rollback(&marker, &restored));
 }
 
 static void supervised_network_checks(void) {
@@ -640,8 +645,8 @@ static void network_confirmation_checks(iot_edge_v1_NetworkConfigRequest request
     expect_network(staged);
     free(staged);
     assert(reload_count() == 1U && !edge_network_pending());
-    assert(!fixture_exists("network.backup") &&
-           !edge_network_take_rollback(id, prior_request, &restored));
+    edge_network_marker marker;
+    assert(!fixture_exists("network.backup") && !edge_network_read_rollback(&marker, &restored));
 
     reset_network();
     memcpy(prior_request, request.request_id.bytes, sizeof(prior_request));
@@ -659,6 +664,8 @@ static void network_confirmation_checks(iot_edge_v1_NetworkConfigRequest request
     resume_worker();
     finish_worker(worker, 0);
     expect_network(baseline);
+    char error[257] = {0};
+    assert(!edge_network_prepare(&request, "protected-test", error, sizeof(error)));
     expect_rollback(owner, request.request_id.bytes, true);
 
     reset_network();

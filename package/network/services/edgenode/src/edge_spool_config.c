@@ -90,7 +90,7 @@ static bool load_snapshot(const char *directory, edge_memory_config_set *active)
         return false;
     edge_memory_config_set candidate = {0};
     size_t size = 0U;
-    uint8_t *data = spool_read_file(path, iot_edge_v1_ConfigBegin_size, &size);
+    uint8_t *data = spool_read_file(path, iot_edge_v1_ConfigBegin_size, &size, NULL);
     bool ok = data && restore_begin(&candidate, data, size);
     free(data);
     for (uint32_t i = 0; ok && i < candidate.item_count; ++i) {
@@ -100,13 +100,13 @@ static bool load_snapshot(const char *directory, edge_memory_config_set *active)
             ok = false;
             break;
         }
-        data = spool_read_file(path, EDGENODE_MAX_WS_MESSAGE, &size);
+        data = spool_read_file(path, EDGENODE_MAX_WS_MESSAGE, &size, NULL);
         ok = data && restore_config_item(&candidate, i, data, size);
         free(data);
     }
     if (ok && spool_path(path, sizeof(path), directory, "commit.pb")) {
         iot_edge_v1_ConfigCommit commit = iot_edge_v1_ConfigCommit_init_zero;
-        data = spool_read_file(path, iot_edge_v1_ConfigCommit_size, &size);
+        data = spool_read_file(path, iot_edge_v1_ConfigCommit_size, &size, NULL);
         ok = data && decode_message(iot_edge_v1_ConfigCommit_fields, data, size, &commit) &&
              commit.sha256.size == 32U &&
              edge_memory_config_commit(active, &candidate, commit.revision, commit.sha256.bytes);
@@ -184,7 +184,7 @@ static void restore_checkpoint(edge_spool *spool, const char *uuid) {
     if (!spool_path(path, sizeof(path), EDGE_DTU_CONFIG_ROOT, uuid) || access(path, F_OK) != 0)
         return;
     size_t total;
-    uint8_t *bytes = spool_read_file(path, EDGE_DTU_CHECKPOINT_MAX, &total);
+    uint8_t *bytes = spool_read_file(path, EDGE_DTU_CHECKPOINT_MAX, &total, NULL);
     if (!bytes) {
         syslog(LOG_ERR, "cannot read DTU checkpoint for %s", uuid);
         return;

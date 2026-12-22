@@ -24,11 +24,6 @@
 #define NETWORK_RESTORE_ATTEMPTS 3U
 
 typedef struct {
-    uint8_t platform_id[16];
-    uint8_t request_id[16];
-} edge_network_marker;
-
-typedef struct {
     edge_network_marker ids;
     uint64_t deadline_ms;
     bool switch_mode;
@@ -61,6 +56,14 @@ static bool validate_request(const iot_edge_v1_NetworkConfigRequest *request,
     if (access(EDGE_NETWORK_BACKUP_PATH, F_OK) == 0 || access(EDGE_DHCP_BACKUP_PATH, F_OK) == 0 ||
         access(EDGE_MWAN3_BACKUP_PATH, F_OK) == 0) {
         edge_net_set_error(error, error_size, "previous network backup requires recovery");
+        return false;
+    }
+    /* The watchdog has only one slot per outcome. Don't overwrite a report
+     * that could not be queued before this request. */
+    edge_network_marker marker;
+    bool restored;
+    if (edge_network_read_rollback(&marker, &restored)) {
+        edge_net_set_error(error, error_size, "previous network rollback report is pending");
         return false;
     }
     if (!request || request->request_id.size != 16U) {
@@ -486,19 +489,16 @@ bool edge_network_confirm(const uint8_t platform_id[16], const uint8_t request_i
     return confirmed;
 }
 
-bool edge_network_take_rollback(uint8_t platform_id[16],
-                                uint8_t request_id[16], bool *restored) {
-    if (platform_id == NULL || request_id == NULL || restored == NULL ||
-        edge_network_pending())
+bool edge_network_read_rollback(edge_network_marker *marker, bool *restored) {
+    if (!marker || !restored || edge_network_pending())
         return false;
-    edge_network_marker marker;
-    const bool succeeded = read_marker(EDGE_NETWORK_ROLLED_BACK_PATH, &marker);
-    if (!succeeded && !read_marker(EDGE_NETWORK_ROLLBACK_FAILED_PATH, &marker))
-        return false;
-    if (unlink(succeeded ? EDGE_NETWORK_ROLLED_BACK_PATH : EDGE_NETWORK_ROLLBACK_FAILED_PATH) != 0)
-        return false;
-    memcpy(platform_id, marker.platform_id, 16U);
-    memcpy(request_id, marker.request_id, 16U);
-    *restored = succeeded;
-    return true;
+    *restored = read_marker(EDGE_NETWORK_ROLLED_BACK_PATH, marker);
+    return *restored || read_marker(EDGE_NETWORK_ROLLBACK_FAILED_PATH, marker);
+}
+
+bool edge_network_ack_rollback(const edge_network_marker *marker, bool restored) {
+    const char *path = restored ? EDGE_NETWORK_ROLLED_BACK_PATH : EDGE_NETWORK_ROLLBACK_FAILED_PATH;
+    edge_network_marker current;
+    return marker && !edge_network_pending() && read_marker(path, &current) &&
+           !memcmp(&current, marker, sizeof(current)) && unlink(path) == 0;
 }

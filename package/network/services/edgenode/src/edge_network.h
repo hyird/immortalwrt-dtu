@@ -75,6 +75,12 @@ bool edge_network_probe_ready(const uint8_t platform_id[16], uint8_t request_id[
 /* Confirm only the transaction identified by the corresponding probe. */
 bool edge_network_confirm(const uint8_t platform_id[16], const uint8_t request_id[16]);
 
-/* Returns one terminal watchdog outcome; false in *restored means backup retained. */
-bool edge_network_take_rollback(uint8_t platform_id[16],
-                                uint8_t request_id[16], bool *restored);
+typedef struct {
+    uint8_t platform_id[16];
+    uint8_t request_id[16];
+} edge_network_marker;
+
+/* Reading keeps the watchdog outcome available until a recipient accepts it.
+ * A false restored flag means the backup was retained for recovery. */
+bool edge_network_read_rollback(edge_network_marker *marker, bool *restored);
+bool edge_network_ack_rollback(const edge_network_marker *marker, bool restored);

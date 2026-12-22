@@ -151,17 +151,21 @@ uint8_t edge_gateway_write(void *context,
     return 0U;
 }
 
-bool edge_gateway_consume_result(edge_app *app,
-                                    const uint8_t platform_id[16],
-                                    const iot_edge_v1_CommandResult *result) {
-    if (!result || result->command_id.size != 16U || result->device_id.size != 16U)
+bool edge_gateway_owns_result(void *context, const uint8_t platform_id[16],
+                              const iot_edge_v1_CommandResult *result) {
+    const edge_app *app = context;
+    const edge_gateway_command *pending = &app->gateway.pending;
+    return pending->active && result && result->command_id.size == 16U && result->device_id.size == 16U &&
+           !memcmp(pending->command_id, result->command_id.bytes, 16U) &&
+           !memcmp(pending->platform_id, platform_id, 16U) &&
+           !memcmp(pending->device_id, result->device_id.bytes, 16U);
+}
+
+bool edge_gateway_consume_result(edge_app *app, const uint8_t platform_id[16],
+                                 const iot_edge_v1_CommandResult *result) {
+    if (!edge_gateway_owns_result(app, platform_id, result))
         return false;
     edge_gateway_command *pending = &app->gateway.pending;
-    if (!pending->active ||
-        memcmp(pending->command_id, result->command_id.bytes, 16U) ||
-        memcmp(pending->platform_id, platform_id, 16U) ||
-        memcmp(pending->device_id, result->device_id.bytes, 16U))
-        return false;
     const bool success =
         result->state == iot_edge_v1_CommandState_COMMAND_STATE_SUCCEEDED;
     const bool external_io = pending->external_io;

@@ -37,6 +37,8 @@ typedef struct {
     edge_acquisition_dtu_callback dtu;
     edge_acquisition_io_callback io;
     edge_acquisition_serial_callback serial;
+    /* Local results need no outbox. Their completion may submit the next write. */
+    edge_acquisition_command_callback is_local_command;
 } edge_acquisition_callbacks;
 
 typedef struct {

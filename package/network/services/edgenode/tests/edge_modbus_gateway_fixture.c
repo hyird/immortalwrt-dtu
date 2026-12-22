@@ -146,8 +146,9 @@ int main(int argc, char **argv) {
         return 2;
     const char *mode = argc == 3 ? argv[2] : "normal";
     const bool recovering = !strncmp(mode, "recover-", 8);
-    const bool writable = recovering || !strcmp(mode, "writable");
-    iot_edge_v1_ConfigItem items[9] = {0};
+    const bool duplicate = !strcmp(mode, "duplicate");
+    const bool writable = recovering || duplicate || !strcmp(mode, "writable");
+    iot_edge_v1_ConfigItem items[11] = {0};
     iot_edge_v1_DerivedPointInput inputs[2] = {0};
     items[0].which_item = iot_edge_v1_ConfigItem_endpoint_tag;
     items[0].item.endpoint.endpoint_id.size = 16;
@@ -185,6 +186,13 @@ int main(int argc, char **argv) {
         strcpy(rule->inputs[0].point_id, "real");
     }
     edge_runtime_config config = {.items = items, .item_count = !strcmp(mode, "deleted") ? 2 : 9};
+    if (duplicate) {
+        items[9] = items[5]; /* wide */
+        items[10] = items[3]; /* flag */
+        items[9].item.modbus_register.address = 20;
+        items[10].item.modbus_register.address = 20;
+        config.item_count = 11;
+    }
     uint8_t platform[16] = {3};
     edge_acquisition_source source = {.platform_id = platform, .config = &config};
     edge_modbus_gateway *gateway = edge_modbus_gateway_prepare("network.map",

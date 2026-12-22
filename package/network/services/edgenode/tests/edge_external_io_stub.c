@@ -6,6 +6,7 @@
 unsigned edge_test_io_read_delay_ms;
 const char *edge_test_io_read_signal_path;
 int64_t edge_test_io_ai_microamps = 12345;
+unsigned *edge_test_io_writes;
 
 bool edge_external_io_read(const char *socket_path, edge_external_io_snapshot *snapshot) {
     (void)socket_path;
@@ -29,13 +30,20 @@ bool edge_external_io_read(const char *socket_path, edge_external_io_snapshot *s
     snapshot->channels[2].kind = iot_edge_v1_ExternalIoKind_EXTERNAL_IO_AI;
     snapshot->channels[2].available = true;
     snapshot->channels[2].value = edge_test_io_ai_microamps;
+    if (edge_test_io_writes) {
+        snapshot->channels[3] = snapshot->channels[1];
+        strcpy(snapshot->channels[3].channel, "do1");
+        ++snapshot->count;
+    }
     return true;
 }
 
 bool edge_external_io_write(const char *socket_path, const char *channel, bool value,
                             edge_external_io_permit_write permit, void *context, bool *started, bool *actual) {
-    (void)socket_path; (void)channel;
+    (void)socket_path;
     if (!permit(context)) { *started = false; return false; }
+    if (edge_test_io_writes)
+        ++edge_test_io_writes[!strcmp(channel, "do1")];
     *started = true;
     *actual = value;
     return true;

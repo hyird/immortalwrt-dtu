@@ -7,6 +7,63 @@
 #include "edge_ws_transport_internal.h"
 #include "edge_app_internal.h"
 #include "edge_ws_reports.h"
+#include "edge_ws_handlers.h"
+
+bool __wrap_edge_modem_control(const char *port, const iot_edge_v1_ModemControlRequest *request,
+                               char *message, size_t capacity) {
+    (void)port;
+    assert(request->action == iot_edge_v1_ModemControlAction_MODEM_CONTROL_REDIAL);
+    assert(capacity >= sizeof("redial complete"));
+    strcpy(message, "redial complete");
+    return true;
+}
+
+static void check_modem_result(edge_ws_bridge *bridge, uint8_t id, iot_edge_v1_ModemControlState state) {
+    edge_ws_packet *packet = bridge->queue.head;
+    assert(packet);
+    iot_edge_v1_Envelope incoming = iot_edge_v1_Envelope_init_zero;
+    assert(edge_protocol_decode(packet->bytes, packet->size, &incoming, NULL));
+    assert(incoming.which_payload == iot_edge_v1_Envelope_modem_control_result_tag);
+    const iot_edge_v1_ModemControlResult *result = &incoming.payload.modem_control_result;
+    assert(result->request_id.size == 16U && result->request_id.bytes[0] == id);
+    assert(result->state == state);
+    if (state == iot_edge_v1_ModemControlState_MODEM_CONTROL_SUCCEEDED)
+        assert(!strcmp(result->message, "redial complete"));
+    edge_protocol_release(&incoming);
+    bridge->queue.head = packet->next;
+    if (!packet->next)
+        bridge->queue.tail = NULL;
+    --bridge->queue.packets;
+    bridge->queue.bytes -= packet->size;
+    free(packet);
+}
+
+static void verify_modem_backpressure(edge_session *session, edge_ws_bridge *bridge) {
+    edge_ws_modem_init(session);
+    iot_edge_v1_ModemControlRequest request = iot_edge_v1_ModemControlRequest_init_zero;
+    request.action = iot_edge_v1_ModemControlAction_MODEM_CONTROL_REDIAL;
+    request.request_id.size = 16U;
+    request.request_id.bytes[0] = 1U;
+    bridge->queue.bytes = EDGE_WS_QUEUE_LIMIT;
+    edge_ws_handle_modem_control(session, &request);
+    assert(session->modem.job.pid > 0);
+    while (session->modem.job.pid > 0)
+        ev_run(bridge->loop, EVRUN_ONCE);
+    assert(session->modem.result_pending && !bridge->queue.head);
+    bridge->queue.bytes = 0U;
+    edge_ws_report_transport_writable(session);
+    edge_ws_report_transport_writable(session);
+    check_modem_result(bridge, 1U, iot_edge_v1_ModemControlState_MODEM_CONTROL_SUCCEEDED);
+    assert(!bridge->queue.head && !session->modem.result_pending);
+    request.request_id.bytes[0] = 2U;
+    edge_ws_handle_modem_control(session, &request);
+    check_modem_result(bridge, 2U, iot_edge_v1_ModemControlState_MODEM_CONTROL_ACCEPTED);
+    while (session->modem.job.pid > 0)
+        ev_run(bridge->loop, EVRUN_ONCE);
+    check_modem_result(bridge, 2U, iot_edge_v1_ModemControlState_MODEM_CONTROL_SUCCEEDED);
+    assert(!bridge->queue.head);
+    edge_ws_modem_stop(session);
+}
 
 /* Inspect the actual bounded worker queue before the event loop drains it. */
 static void check_report(edge_session *session, uint64_t epoch) {
@@ -36,7 +93,7 @@ int main(void) {
     assert(app);
     app->config.platform_count = 1U;
     app->config.platforms[0].id[0] = 1U;
-    app->loop = ev_loop_new(0);
+    app->loop = ev_default_loop(0);
     assert(app->loop);
     app->traffic.query_fd = -1;
     app->traffic.platform_count = 1U;
@@ -82,6 +139,9 @@ int main(void) {
     edge_ws_report_transport_writable(session);
     check_report(session, 8U);
     assert(session->heartbeat.clock.valid);
+    ev_timer_stop(app->loop, &app->capabilities.timer);
+    ev_timer_stop(app->loop, &session->heartbeat.timer);
+    verify_modem_backpressure(session, &bridge);
     ev_loop_destroy(app->loop);
     free(app);
 }

@@ -46,9 +46,10 @@ edge_modbus_gateway *edge_gateway_prepare(
 uint8_t edge_gateway_write(void *context,
                               const edge_modbus_gateway_write *write,
                               uint8_t command_id[16], uint64_t deadline_ms);
-bool edge_gateway_consume_result(edge_app *app,
-                                    const uint8_t platform_id[16],
-                                    const iot_edge_v1_CommandResult *result);
+bool edge_gateway_owns_result(void *context, const uint8_t platform_id[16],
+                              const iot_edge_v1_CommandResult *result);
+bool edge_gateway_consume_result(edge_app *app, const uint8_t platform_id[16],
+                                 const iot_edge_v1_CommandResult *result);
 void edge_gateway_commands_stopped(edge_app *app);
 void edge_gateway_network_changed(void *context, bool available);
 void edge_gateway_migrate(edge_app *app);
