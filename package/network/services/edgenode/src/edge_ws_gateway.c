@@ -41,8 +41,12 @@ static bool load_page(void *context, void *reply) {
 
 static void page_ready(void *context, bool success, const void *reply) {
     edge_session *session = context;
-    if (!session->websocket_open || !session->identity.enrolled ||
-        session->identity.epoch != edge_app_gateway(session->app)->page_epoch)
+    const edge_gateway *gateway = edge_app_gateway(session->app);
+    /* Pending connections all have epoch zero. A read-only page belongs to
+     * the connection that requested it, even if it enrolled in the meantime. */
+    if (!session->websocket_open || session->connection_generation != gateway->page_generation ||
+        (gateway->page_settings && (!session->identity.enrolled ||
+                                    session->identity.epoch != gateway->page_epoch)))
         return;
     iot_edge_v1_Envelope *output = edge_ws_begin_message(session,
         iot_edge_v1_Envelope_modbus_gateway_result_tag);
@@ -63,6 +67,7 @@ static void gateway_reply(edge_session *session, const iot_edge_v1_ModbusGateway
     if (!error && request->include_points && !gateway->map) {
         if (!edge_task_active(&gateway->page)) {
             gateway->page_epoch = session->identity.epoch;
+            gateway->page_generation = session->connection_generation;
             gateway->page_id = request->request_id;
             gateway->page_settings = request->has_settings;
             gateway->page_offset = request->offset;

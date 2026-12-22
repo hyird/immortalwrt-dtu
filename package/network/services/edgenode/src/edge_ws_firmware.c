@@ -83,19 +83,54 @@ static void stop_verifier_watch(edge_session *session) {
     close_watcher(session, &session->firmware.worker);
 }
 
-static void set_deadline(edge_session *session, uint64_t deadline) {
-    ev_timer *timer = &session->firmware.timer;
-    ev_timer_stop(edge_ws_loop(session), timer);
+static void set_deadline(struct ev_loop *loop, ev_timer *timer, uint64_t deadline) {
+    ev_timer_stop(loop, timer);
     if (deadline) {
         const uint64_t now = edge_monotonic_ms();
         ev_timer_set(timer, deadline > now ? (ev_tstamp)(deadline - now) / 1000. : 0., 0.);
-        ev_timer_start(edge_ws_loop(session), timer);
+        ev_timer_start(loop, timer);
     }
 }
 
-static void arm_deadline(edge_session *session) {
-    set_deadline(session, edge_firmware_deadline(session->platform.config->id,
-                                                 session->identity.enrolled));
+/* Like the one global transfer itself, these watchers outlive the app. The
+ * loop is process-owned. Dropping a session suspends pulls, not the write
+ * deadline, response handling or offline expiry. */
+static struct {
+    edge_session *session;
+    uint8_t id[16];
+    ev_io writer;
+    ev_timer deadline;
+} download;
+
+static void writer_ready(struct ev_loop *loop, ev_io *io, int events);
+static void download_timer(struct ev_loop *loop, ev_timer *timer, int events);
+
+static void arm_download(struct ev_loop *loop) {
+    ev_io_stop(loop, &download.writer);
+    const int fd = edge_firmware_writer_fd(download.id);
+    if (fd >= 0) {
+        ev_io_set(&download.writer, fd, EV_READ);
+        ev_io_start(loop, &download.writer);
+    }
+    const uint64_t deadline = edge_firmware_deadline(download.id,
+        download.session && download.session->identity.enrolled);
+    set_deadline(loop, &download.deadline, deadline);
+    if (fd < 0 && !deadline)
+        download.session = NULL;
+}
+
+static void attach_download(edge_session *session) {
+    const uint8_t *id = session->platform.config->id;
+    if (!edge_firmware_receiving(id))
+        return;
+    struct ev_loop *loop = edge_ws_loop(session);
+    ev_io_stop(loop, &download.writer);
+    ev_timer_stop(loop, &download.deadline);
+    ev_io_init(&download.writer, writer_ready, -1, EV_READ);
+    ev_timer_init(&download.deadline, download_timer, 0., 0.);
+    memcpy(download.id, id, sizeof(download.id));
+    download.session = session;
+    arm_download(loop);
 }
 
 static void queue_progress(edge_session *session, ev_tstamp delay) {
@@ -135,16 +170,16 @@ void edge_ws_handle_firmware_update(edge_session *session,
         stop_verifier_watch(session);
         session->firmware.traffic_reports_left = 0U;
         (void)send_firmware_chunk_request(session, true);
-        arm_deadline(session);
+        attach_download(session);
         queue_progress(session, 0.25);
     }
 }
 
 static void flush_firmware_traffic(edge_session *session) {
-    if (session->firmware.traffic_reports_left && edge_ws_send_status_report(session))
-        return;
-    session->firmware.traffic_reports_left = 0U;
-    edge_firmware_mark_traffic_flushed();
+    if (session->firmware.traffic_reports_left)
+        (void)edge_ws_send_status_report(session);
+    else
+        edge_firmware_mark_traffic_flushed();
 }
 
 void edge_ws_handle_firmware_chunk(edge_session *session,
@@ -152,14 +187,39 @@ void edge_ws_handle_firmware_chunk(edge_session *session,
     char message[257] = {0};
     const edge_firmware_chunk_result result = edge_firmware_receive_chunk(
         session->platform.config->id, chunk, message, sizeof(message));
-    if (result == EDGE_FIRMWARE_CHUNK_NEXT || result == EDGE_FIRMWARE_CHUNK_WAIT)
-        (void)send_firmware_chunk_request(session, result == EDGE_FIRMWARE_CHUNK_NEXT);
-    arm_deadline(session);
-    if (result == EDGE_FIRMWARE_CHUNK_NEXT)
+    if (result == EDGE_FIRMWARE_CHUNK_WAIT)
+        (void)send_firmware_chunk_request(session, false);
+    if (download.session == session)
+        arm_download(edge_ws_loop(session));
+    else
+        attach_download(session);
+    if (result == EDGE_FIRMWARE_CHUNK_FAILED)
+        observe_verifier(session, false);
+}
+
+static void writer_ready(struct ev_loop *loop, ev_io *io, int events) {
+    (void)events;
+    edge_session *session = download.session;
+    ev_io_stop(loop, io);
+    const edge_firmware_chunk_result result = edge_firmware_writer_ready(download.id, io->fd);
+    if (session && result == EDGE_FIRMWARE_CHUNK_NEXT) {
+        if (session->identity.enrolled)
+            (void)send_firmware_chunk_request(session, true);
         queue_progress(session, 0.5);
-    else if (result == EDGE_FIRMWARE_CHUNK_COMPLETE)
-        observe_verifier(session, true);
-    else if (result == EDGE_FIRMWARE_CHUNK_FAILED)
+    }
+    arm_download(loop);
+    if (session && (result == EDGE_FIRMWARE_CHUNK_COMPLETE || result == EDGE_FIRMWARE_CHUNK_FAILED))
+        observe_verifier(session, result == EDGE_FIRMWARE_CHUNK_COMPLETE);
+}
+
+static void download_timer(struct ev_loop *loop, ev_timer *timer, int events) {
+    (void)timer;
+    (void)events;
+    edge_session *session = download.session;
+    if (session && session->identity.enrolled)
+        (void)send_firmware_chunk_request(session, false);
+    arm_download(loop);
+    if (session && !download.session)
         observe_verifier(session, false);
 }
 
@@ -225,22 +285,27 @@ static void observe_verifier(edge_session *session, bool resume_traffic) {
     const uint8_t *id = session->platform.config->id;
     edge_ws_firmware *fw = &session->firmware;
     uint64_t handoff_ms;
-    const pid_t pid = edge_firmware_verifier(id, &handoff_ms);
+    pid_t pid = edge_firmware_verifier(id, &handoff_ms);
+    if (pid && !handoff_ms && !ev_is_active(&fw->notify)) {
+        watch_fd(session, &fw->notify, edge_firmware_notifications());
+        /* Close the subscribe/reconcile race even before the verifier has
+         * published its PID or after a supervisor-only recovery. */
+        pid = edge_firmware_verifier(id, &handoff_ms);
+    }
     if (handoff_ms) {
         stop_verifier_watch(session);
         fw->traffic_reports_left = 0U;
-        set_deadline(session, handoff_ms);
+        set_deadline(edge_ws_loop(session), &fw->timer, handoff_ms);
     } else if (pid != 0) {
         /* Subscribe before claiming the snapshot. A pidfd also wakes us
          * on SIGKILL, which produces no terminal publication. */
-        if (!ev_is_active(&fw->notify))
-            watch_fd(session, &fw->notify, edge_firmware_notifications());
         if (resume_traffic && pid > 0 && !ev_is_active(&fw->worker))
             watch_fd(session, &fw->worker, edge_process_pidfd_open(pid));
-        if (resume_traffic && session->identity.enrolled && !fw->traffic_reports_left &&
-            !edge_firmware_wait_traffic_flush(0U)) {
-            /* ACK any outstanding sample first, then report final bytes. */
-            fw->traffic_reports_left = 2U;
+        if (resume_traffic && session->identity.enrolled && !edge_firmware_wait_traffic_flush(0U)) {
+            /* ACK any outstanding sample first, then report final bytes.
+             * Re-enrollment must reissue a lost, unacknowledged report. */
+            if (!fw->traffic_reports_left)
+                fw->traffic_reports_left = 2U;
             flush_firmware_traffic(session);
         }
     } else {
@@ -265,15 +330,10 @@ static void firmware_timer(struct ev_loop *loop, ev_timer *timer, int events) {
     (void)loop;
     (void)events;
     edge_session *session = timer->data;
-    if (timer == &session->firmware.timer) {
-        if (session->identity.enrolled)
-            (void)send_firmware_chunk_request(session, false);
-        arm_deadline(session);
-        if (!ev_is_active(timer))
-            observe_verifier(session, false);
-        return;
-    }
-    deliver_status(session);
+    if (timer == &session->firmware.timer)
+        observe_verifier(session, false);
+    else
+        deliver_status(session);
 }
 
 void edge_ws_firmware_init(edge_session *session) {
@@ -288,7 +348,7 @@ void edge_ws_firmware_init(edge_session *session) {
 void edge_ws_firmware_resume(edge_session *session) {
     if (session->identity.enrolled)
         (void)send_firmware_chunk_request(session, false);
-    arm_deadline(session);
+    attach_download(session);
     observe_verifier(session, true);
 }
 
@@ -298,6 +358,10 @@ void edge_ws_firmware_writable(edge_session *session) {
 }
 
 void edge_ws_firmware_stop(edge_session *session) {
+    if (download.session == session) {
+        download.session = NULL;
+        arm_download(edge_ws_loop(session));
+    }
     ev_timer_stop(edge_ws_loop(session), &session->firmware.timer);
     ev_timer_stop(edge_ws_loop(session), &session->firmware.progress);
     stop_verifier_watch(session);

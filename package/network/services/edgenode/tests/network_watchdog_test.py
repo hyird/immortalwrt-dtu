@@ -14,12 +14,14 @@ with tempfile.TemporaryDirectory(prefix='edge-watchdog-test-') as name:
     (root / 'health').mkdir()
     (root / 'service').write_text(f'#!/bin/sh\necho "$1" >>"{root}/calls"\n')
     (root / 'service').chmod(0o700)
-    functions = functions.replace('/proc/', str(root / 'proc') + '/')
+    functions = functions.replace('/proc/', str(root / 'proc') + '/').replace(
+        str(root / 'proc') + '/$log_pid/', '/proc/$log_pid/')
     functions = functions.replace('/tmp/edgenode/', str(root / 'health') + '/')
     functions = functions.replace('/etc/init.d/edgenode', str(root / 'service'))
     scenario = r'''
 pidof() { echo '202 101'; }
-logger() { :; }
+logger() { exec sleep 30; }
+trap 'expire_log' EXIT
 tick() { echo "$1 0" > ROOT/proc/uptime; }
 health() { echo "101 $1" > ROOT/health/loop.health; }
 check_count() {
@@ -36,9 +38,13 @@ tick 239; ensure_edgenode_running; check_count 0
 tick 240; ensure_edgenode_running
 wait "$recovery_pid"; recovery_pid=''; check_count 1
 grep -qx restart ROOT/calls || exit 1
+kill -0 "$log_pid" || exit 1
+stalled_log=$log_pid
 # A new process gets startup grace even if it has not written health yet.
 main_identity=''; rm ROOT/health/loop.health
 tick 300; ensure_edgenode_running
+wait "$stalled_log" 2>/dev/null
+[ "$?" -gt 128 ] || exit 1
 tick 419; ensure_edgenode_running; check_count 1
 tick 420; ensure_edgenode_running
 wait "$recovery_pid"; recovery_pid=''; check_count 2
@@ -57,6 +63,7 @@ pidof() { echo 202; }
 tick 1400; ensure_edgenode_running
 wait "$recovery_pid"; recovery_pid=''; check_count 3
 [ "$(tail -1 ROOT/calls)" = start ] || exit 1
+kill -0 "$log_pid" || exit 1
 # Unchanged snapshots age without periodic rewrites. Never borrow a peer's age.
 echo '{"generatedAtMonotonicMs":1400000,"platforms":[{"websocketOpen":true,"hasInbound":true,"lastInboundAgeSec":20},{"websocketOpen":false,"lastInboundAgeSec":0}]}' > ROOT/health/status.json
 tick 1739; platform_path_alive || exit 1

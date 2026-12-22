@@ -19,6 +19,8 @@
 #include <unistd.h>
 #include <time.h>
 #include <sys/inotify.h>
+#include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -30,8 +32,14 @@
 static char directory[] = "/tmp/edge-gateway-config-XXXXXX";
 static char savedir[256];
 static bool fail_pending, corrupt_backup, restoring;
-static unsigned restore_commit_failures, restore_reload_failures, restore_attempts, freeze_ubus;
-static bool owner_here, fail_fork;
+static unsigned restore_commit_failures, restore_reload_failures, freeze_ubus;
+static struct {
+    unsigned attempts, commits, completed;
+    pid_t owners[8], writers[8];
+    bool contention;
+} *recovery;
+static pid_t last_fork;
+static bool owner_here, fail_fork, fail_all_forks;
 static unsigned forks;
 static int apply_reload_result, apply_dhcp_reload_result;
 static int apply_mwan_reload_result;
@@ -42,7 +50,7 @@ static uint64_t now_ms;
 static bool fixture_exists(const char *name);
 
 enum { PAUSE_RELOAD = 1, PAUSE_WINDOW = 2, PAUSE_RESTORE = 4, PAUSE_COMMIT = 8,
-       PAUSE_PREPARE = 16 };
+       PAUSE_PREPARE = 16, PAUSE_RETRY = 32 };
 static bool interrupt_commit;
 static unsigned pause_stages;
 static int event_read = -1, event_write, resume_read, resume_write;
@@ -195,12 +203,17 @@ int __wrap_link(const char *from, const char *to) {
 FILE *__real_fopen(const char *path, const char *mode);
 FILE *__wrap_fopen(const char *path, const char *mode) {
     char mapped[512];
-    if ((!strcmp(path, "/tmp/edgenode/network.backup") ||
-         (!fixture_exists("network.backup") && !strcmp(path, "/tmp/edgenode/mwan3.backup"))) &&
-        !strcmp(mode, "r")) {
+    if (!strcmp(path, "/tmp/sysinfo/model")) {
+        snprintf(mapped, sizeof(mapped), "%s/model", directory);
+        return __real_fopen(mapped, mode);
+    }
+    if (!restoring && !strcmp(mode, "r") &&
+        (!strcmp(path, "/tmp/edgenode/network.backup") ||
+         !strcmp(path, "/tmp/edgenode/dhcp.backup") ||
+         !strcmp(path, "/tmp/edgenode/mwan3.backup"))) {
         restoring = true;
-        assert(restore_attempts < 8U);
-        if (restore_attempts++ == 0U)
+        ++recovery->attempts;
+        if (recovery->attempts == 1U)
             checkpoint(PAUSE_RESTORE, 'R');
     }
     if (corrupt_backup && !strcmp(path, "/tmp/edgenode/network.backup") &&
@@ -259,11 +272,13 @@ int __wrap_edge_process_run(const char *const argv[], int input, int output) {
             now_ms += 35000U;
         return apply_reload_result;
     }
-    if (restore_reload_failures != 0U) {
-        --restore_reload_failures;
-        return 7;
-    }
-    return 0;
+    return recovery->attempts <= restore_reload_failures ? 7 : 0;
+}
+
+int __wrap_edge_process_run_in_group(const char *const argv[], int input, int output,
+                                     bool merge_stderr, unsigned timeout_ms) {
+    assert(restoring && getpgrp() == getpid() && !merge_stderr && timeout_ms);
+    return __wrap_edge_process_run(argv, input, output);
 }
 
 pid_t __real_fork(void);
@@ -273,19 +288,24 @@ pid_t __wrap_fork(void) {
         owner_here = false;
         return 0;
     }
-    if (fail_fork) {
+    if (fail_fork || fail_all_forks) {
+        fail_fork = false;
         errno = EAGAIN;
         return -1;
     }
-    return __real_fork();
+    last_fork = __real_fork();
+    return last_fork;
 }
 
 void __wrap_edge_process_close_inherited_fds(int keep) { (void)keep; }
 
 int __real_edge_process_wait_readable(int fd, uint64_t deadline);
 int __wrap_edge_process_wait_readable(int fd, uint64_t deadline) {
-    if (fd >= 0 && deadline == now_ms + 120000U)
-        return __real_edge_process_wait_readable(fd, deadline); /* actual writer pidfd */
+    if (fd >= 0 && deadline == now_ms + EDGE_NETWORK_WRITER_TIMEOUT_MS)
+        return __real_edge_process_wait_readable(fd,
+            recovery->contention ? now_ms + 200U : deadline);
+    if (fd >= 0 && deadline == now_ms + EDGE_NETWORK_WRITER_EXIT_MS)
+        return __real_edge_process_wait_readable(fd, deadline);
     if (fd >= 0) {
         assert(deadline == now_ms + 30000U);
         checkpoint(PAUSE_WINDOW, 'C');
@@ -295,6 +315,8 @@ int __wrap_edge_process_wait_readable(int fd, uint64_t deadline) {
         assert(errno == EAGAIN);
     } else {
         assert(deadline == now_ms + 1000U);
+        if (recovery->contention && recovery->attempts == 1U)
+            checkpoint(PAUSE_RETRY, 'T');
     }
     now_ms = deadline;
     return 0;
@@ -313,7 +335,16 @@ int __wrap_clock_gettime(clockid_t clock, struct timespec *time) {
  * Production keeps its normal /etc/config path and has no test switches. */
 int __real_uci_commit(struct uci_context *, struct uci_package **, bool);
 int __wrap_uci_commit(struct uci_context *context, struct uci_package **package, bool overwrite) {
+    if (overwrite && recovery->contention) {
+        assert(recovery->commits < 8U);
+        recovery->owners[recovery->commits] = getppid();
+        if (recovery->commits)
+            assert(kill(recovery->writers[recovery->commits - 1U], 0) < 0 && errno == ESRCH);
+        recovery->writers[recovery->commits++] = getpid();
+    }
     const int result = __real_uci_commit(context, package, overwrite);
+    if (overwrite && recovery->contention)
+        ++recovery->completed;
     if (!overwrite && result == UCI_OK) {
         checkpoint(PAUSE_COMMIT, 'W');
         if (interrupt_commit)
@@ -339,8 +370,7 @@ struct uci_context *__wrap_uci_alloc_context(void) {
             free(entry);
         }
         assert(uci_set_savedir(context, savedir) == UCI_OK);
-        if (restore_commit_failures && restoring) {
-            --restore_commit_failures;
+        if (restoring && recovery->attempts <= restore_commit_failures) {
             char missing[512];
             snprintf(missing, sizeof(missing), "%s/missing", directory);
             assert(uci_set_confdir(context, missing) == UCI_OK);
@@ -484,9 +514,10 @@ static unsigned reload_count(void) {
 static void reset_network(void) {
     fail_pending = corrupt_backup = restoring = false;
     simulate_mwan_topology = false;
-    restore_commit_failures = restore_reload_failures = restore_attempts = 0U;
+    restore_commit_failures = restore_reload_failures = 0U;
+    memset(recovery, 0, sizeof(*recovery));
     now_ms = 1000U;
-    fail_fork = false;
+    fail_fork = fail_all_forks = false;
     apply_reload_result = apply_dhcp_reload_result = apply_mwan_reload_result = 0;
     lan_status_proto = "dhcp";
     lan_status_address = NULL;
@@ -532,6 +563,7 @@ static void prepare_network(const iot_edge_v1_NetworkConfigRequest *request) {
 
 static pid_t start_network_worker(const uint8_t platform[16], const uint8_t request[16],
                                   unsigned stages, bool switch_mode) {
+    recovery->attempts = 0U;
     int events[2], resume[2];
     if (stages)
         assert(!pipe(events) && !pipe(resume));
@@ -672,6 +704,92 @@ static void owner_lost(pid_t owner, bool restart, const uint8_t platform[16],
     ev_timer_stop(loop, &deadline);
     edge_network_guard_stop(loop);
     assert(!edge_network_pending() && !fixture_exists("network.backup"));
+}
+
+/* The real detached owner and real libuci contend with an unrelated writer.
+ * Compress only the pidfd deadline; the lock is acquired before expiry of
+ * the confirmation window and remains held through at least one SIGKILL. */
+static void locked_rollback(bool release_on_retry, bool takeover) {
+    reset_network();
+    const uint8_t platform[16] = {1, 2, 3};
+    iot_edge_v1_NetworkConfigRequest request = network_request();
+    char *baseline = network_snapshot();
+    int sockets[2], events[2], resume[2];
+    assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sockets));
+    assert(!pipe(events) && !pipe(resume));
+    event_write = events[1];
+    resume_read = resume[0];
+    pause_stages = PAUSE_WINDOW | PAUSE_RETRY;
+    char error[257] = {0};
+    assert(edge_network_start(&request, "protected-test", platform, sockets[1], error, sizeof(error)));
+    pid_t owner = last_fork;
+    int pidfd = edge_process_pidfd_open(owner);
+    assert(pidfd >= 0);
+    pause_stages = 0;
+    assert(!close(sockets[1]) && !close(events[1]) && !close(resume[0]));
+    event_read = events[0];
+    resume_write = resume[1];
+    assert(__real_edge_process_wait_readable(event_read, now_ms + 2000U) == 1);
+    expect_checkpoint('C');
+    edge_network_job_reply reply;
+    assert(recv(sockets[0], &reply, sizeof(reply), MSG_DONTWAIT) == sizeof(reply));
+    assert(reply.activated && !close(sockets[0]));
+    char *staged = network_snapshot();
+    assert(strcmp(staged, baseline));
+    char path[512];
+    snprintf(path, sizeof(path), "%s/network", directory);
+    const int lock = open(path, O_RDWR | O_CLOEXEC);
+    assert(lock >= 0 && !flock(lock, LOCK_EX | LOCK_NB));
+    recovery->contention = true;
+    resume_worker();
+
+    assert(__real_edge_process_wait_readable(event_read, now_ms + 2000U) == 1);
+    expect_checkpoint('T');
+    assert(recovery->commits == 1 && recovery->owners[0] == owner && !recovery->completed);
+    assert(kill(recovery->writers[0], 0) < 0 && errno == ESRCH);
+    assert(edge_network_pending() && !confirm_probe(platform, request.request_id.bytes));
+    assert(!edge_network_start(&request, "protected-test", platform, -1, error, sizeof(error)));
+    expect_backup(baseline);
+    if (release_on_retry)
+        assert(!flock(lock, LOCK_UN));
+    int status;
+    if (takeover) {
+        /* A replacement on daemon startup is a supervisor too, not an
+         * unbounded UCI caller. Leave the unrelated lock in place. */
+        assert(!kill(owner, SIGKILL));
+        assert(__real_edge_process_wait_readable(pidfd, now_ms + 2000U) == 1);
+        assert(waitpid(owner, &status, WNOHANG) == owner && WIFSIGNALED(status));
+        assert(!close(pidfd) && edge_network_guard_start(EV_DEFAULT));
+        assert(last_fork != owner);
+        owner = last_fork;
+        pidfd = edge_process_pidfd_open(owner);
+        assert(pidfd >= 0);
+    } else {
+        resume_worker();
+    }
+    assert(__real_edge_process_wait_readable(pidfd, now_ms + 2000U) == 1);
+    assert(waitpid(owner, &status, WNOHANG) == owner && WIFEXITED(status));
+    if (takeover)
+        edge_network_guard_stop(EV_DEFAULT);
+    assert(WEXITSTATUS(status) == (release_on_retry ? 0 : 1));
+    assert(!close(pidfd) && !close(lock) && !close(event_read) && !close(resume_write));
+    event_read = -1;
+    assert(!edge_network_pending());
+    assert(recovery->commits == (release_on_retry ? 2U : takeover ? 4U : 3U));
+    for (unsigned i = 1; i < recovery->commits; ++i)
+        assert(recovery->owners[i] == owner);
+    assert(recovery->completed == (release_on_retry ? 1U : 0U));
+    assert(reload_count() == (release_on_retry ? 2U : 1U));
+    expect_rollback(platform, request.request_id.bytes, release_on_retry);
+    expect_network(release_on_retry ? baseline : staged);
+    if (release_on_retry) {
+        assert(!fixture_exists("network.backup"));
+    } else {
+        assert(!edge_network_start(&request, "protected-test", platform, -1, error, sizeof(error)));
+        expect_backup(baseline);
+    }
+    free(staged);
+    free(baseline);
 }
 
 static void supervised_network_checks(void) {
@@ -1635,6 +1753,14 @@ static void network_rollback_checks(void) {
         assert(!fixture_exists("network.backup"));
         expect_rollback(platform, request.request_id.bytes, true);
     }
+    /* A persistent fork failure must not fall back to unsupervised UCI. */
+    reset_network();
+    prepare_network(&request);
+    fail_all_forks = true;
+    assert(!edge_network_activate(30U, false, platform, request.request_id.bytes));
+    assert(!edge_network_pending() && !reload_count() && !recovery->attempts);
+    expect_rollback(platform, request.request_id.bytes, false);
+    expect_backup(baseline);
     /* Import, actual libuci commit I/O, and reload failures retain recovery
      * material and never claim a successful rollback. */
     for (unsigned failure = 0; failure < 3U; ++failure) {
@@ -1692,6 +1818,9 @@ static void network_rollback_checks(void) {
 
 int main(void) {
     assert(mkdtemp(directory));
+    recovery = mmap(NULL, sizeof(*recovery), PROT_READ | PROT_WRITE,
+                    MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    assert(recovery != MAP_FAILED);
     snprintf(savedir, sizeof(savedir), "%s/delta", directory);
     assert(!mkdir(savedir, 0700));
     iot_edge_v1_CapabilityReport unready = iot_edge_v1_CapabilityReport_init_zero;
@@ -1718,8 +1847,16 @@ int main(void) {
     assert(!strcmp(logical, "lan"));
     assert(!edge_network_gateway_migrate("unknown", logical, error, sizeof(error)));
     assert(!logical[0] && strstr(error, "no configured"));
-    node_file("");
     edge_app_config config, loaded;
+    config_file("edgenode", "config node 'node'\n");
+    config_file("model", "TAS-682F\n");
+    assert(edge_config_load(&config, error, sizeof(error)) && !strcmp(config.model, "TAS-682F"));
+    config_file("model", "changed\n");
+    assert(edge_config_load(&loaded, error, sizeof(error)) && !strcmp(loaded.model, "TAS-682F"));
+    char model_path[256];
+    snprintf(model_path, sizeof(model_path), "%s/model", directory);
+    assert(!unlink(model_path));
+    node_file("");
     assert(edge_config_load(&config, error, sizeof(error)));
     assert(!config.gateway.enabled && config.gateway.unit_id == 1);
     assert(edge_network_gateway_migrate(config.gateway.interface_name, logical, error, sizeof(error)));
@@ -1764,7 +1901,11 @@ int main(void) {
     network_dhcp_checks();
     managed_network_checks();
     supervised_network_checks();
+    locked_rollback(true, false);
+    locked_rollback(false, false);
+    locked_rollback(false, true);
     network_rollback_checks();
+    assert(!munmap(recovery, sizeof(*recovery)));
     char path[256];
     snprintf(path, sizeof(path), "%s/network", directory); assert(!unlink(path));
     snprintf(path, sizeof(path), "%s/edgenode", directory); assert(!unlink(path));

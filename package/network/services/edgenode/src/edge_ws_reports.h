@@ -5,6 +5,8 @@
 
 /* Enrollment, heartbeat and clock mapping */
 void edge_ws_heartbeat_init(edge_session *session);
+void edge_ws_heartbeat_disconnect(edge_session *session);
+void edge_ws_prepare_hello(edge_session *session, void (*start_transport)(edge_session *));
 bool edge_ws_send_hello(edge_session *session);
 void edge_ws_handle_hello_ack(edge_session *session, const iot_edge_v1_HelloAck *ack);
 void edge_ws_handle_heartbeat_ack(edge_session *session, const iot_edge_v1_HeartbeatAck *ack);

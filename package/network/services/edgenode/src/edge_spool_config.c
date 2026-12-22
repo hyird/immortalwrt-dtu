@@ -7,7 +7,6 @@
 #include <string.h>
 #include "edge_syslog.h"
 #include <unistd.h>
-#include <sys/stat.h>
 
 #include <pb_decode.h>
 #include <pb_encode.h>
@@ -25,10 +24,15 @@ static bool encode_message(const pb_msgdesc_t *fields, const void *message,
     return true;
 }
 
-static bool decode_message(const pb_msgdesc_t *fields, const uint8_t *data,
-                           size_t size, void *message) {
+static spool_read_result decode_message(const pb_msgdesc_t *fields, const uint8_t *data,
+                                        size_t size, void *message) {
     pb_istream_t stream = pb_istream_from_buffer(data, size);
-    return pb_decode(&stream, fields, message);
+    errno = 0;
+    if (pb_decode(&stream, fields, message))
+        return SPOOL_READ_OK;
+    const char *reason = PB_GET_ERROR(&stream);
+    return errno == ENOMEM || (reason && !strcmp(reason, "realloc failed"))
+        ? SPOOL_READ_RETRY : SPOOL_READ_INVALID;
 }
 
 static bool verify_config_item(iot_edge_v1_ConfigItem *item, uint8_t *scratch,
@@ -46,19 +50,22 @@ static bool verify_config_item(iot_edge_v1_ConfigItem *item, uint8_t *scratch,
            memcmp(actual, item->sha256.bytes, sizeof(actual)) == 0;
 }
 
-static bool restore_config_item(edge_memory_config_set *config, uint32_t index,
-                                const uint8_t *data, size_t size) {
+static spool_read_result restore_config_item(edge_memory_config_set *config, uint32_t index,
+                                             const uint8_t *data, size_t size) {
     iot_edge_v1_ConfigItem item = iot_edge_v1_ConfigItem_init_zero;
     uint8_t scratch[EDGENODE_MAX_WS_MESSAGE];
-    const bool ok = decode_message(iot_edge_v1_ConfigItem_fields, data, size, &item) &&
-                    item.index == index && item.revision == config->revision &&
-                    verify_config_item(&item, scratch, sizeof(scratch)) &&
-                    edge_memory_config_put(config, item.revision, index, item.sha256.bytes,
-                                           data, size);
-    if (ok)
+    spool_read_result result = decode_message(iot_edge_v1_ConfigItem_fields, data, size, &item);
+    if (result != SPOOL_READ_OK)
+        return result;
+    if (item.index != index || item.revision != config->revision ||
+        !verify_config_item(&item, scratch, sizeof(scratch)))
+        result = SPOOL_READ_INVALID;
+    else if (!edge_memory_config_put(config, item.revision, index, item.sha256.bytes, data, size))
+        result = SPOOL_READ_RETRY;
+    else
         config->items[index].requires_checkpoint = item.which_item == iot_edge_v1_ConfigItem_dtu_tag;
     pb_release(iot_edge_v1_ConfigItem_fields, &item);
-    return ok;
+    return result;
 }
 
 static bool encode_begin(const edge_memory_config_set *config,
@@ -72,49 +79,57 @@ static bool encode_begin(const edge_memory_config_set *config,
                           iot_edge_v1_ConfigBegin_size, size);
 }
 
-static bool restore_begin(edge_memory_config_set *config, const uint8_t *data, size_t size) {
+static spool_read_result restore_begin(edge_memory_config_set *config, const uint8_t *data,
+                                       size_t size) {
     iot_edge_v1_ConfigBegin begin = iot_edge_v1_ConfigBegin_init_zero;
-    return decode_message(iot_edge_v1_ConfigBegin_fields, data, size, &begin) &&
-           begin.sha256.size == 32U &&
-           edge_memory_config_begin(config, begin.revision, begin.item_count, begin.sha256.bytes);
+    const spool_read_result result = decode_message(iot_edge_v1_ConfigBegin_fields, data, size, &begin);
+    if (result != SPOOL_READ_OK)
+        return result;
+    if (begin.sha256.size != 32U || !begin.revision || begin.item_count > EDGE_MAX_CONFIG_ITEMS)
+        return SPOOL_READ_INVALID;
+    return edge_memory_config_begin(config, begin.revision, begin.item_count, begin.sha256.bytes)
+        ? SPOOL_READ_OK : SPOOL_READ_RETRY;
 }
 
 static void item_name(uint32_t index, char name[32]) {
     snprintf(name, 32, "%08lu.pb", (unsigned long)index);
 }
 
-static bool load_snapshot(const char *directory, edge_memory_config_set *active) {
+static spool_read_result read_part(const char *directory, const char *name,
+                                   uint8_t *data, size_t maximum, size_t *size) {
     char path[224];
-    if (!spool_path(path, sizeof(path), directory, "begin.pb"))
-        return false;
-    edge_memory_config_set candidate = {0};
-    size_t size = 0U;
-    uint8_t *data = spool_read_file(path, iot_edge_v1_ConfigBegin_size, &size, NULL);
-    bool ok = data && restore_begin(&candidate, data, size);
-    free(data);
-    for (uint32_t i = 0; ok && i < candidate.item_count; ++i) {
+    if (!spool_path(path, sizeof(path), directory, name))
+        return SPOOL_READ_RETRY;
+    const spool_read_result result = spool_read_bounded(path, data, maximum, size);
+    return result == SPOOL_READ_MISSING ? SPOOL_READ_INVALID : result;
+}
+
+static spool_read_result load_snapshot(const char *directory, edge_memory_config_set *candidate) {
+    if (access(directory, F_OK))
+        return errno == ENOENT ? SPOOL_READ_MISSING : SPOOL_READ_RETRY;
+    uint8_t data[EDGENODE_MAX_WS_MESSAGE];
+    size_t size;
+    spool_read_result result = read_part(directory, "begin.pb", data, iot_edge_v1_ConfigBegin_size, &size);
+    if (result == SPOOL_READ_OK)
+        result = restore_begin(candidate, data, size);
+    for (uint32_t i = 0; result == SPOOL_READ_OK && i < candidate->item_count; ++i) {
         char name[32];
         item_name(i, name);
-        if (!spool_path(path, sizeof(path), directory, name)) {
-            ok = false;
-            break;
-        }
-        data = spool_read_file(path, EDGENODE_MAX_WS_MESSAGE, &size, NULL);
-        ok = data && restore_config_item(&candidate, i, data, size);
-        free(data);
+        result = read_part(directory, name, data, sizeof(data), &size);
+        if (result == SPOOL_READ_OK)
+            result = restore_config_item(candidate, i, data, size);
     }
-    if (ok && spool_path(path, sizeof(path), directory, "commit.pb")) {
-        iot_edge_v1_ConfigCommit commit = iot_edge_v1_ConfigCommit_init_zero;
-        data = spool_read_file(path, iot_edge_v1_ConfigCommit_size, &size, NULL);
-        ok = data && decode_message(iot_edge_v1_ConfigCommit_fields, data, size, &commit) &&
-             commit.sha256.size == 32U &&
-             edge_memory_config_commit(active, &candidate, commit.revision, commit.sha256.bytes);
-        free(data);
-    } else {
-        ok = false;
-    }
-    edge_memory_config_free(&candidate);
-    return ok;
+    if (result != SPOOL_READ_OK)
+        return result;
+    iot_edge_v1_ConfigCommit commit = iot_edge_v1_ConfigCommit_init_zero;
+    result = read_part(directory, "commit.pb", data, iot_edge_v1_ConfigCommit_size, &size);
+    if (result == SPOOL_READ_OK)
+        result = decode_message(iot_edge_v1_ConfigCommit_fields, data, size, &commit);
+    if (result != SPOOL_READ_OK)
+        return result;
+    return commit.sha256.size == 32U &&
+           edge_memory_config_valid(candidate, commit.revision, commit.sha256.bytes)
+        ? SPOOL_READ_OK : SPOOL_READ_INVALID;
 }
 
 /* EDTU0001 is a little-endian length-prefixed ConfigBegin followed by the
@@ -151,6 +166,8 @@ static bool prepare_checkpoint(const edge_spool *spool, spool_file *file) {
     if (!spool_path(path, sizeof(path), EDGE_DTU_CONFIG_ROOT, name))
         return false;
     bool required = access(path, F_OK) == 0;
+    if (!required && errno != ENOENT)
+        return false;
     size_t capacity = 12U + iot_edge_v1_ConfigBegin_size;
     for (uint32_t i = 0; i < config->item_count; ++i) {
         const edge_memory_config_item *source = &config->items[i];
@@ -178,64 +195,186 @@ static bool prepare_checkpoint(const edge_spool *spool, spool_file *file) {
     return false;
 }
 
-void edge_spool_read_checkpoint(const uint8_t platform_id[16], edge_checkpoint *out) {
-    char uuid[37], path[192];
-    edge_format_uuid_bytes(platform_id, uuid);
-    out->size = 0;
-    struct stat info;
-    if (!spool_path(path, sizeof(path), EDGE_DTU_CONFIG_ROOT, uuid) || stat(path, &info))
-        return;
-    if (!S_ISREG(info.st_mode) || info.st_size <= 0 || (uint64_t)info.st_size > sizeof(out->bytes) ||
-        !spool_read_into(path, out->bytes, (size_t)info.st_size)) {
-        edge_syslog(LOG_ERR, "cannot read DTU checkpoint for %s", uuid);
-        return;
-    }
-    out->size = (size_t)info.st_size;
-}
-
-static void decode_checkpoint(edge_spool *spool, const uint8_t *bytes, size_t total) {
+static spool_read_result decode_checkpoint(edge_memory_config_set *candidate,
+                                           const uint8_t *bytes, size_t total) {
     size_t offset = 8U, size;
     const uint8_t *part;
-    edge_memory_config_set candidate = {0};
-    bool ok = total >= 12U && memcmp(bytes, "EDTU0001", 8U) == 0 &&
-              checkpoint_part(bytes, total, &offset, &part, &size) &&
-              restore_begin(&candidate, part, size);
-    for (uint32_t i = 0; ok && i < candidate.item_count; ++i)
-        ok = checkpoint_part(bytes, total, &offset, &part, &size) &&
-             restore_config_item(&candidate, i, part, size);
-    if (!ok || offset != total ||
-        !edge_memory_config_commit(&spool->active_config, &candidate, candidate.revision,
-                                   candidate.digest))
-        edge_syslog(LOG_ERR, "invalid DTU checkpoint rejected for %s", spool->directory);
-    edge_memory_config_free(&candidate);
-}
-
-void edge_spool_restore_checkpoint(edge_spool *spool, const edge_checkpoint *checkpoint) {
-    if (checkpoint->size)
-        decode_checkpoint(spool, checkpoint->bytes, checkpoint->size);
-}
-
-bool edge_spool_restore_config(edge_spool *spool, const char *uuid) {
-    char active[192], previous[192];
-    if (!spool_path(active, sizeof(active), spool->directory, "active") ||
-        !spool_path(previous, sizeof(previous), spool->directory, "active.previous"))
-        return false;
-    /* An interrupted swap can leave both directories. Do not discard the
-     * fallback until the replacement's items and commit have been verified. */
-    if (access(active, F_OK) == 0 && !load_snapshot(active, &spool->active_config)) {
-        edge_syslog(LOG_WARNING, "discarded incomplete tmpfs active configuration for platform %s", uuid);
-        edge_log_local_fault(spool->platform_id, NULL, 0U, EDGE_LOCAL_FAULT_CONFIG, 11U);
-        spool_remove_tree(active);
+    if (total < 12U || memcmp(bytes, "EDTU0001", 8U) ||
+        !checkpoint_part(bytes, total, &offset, &part, &size))
+        return SPOOL_READ_INVALID;
+    spool_read_result result = restore_begin(candidate, part, size);
+    for (uint32_t i = 0; result == SPOOL_READ_OK && i < candidate->item_count; ++i) {
+        if (!checkpoint_part(bytes, total, &offset, &part, &size))
+            return SPOOL_READ_INVALID;
+        result = restore_config_item(candidate, i, part, size);
     }
-    if (access(previous, F_OK) == 0) {
-        if (!spool->active_config.revision && load_snapshot(previous, &spool->active_config)) {
-            if (rename(previous, active) != 0)
-                return false;
-        } else {
-            spool_remove_tree(previous);
-        }
+    if (result != SPOOL_READ_OK)
+        return result;
+    return offset == total && candidate->digest_valid ? SPOOL_READ_OK : SPOOL_READ_INVALID;
+}
+
+/* The publisher stores the exact staged bytes. Compare against the verified
+ * tmpfs candidate without allocating or decoding a second complete snapshot. */
+static bool checkpoint_matches(const edge_memory_config_set *config,
+                               const uint8_t *bytes, size_t total) {
+    size_t offset = 8U, size, begin_size;
+    const uint8_t *part;
+    uint8_t begin[iot_edge_v1_ConfigBegin_size];
+    if (total < 12U || memcmp(bytes, "EDTU0001", 8U) ||
+        !checkpoint_part(bytes, total, &offset, &part, &size) ||
+        !encode_begin(config, begin, &begin_size) || size != begin_size || memcmp(part, begin, size))
+        return false;
+    for (uint32_t i = 0; i < config->item_count; ++i) {
+        const edge_memory_config_item *item = &config->items[i];
+        if (!checkpoint_part(bytes, total, &offset, &part, &size) ||
+            size != item->payload_size || memcmp(part, item->payload, size))
+            return false;
+    }
+    return offset == total;
+}
+
+/* All accepted snapshots, including tmpfs-only ones, are bounded by
+ * prepare_checkpoint. Hand off just the selected wire image to the parent. */
+static bool pack_snapshot(const edge_memory_config_set *config, edge_checkpoint *out) {
+    size_t size;
+    memcpy(out->bytes, "EDTU0001", 8U);
+    if (!encode_begin(config, out->bytes + 12U, &size))
+        return false;
+    checkpoint_length(out->bytes + 8U, (uint32_t)size);
+    out->size = 12U + size;
+    for (uint32_t i = 0; i < config->item_count; ++i) {
+        const edge_memory_config_item *item = &config->items[i];
+        if (out->size > sizeof(out->bytes) - 4U ||
+            item->payload_size > sizeof(out->bytes) - out->size - 4U)
+            return false;
+        checkpoint_length(out->bytes + out->size, (uint32_t)item->payload_size);
+        memcpy(out->bytes + out->size + 4U, item->payload, item->payload_size);
+        out->size += 4U + item->payload_size;
     }
     return true;
+}
+
+static bool contains_dtu(const edge_memory_config_set *config) {
+    for (uint32_t i = 0; i < config->item_count; ++i)
+        if (config->items[i].requires_checkpoint)
+            return true;
+    return false;
+}
+
+static bool checkpoint_pending(const char *directory, bool *pending) {
+    char path[224];
+    if (!spool_path(path, sizeof(path), directory, "checkpoint.pending"))
+        return false;
+    *pending = access(path, F_OK) == 0;
+    return *pending || errno == ENOENT;
+}
+
+static bool clear_pending(const char *directory) {
+    char path[224];
+    return spool_path(path, sizeof(path), directory, "checkpoint.pending") &&
+           (!unlink(path) || errno == ENOENT);
+}
+
+/* Carry the requirement through the staging rename, even for the first DTU
+ * (no old checkpoint) and the last DTU's removal (no new DTU item). */
+static bool mark_pending(const char *directory, bool required) {
+    char path[224], commit[224];
+    return clear_pending(directory) && (!required ||
+        (spool_path(path, sizeof(path), directory, "checkpoint.pending") &&
+         spool_path(commit, sizeof(commit), directory, "commit.pb") &&
+         link(commit, path) == 0));
+}
+
+static bool finish_promotion(const char *active, const char *previous) {
+    return clear_pending(active) && spool_remove_tree(previous);
+}
+
+bool edge_spool_read_checkpoint(const uint8_t platform_id[16], edge_checkpoint *out,
+                                bool (*rollback)(void)) {
+    char uuid[37], directory[160], path[192], active[192], previous[192];
+    edge_format_uuid_bytes(platform_id, uuid);
+    if (!spool_path(path, sizeof(path), EDGE_DTU_CONFIG_ROOT, uuid) ||
+        !spool_path(directory, sizeof(directory), EDGE_SPOOL_ROOT, uuid) ||
+        !spool_path(active, sizeof(active), directory, "active") ||
+        !spool_path(previous, sizeof(previous), directory, "active.previous"))
+        return false;
+
+    spool_read_result flash = spool_read_bounded(path, out->bytes, sizeof(out->bytes), &out->size);
+    if (flash == SPOOL_READ_RETRY)
+        return false;
+    bool ok = false, pending = false;
+    edge_memory_config_set candidate = {0};
+    const spool_read_result current = load_snapshot(active, &candidate);
+    if (current == SPOOL_READ_RETRY || !checkpoint_pending(active, &pending))
+        goto done;
+    if (current == SPOOL_READ_OK && checkpoint_matches(&candidate, out->bytes, out->size)) {
+        ok = finish_promotion(active, previous);
+        goto done;
+    }
+
+    /* A different checkpoint is authoritative only after full validation.
+     * A corrupt one must not displace an already committed tmpfs snapshot. */
+    if (flash == SPOOL_READ_OK) {
+        if (pending || current != SPOOL_READ_OK)
+            edge_memory_config_free(&candidate);
+        edge_memory_config_set saved = {0};
+        flash = decode_checkpoint(&saved, out->bytes, out->size);
+        edge_memory_config_free(&saved);
+        if (flash == SPOOL_READ_RETRY)
+            goto done;
+    }
+    if (flash == SPOOL_READ_INVALID) {
+        edge_syslog(LOG_ERR, "invalid DTU checkpoint rejected for %s", uuid);
+        out->size = 0;
+    }
+    if (current == SPOOL_READ_OK && !pending && !out->size) {
+        /* Older writers left no pending marker. An interrupted first DTU
+         * replacement can still be recognized by the retained predecessor.
+         * A lone, completed tmpfs snapshot survives loss of the flash file. */
+        if (contains_dtu(&candidate)) {
+            pending = access(previous, F_OK) == 0;
+            if (!pending && errno != ENOENT)
+                goto done;
+        }
+        if (!pending) {
+            ok = pack_snapshot(&candidate, out) && spool_remove_tree(previous);
+            goto done;
+        }
+    }
+
+    /* Neither the gateway nor either directory may be changed on a
+     * temporary read/allocator failure, even when only previous is usable. */
+    edge_memory_config_free(&candidate);
+    const spool_read_result fallback = load_snapshot(previous, &candidate);
+    if (fallback == SPOOL_READ_RETRY)
+        goto done;
+    const bool restore = fallback == SPOOL_READ_OK &&
+        (!out->size || checkpoint_matches(&candidate, out->bytes, out->size));
+    if (restore && !out->size && !pack_snapshot(&candidate, out))
+        goto done;
+    if (current == SPOOL_READ_OK && (pending || restore) && rollback && !rollback())
+        goto done;
+    if (current == SPOOL_READ_INVALID) {
+        edge_syslog(LOG_WARNING, "discarded incomplete tmpfs active configuration for platform %s", uuid);
+        edge_log_local_fault(platform_id, NULL, 0U, EDGE_LOCAL_FAULT_CONFIG, 11U);
+    }
+    if (current != SPOOL_READ_MISSING && !spool_remove_tree(active))
+        goto done;
+    ok = restore ? rename(previous, active) == 0 :
+         fallback == SPOOL_READ_MISSING || spool_remove_tree(previous);
+done:
+    edge_memory_config_free(&candidate);
+    return ok;
+}
+
+bool edge_spool_restore_checkpoint(edge_spool *spool, const edge_checkpoint *checkpoint) {
+    if (!checkpoint->size)
+        return true;
+    edge_memory_config_set candidate = {0};
+    const bool ok = decode_checkpoint(&candidate, checkpoint->bytes, checkpoint->size) == SPOOL_READ_OK &&
+        edge_memory_config_commit(&spool->active_config, &candidate, candidate.revision, candidate.digest);
+    edge_memory_config_free(&candidate);
+    return ok;
 }
 
 bool edge_spool_config_begin(edge_spool *spool, uint64_t revision,
@@ -316,8 +455,10 @@ bool edge_spool_config_persist(const edge_spool *spool, uint64_t revision,
 
     /* Both candidates are sealed before either active path changes. Never
      * delete a previous snapshot if rollback itself was interrupted. */
-    if (access(previous, F_OK) == 0 && access(active, F_OK) != 0 &&
-        rename(previous, active) != 0)
+    if (!mark_pending(staging, checkpoint.directory != NULL))
+        goto discard;
+    if (access(active, F_OK) != 0 &&
+        (errno != ENOENT || (rename(previous, active) != 0 && errno != ENOENT)))
         goto discard;
     if (!spool_remove_tree(previous))
         goto discard;
@@ -327,7 +468,8 @@ bool edge_spool_config_persist(const edge_spool *spool, uint64_t revision,
     const bool promoted = rename(staging, active) == 0;
     if (promoted) {
         if (!checkpoint.directory || spool_file_publish(&checkpoint)) {
-            spool_remove_tree(previous);
+            if (!finish_promotion(active, previous))
+                edge_syslog(LOG_WARNING, "cannot clean up committed snapshot for %s", spool->directory);
             return true;
         }
     } else if (checkpoint.directory) {
@@ -359,31 +501,24 @@ bool edge_spool_config_recover(const edge_spool *spool, bool *committed) {
     if (access(staging, F_OK) != 0) {
         if (errno != ENOENT || access(active, F_OK) != 0)
             return false;
-        const edge_memory_config_set *config = &spool->staging_config;
-        bool required = access(path, F_OK) == 0;
-        if (!required && errno != ENOENT)
+        bool pending;
+        if (!checkpoint_pending(active, &pending))
             return false;
-        for (uint32_t i = 0; !required && i < config->item_count; ++i)
-            required = config->items[i].requires_checkpoint;
-        if (required) {
-            edge_spool restored = {0};
+        if (access(path, F_OK) == 0) {
+            bool invalid;
             size_t size;
-            uint8_t *bytes = spool_read_file(path, EDGE_DTU_CHECKPOINT_MAX, &size, NULL);
-            if (bytes) {
-                decode_checkpoint(&restored, bytes, size);
-                free(bytes);
-                if (!restored.active_config.revision) return false;
-            } else if (errno != ENOENT) {
+            uint8_t *bytes = spool_read_file(path, EDGE_DTU_CHECKPOINT_MAX, &size, &invalid);
+            if (!bytes && !invalid)
                 return false;
-            }
-            *committed = restored.active_config.revision == config->revision &&
-                         !memcmp(restored.active_config.digest, config->digest, 32);
-            edge_memory_config_free(&restored.active_config);
+            *committed = checkpoint_matches(&spool->staging_config, bytes, size);
+            free(bytes);
+        } else if (errno == ENOENT) {
+            *committed = !pending && !contains_dtu(&spool->staging_config);
         } else {
-            *committed = true;
+            return false;
         }
         if (*committed)
-            return spool_remove_tree(previous);
+            return finish_promotion(active, previous);
         if (rename(active, staging))
             return false;
     }

@@ -12,6 +12,25 @@ main_token=''
 main_progress_at=0
 recovery_pid=''
 recovery_started=0
+log_pid=''
+
+# BusyBox logger can wait indefinitely on a full logd socket. Keep at most
+# one child, never wait for log delivery, and expire it at the next check.
+watchdog_log() {
+	[ -z "$log_pid" ] || return 0
+	logger -t network-watchdog "$@" </dev/null >/dev/null 2>&1 &
+	log_pid=$!
+}
+
+expire_log() {
+	[ -n "$log_pid" ] || return 0
+	# The shell may already have reaped it. Do not signal a recycled PID.
+	if [ -r "/proc/$log_pid/stat" ] &&
+	   [ "$(awk '{print $4}' "/proc/$log_pid/stat" 2>/dev/null)" = "$$" ]; then
+		kill -KILL "$log_pid" 2>/dev/null
+	fi
+	log_pid=''
+}
 
 edgenode_main_running() {
 	local command pid parent parent_command expected_pid
@@ -37,6 +56,7 @@ edgenode_main_running() {
 
 ensure_edgenode_running() {
 	local now identity token health_pid health_tick required_pid
+	expire_log
 	now="$(uptime_seconds)" || return 0
 	if [ -n "$recovery_pid" ]; then
 		if kill -0 "$recovery_pid" 2>/dev/null; then
@@ -66,17 +86,17 @@ ensure_edgenode_running() {
 			main_progress_at="$now"
 		fi
 		[ $((now - main_progress_at)) -ge "$MAIN_STALL_TIMEOUT" ] || return 0
-		logger -t network-watchdog "edgenode main loop stalled for ${MAIN_STALL_TIMEOUT}s; restarting service"
 		/etc/init.d/edgenode restart >/dev/null 2>&1 &
 		recovery_pid=$!
+		watchdog_log "edgenode main loop stalled for ${MAIN_STALL_TIMEOUT}s; restarting service"
 		recovery_started="$now"
 		main_progress_at="$now"
 		return 0
 	fi
 
-	logger -t network-watchdog 'edgenode main process is not running; starting service'
 	/etc/init.d/edgenode start >/dev/null 2>&1 &
 	recovery_pid=$!
+	watchdog_log 'edgenode main process is not running; starting service'
 	recovery_started="$now"
 	main_identity=''
 }
@@ -142,13 +162,14 @@ while :; do
 		last_online="${now}"
 	elif [ "${REBOOT_ON_OFFLINE}" = 1 ] &&
 	     [ $((now - last_online)) -ge "${OFFLINE_TIMEOUT}" ]; then
-		logger -t network-watchdog \
+		watchdog_log \
 			"${PRIMARY_TARGET} and ${SECONDARY_TARGET} unreachable for ${OFFLINE_TIMEOUT}s, rebooting"
 		sync
 		reboot
 		sleep 60
 	fi
 
+	now="$(uptime_seconds)" || now="$cycle_started"
 	cycle_elapsed=$((now - cycle_started))
 	if [ "${cycle_elapsed}" -lt "${CHECK_INTERVAL}" ]; then
 		sleep $((CHECK_INTERVAL - cycle_elapsed))

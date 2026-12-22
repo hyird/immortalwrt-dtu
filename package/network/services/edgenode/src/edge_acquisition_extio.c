@@ -14,10 +14,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-/* dtu.io renews its subscription after 30 s of silence. Older services
- * cannot signal node-only changes, so retain a slow compatibility refresh. */
+/* Only notification-capable services promise a lease renewal after 30 s. */
 #define IO_WATCH_TIMEOUT_MS 45000U
-#define IO_LEGACY_REFRESH_MS 5000U
 
 struct edge_acquisition_extio_state {
     const iot_edge_v1_ExternalIoPointConfig *points[15];
@@ -27,7 +25,7 @@ struct edge_acquisition_extio_state {
     uint8_t *pending;
     size_t pending_size;
     uint8_t pending_id[16];
-    bool unavailable;
+    bool unavailable, expired;
     iot_edge_v1_CommandResult *result;
     uint64_t result_retry_ms;
 };
@@ -282,7 +280,7 @@ static void finish_output(edge_acquisition *acquisition, const edge_external_io_
     jobs->head = output->next;
     if (!jobs->head) jobs->tail = NULL;
     free(output);
-    acquisition->io_next_read_ms = 0;
+    acquisition->io_refresh = true;
 }
 
 static bool io_capability_changed(const edge_external_io_snapshot *left, const edge_external_io_snapshot *right) {
@@ -341,13 +339,19 @@ static bool prepare_external_io(edge_acquisition_device *device, const edge_exte
             break;
         }
     }
-    for (size_t i = 0; i < extio->count; ++i)
-        edge_acq_publish_gateway_value(device, &values[i], edge_realtime_ms());
-    (void)edge_acq_update_derived(device, values, extio->count, edge_realtime_ms());
+    if (any_available || !extio->expired) {
+        const int64_t timestamp = edge_realtime_ms();
+        for (size_t i = 0; i < extio->count; ++i)
+            edge_acq_publish_gateway_value(device, &values[i], timestamp);
+        (void)edge_acq_update_derived(device, values, extio->count, timestamp);
+    }
+    extio->expired = !any_available;
+    /* Invalidate the gateway on time even when the preceding sample is
+     * awaiting a receipt. Never replace that record or its identity. */
+    if (extio->pending) return true;
     const uint64_t interval = device->config->io_interval_ms ? device->config->io_interval_ms : (uint64_t)device->config->report_interval_sec * 1000U;
     extio->next_ms = now + interval;
     if (!any_available && extio->unavailable) return true;
-    extio->unavailable = !any_available;
     iot_edge_v1_TelemetryRecord record = iot_edge_v1_TelemetryRecord_init_zero;
     record.record_id.size = 16U;
     record_id((uint64_t)edge_realtime_ms(), record.record_id.bytes);
@@ -363,6 +367,7 @@ static bool prepare_external_io(edge_acquisition_device *device, const edge_exte
     edge_copy_text(record.direction, sizeof(record.direction), "UP");
     if (!edge_acq_ipc_encode_io(&record, &extio->pending, &extio->pending_size))
         return false;
+    extio->unavailable = !any_available;
     memcpy(extio->pending_id, record.record_id.bytes, 16U);
     extio->retry_ms = now;
     return true;
@@ -442,7 +447,7 @@ void edge_acq_local_ready(edge_acquisition *acquisition, uint64_t now) {
     if (size < 0 && (errno == EAGAIN || errno == EINTR)) return;
     if (size == 1) {
         const uint8_t event = *(const uint8_t *)&sample;
-        if (event == EDGE_IO_CHANGED) acquisition->io_next_read_ms = 0;
+        if (event == EDGE_IO_CHANGED) acquisition->io_refresh = true;
         /* A stream of invalidations cannot extend a pending RPC deadline. */
         if (!jobs->sampling) watch->deadline_ms = now + IO_WATCH_TIMEOUT_MS;
         return;
@@ -452,9 +457,9 @@ void edge_acq_local_ready(edge_acquisition *acquisition, uint64_t now) {
         return;
     }
     jobs->sampling = false;
-    watch->deadline_ms = now + IO_WATCH_TIMEOUT_MS;
+    acquisition->io_legacy = !sample.notifications;
+    watch->deadline_ms = sample.notifications ? now + IO_WATCH_TIMEOUT_MS : UINT64_MAX;
     if (!watching(acquisition)) return;
-    if (!sample.notifications) acquisition->io_next_read_ms = now + IO_LEGACY_REFRESH_MS;
     finish_sample(acquisition, &sample.snapshot, now, true);
 }
 
@@ -486,7 +491,8 @@ static uint64_t next_operation(const edge_acquisition *acquisition) {
     if (!jobs->watch.pid)
         return acquisition->io_connected ? 0 : acquisition->io_reconnect_ms;
     if (jobs->watch.fd < 0) return UINT64_MAX;
-    uint64_t next = acquisition->io_next_read_ms;
+    if (acquisition->io_refresh) return 0;
+    uint64_t next = UINT64_MAX;
     for (size_t i = 0; i < acquisition->device_count; ++i) {
         const edge_acquisition_device *device = &acquisition->devices[i];
         if (local_due(device, next))
@@ -495,11 +501,21 @@ static uint64_t next_operation(const edge_acquisition *acquisition) {
     return next;
 }
 
+/* Loss of a subscription invalidates each point at its own next sample
+ * deadline, not at the reconnect deadline. No repeated offline sampling. */
+static bool needs_expiry(const edge_acquisition_device *device) {
+    const edge_acquisition *owner = device->owner;
+    const edge_acquisition_extio_state *io = device->extio;
+    return watching(owner) && device->external_io_enabled && owner->io_capability_seen &&
+           !owner->io_connected && !io->unavailable && (!io->pending || !io->expired);
+}
+
 uint64_t edge_acq_local_deadline(const edge_acquisition *acquisition) {
     uint64_t next = next_operation(acquisition);
     for (size_t i = 0; i < acquisition->device_count; ++i) {
         const edge_acquisition_extio_state *io = acquisition->devices[i].extio;
         if (!io) continue;
+        if (needs_expiry(&acquisition->devices[i]) && io->next_ms < next) next = io->next_ms;
         if (io->result && io->result_retry_ms < next) next = io->result_retry_ms;
         if (io->pending && io->retry_ms < next) next = io->retry_ms;
     }
@@ -516,7 +532,7 @@ static void local_tick_shared(edge_acquisition *acquisition, uint64_t now) {
         jobs->advertised = false;
         if (!output && acquisition->io_enabled) {
             edge_external_io_job *watch = &jobs->watch;
-            acquisition->io_next_read_ms = UINT64_MAX;
+            acquisition->io_refresh = false;
             if (!watch->pid) {
                 jobs->sampling = edge_external_io_watch_start(watch, NULL);
                 if (!jobs->sampling)
@@ -544,6 +560,10 @@ static void local_tick_shared(edge_acquisition *acquisition, uint64_t now) {
         edge_acquisition_device *device = &acquisition->devices[i];
         edge_acquisition_extio_state *extio = device->extio;
         if (!extio) continue;
+        if (now >= extio->next_ms && needs_expiry(device) &&
+            !prepare_external_io(device, &acquisition->io_capability, now))
+            edge_log_local_fault(device->platform_id, device->config->device_id.bytes, 0U,
+                                 EDGE_LOCAL_FAULT_WORKER_ENCODE, 3U);
         if (extio->result && now >= extio->result_retry_ms) {
             edge_acq_ipc_io_result(acquisition, device->platform_id, extio->result);
             extio->result_retry_ms = now + 1000U;

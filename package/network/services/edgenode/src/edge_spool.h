@@ -1,5 +1,6 @@
 #pragma once
 
+#include <dirent.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -14,6 +15,7 @@ typedef struct {
     edge_memory_config_set staging_config;
     edge_memory_config_set active_config;
     edge_memory_outbox outbox;
+    DIR *restore;
     size_t pending_room;
     bool resume_delivery;
     void (*schedule)(void *context);
@@ -27,12 +29,16 @@ typedef struct {
     size_t size;
     uint8_t bytes[EDGE_DTU_CHECKPOINT_MAX];
 } edge_checkpoint;
-void edge_spool_read_checkpoint(const uint8_t platform_id[16], edge_checkpoint *out);
-void edge_spool_restore_checkpoint(edge_spool *spool, const edge_checkpoint *checkpoint);
+bool edge_spool_read_checkpoint(const uint8_t platform_id[16], edge_checkpoint *out,
+                                bool (*rollback)(void));
+bool edge_spool_restore_checkpoint(edge_spool *spool, const edge_checkpoint *checkpoint);
 
-/* Loads tmpfs active config and unacknowledged Envelope files. */
-bool edge_spool_init(edge_spool *spool, const uint8_t platform_id[16],
+/* Restore before accepting writes or delivering messages. Each step consumes
+ * at most one batch; free also closes an interrupted directory scan. */
+bool edge_spool_open(edge_spool *spool, const uint8_t platform_id[16],
                      size_t outbox_maximum_bytes);
+typedef enum { EDGE_RESTORE_ERROR, EDGE_RESTORE_MORE, EDGE_RESTORE_DONE } edge_restore_result;
+edge_restore_result edge_spool_restore_step(edge_spool *spool);
 void edge_spool_free(edge_spool *spool);
 
 bool edge_spool_config_begin(edge_spool *spool, uint64_t revision,

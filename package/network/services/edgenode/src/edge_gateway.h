@@ -20,7 +20,7 @@ typedef struct {
     struct edge_session *session;
     edge_gateway_complete complete;
     bool stale, include_points, order, sampling_changed;
-    uint64_t epoch;
+    uint64_t epoch, connection_generation;
     iot_edge_v1_ModbusGatewayRequest_request_id_t id;
     edge_gateway_config settings;
     uint32_t offset, limit;
@@ -33,11 +33,11 @@ typedef struct {
 typedef struct edge_gateway {
     edge_modbus_gateway *map;
     edge_modbus_gateway_server *server;
-    bool network_available, migrating, refreshing, refresh_again;
+    bool network_available, migrating, refreshing, refresh_again, stop_sampling_pending;
     unsigned ifindex;
     edge_task resolution, persistence, csv, page;
     edge_network_binding binding;
-    uint64_t page_epoch;
+    uint64_t page_epoch, page_generation;
     iot_edge_v1_ModbusGatewayRequest_request_id_t page_id;
     uint32_t page_offset, page_limit;
     bool page_settings;

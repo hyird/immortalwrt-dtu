@@ -384,8 +384,8 @@ void edge_acquisition_tick(edge_acquisition *acquisition, uint64_t now_ms) {
     if (acquisition->worker_pid > 0 && acquisition->worker_fd < 0 &&
         edge_process_reap_nonblock(&acquisition->worker_pid))
         worker_reaped(acquisition, now_ms);
-    if (acquisition->worker_required && acquisition->worker_pid == 0 &&
-        now_ms >= acquisition->worker_restart_at_ms) {
+    if (acquisition->swap_state == EDGE_ACQ_RUNNING && acquisition->worker_required &&
+        !acquisition->worker_pid && now_ms >= acquisition->worker_restart_at_ms) {
         char error[128];
         if (!start_worker(acquisition, false, error, sizeof(error)))
             acquisition->worker_restart_at_ms = now_ms + EDGE_ACQUISITION_RESTART_MS;
@@ -431,7 +431,8 @@ uint64_t edge_acquisition_deadline(const edge_acquisition *acquisition) {
     if (acquisition->swap_state == EDGE_ACQ_STOPPING)
         return acquisition->swap_deadline_ms;
     if (!acquisition->worker_pid)
-        return acquisition->worker_required ? acquisition->worker_restart_at_ms : 0;
+        return acquisition->swap_state == EDGE_ACQ_RUNNING && acquisition->worker_required
+            ? acquisition->worker_restart_at_ms : 0;
     if (acquisition->worker_fd < 0)
         return 0;
     const uint64_t watchdog = acquisition->worker_last_progress_ms + EDGE_ACQUISITION_WATCHDOG_MS;

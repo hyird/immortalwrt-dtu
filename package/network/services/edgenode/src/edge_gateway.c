@@ -33,9 +33,17 @@ static void exported(void *context, bool success, const void *reply) {
     }
 }
 
+static void stop_sampling(edge_app *app) {
+    /* A full control socket can postpone this optimization, not a committed
+     * disable. A further sample or worker exit gives us another chance. */
+    app->gateway.stop_sampling_pending = !edge_acquisition_set_gateway_enabled(app->acquisition, false);
+}
+
 void edge_gateway_sample(void *context, const uint8_t platform[16],
                                 const edge_acquisition_sample *sample) {
     edge_app *app = context;
+    if (app->gateway.stop_sampling_pending)
+        stop_sampling(app);
     const uint64_t now = edge_monotonic_ms();
     edge_modbus_gateway_update(app->gateway.map, platform, sample, now);
     /* A prepared order or settings change must also see invalidations and
@@ -101,10 +109,14 @@ bool edge_gateway_publish(edge_modbus_gateway *map, edge_map_change *change) {
     return true;
 }
 
-bool edge_gateway_recover(void) {
-    struct stat backup;
+static void discard_partial_map(void) {
     if (unlink(EDGE_GATEWAY_MAP_PATH ".tmp") && errno != ENOENT)
         edge_syslog(LOG_WARNING, "cannot remove interrupted Modbus map: %m");
+}
+
+bool edge_gateway_recover(void) {
+    struct stat backup;
+    discard_partial_map();
     if (stat(PREVIOUS_MAP, &backup))
         return errno == ENOENT;
     if (backup.st_size) {
@@ -418,15 +430,15 @@ bool edge_gateway_busy(const edge_app *app) {
 static bool current_session(const edge_gateway_change *change) {
     const edge_session *session = change->session;
     return !session->app->stopping && session->websocket_open && session->identity.enrolled &&
-           session->identity.epoch == change->epoch;
+           session->identity.epoch == change->epoch &&
+           session->connection_generation == change->connection_generation;
 }
 
 static void complete_change(edge_app *app, const char *error) {
     edge_gateway *gateway = &app->gateway;
     edge_gateway_change *change = &gateway->change;
-    if (error && change->sampling_changed &&
-        !edge_acquisition_set_gateway_enabled(app->acquisition, app->config.gateway.enabled))
-        edge_syslog(LOG_ERR, "cannot restore gateway sampling mode after settings failure");
+    if (error && change->sampling_changed)
+        stop_sampling(app);
     edge_modbus_gateway_close(change->server);
     edge_modbus_gateway_free(change->map);
     change->map = NULL;
@@ -449,55 +461,73 @@ static bool persist_change(void *context, void *reply) {
     const edge_app *app = context;
     const edge_gateway_change *change = &app->gateway.change;
     save_status *status = reply;
+    if (change->order) {
+        /* No settings or checkpoint follows an order. The atomic rename
+         * alone commits it, just as it does for the next boot. */
+        *status = (!unlink(PREVIOUS_MAP) || errno == ENOENT) &&
+                  edge_modbus_gateway_commit(change->map, EDGE_GATEWAY_MAP_PATH)
+                      ? SAVED : MAP_FAILED_TO_SAVE;
+        return true;
+    }
     edge_map_change publication;
     if (!edge_gateway_publish(change->map, &publication)) {
         *status = MAP_FAILED_TO_SAVE;
         return true;
     }
-    const bool saved = change->order || edge_config_save_modbus_gateway(&change->settings);
+    const bool saved = edge_config_save_modbus_gateway(&change->settings);
     edge_gateway_finish(publication, saved);
     *status = saved ? SAVED : SETTINGS_FAILED_TO_SAVE;
     return true;
 }
 
+static bool same_order(const edge_modbus_gateway *disk, const edge_modbus_gateway *map) {
+    if (disk->count != map->count)
+        return false;
+    for (size_t i = 0; i < disk->count; ++i) {
+        const edge_gateway_point *a = &disk->points[i], *b = &map->points[i];
+        if (memcmp(a->platform, b->platform, 16) || memcmp(a->device, b->device, 16) ||
+            strcmp(a->element, b->element))
+            return false;
+    }
+    return true;
+}
+
 static bool recover_change(void *context, void *reply) {
-    (void)reply;
     const edge_app *app = context;
     const edge_gateway_change *change = &app->gateway.change;
+    bool *committed = reply;
+    *committed = false;
+    if (change->order) {
+        /* A killed writer can have completed rename. Compare only persisted
+         * identities; the live layout and samples aren't in the map file. */
+        discard_partial_map();
+        edge_modbus_gateway *disk = edge_modbus_gateway_load(EDGE_GATEWAY_MAP_PATH);
+        if (!disk)
+            return false;
+        *committed = same_order(disk, change->map);
+        const bool known = *committed || same_order(disk, app->gateway.map);
+        edge_modbus_gateway_free(disk);
+        return known;
+    }
     const bool restored = !edge_modbus_gateway_dirty(change->map) || edge_gateway_recover();
     /* A lost exit status is not proof that the UCI rename did not happen. */
-    return (change->order || edge_config_save_modbus_gateway(&app->config.gateway)) && restored;
+    return edge_config_save_modbus_gateway(&app->config.gateway) && restored;
 }
 
-static void recovered(void *context, bool success, const void *reply) {
-    (void)reply;
-    if (!success)
-        edge_syslog(LOG_ERR, "cannot roll back interrupted gateway persistence");
-    complete_change(context, "网关配置保存超时或进程异常");
-}
-
-static void change_saved(void *context, bool success, const void *reply) {
-    edge_app *app = context;
+static void activate_change(edge_app *app) {
     edge_gateway *gateway = &app->gateway;
     edge_gateway_change *change = &gateway->change;
-    if (!success) {
-        if (!edge_task_start(app->loop, &gateway->persistence, "edge-gw-undo", GATEWAY_WRITE_TIMEOUT,
-                             recover_change, recovered, app, 0))
-            recovered(app, false, NULL);
-        return;
-    }
-    const save_status status = *(const save_status *)reply;
-    if (status != SAVED) {
-        complete_change(app, change->order ? order_error :
-            status == MAP_FAILED_TO_SAVE ? "无法持久保存地址映射" : "无法持久保存网关配置");
-        return;
-    }
     /* Once authorized and persisted the change is node state, even if the
      * requester disconnected. Never activate a stale physical binding. */
     if (!change->order) {
+        const bool disabling = app->config.gateway.enabled && !change->settings.enabled;
         app->config.gateway = change->settings;
         if (change->server || !change->settings.enabled || change->stale)
             close_listener(gateway);
+        /* Until all clients are gone a queued partial write can still need
+         * the preceding command's readback to merge the untouched words. */
+        if (disabling)
+            stop_sampling(app);
         gateway->error[0] = '\0';
         if (change->stale) {
             gateway->refresh_again = true;
@@ -515,6 +545,36 @@ static void change_saved(void *context, bool success, const void *reply) {
     edge_gateway_activate(gateway, change->map);
     change->map = NULL;
     complete_change(app, NULL);
+}
+
+static void recovered(void *context, bool success, const void *reply) {
+    edge_app *app = context;
+    if (!success) {
+        /* Don't serve or acknowledge either layout if flash is unreadable. */
+        edge_syslog(LOG_ERR, "cannot resolve interrupted gateway persistence");
+        close_listener(&app->gateway);
+        ev_break(app->loop, EVBREAK_ALL);
+    } else if (*(const bool *)reply) {
+        activate_change(app);
+    } else {
+        complete_change(app, "网关配置保存超时或进程异常");
+    }
+}
+
+static void change_saved(void *context, bool success, const void *reply) {
+    edge_app *app = context;
+    if (!success) {
+        if (!edge_task_start(app->loop, &app->gateway.persistence, "edge-gw-undo", GATEWAY_WRITE_TIMEOUT,
+                             recover_change, recovered, app, sizeof(bool)))
+            recovered(app, false, NULL);
+        return;
+    }
+    const save_status status = *(const save_status *)reply;
+    if (status == SAVED)
+        activate_change(app);
+    else
+        complete_change(app, app->gateway.change.order ? order_error :
+            status == MAP_FAILED_TO_SAVE ? "无法持久保存地址映射" : "无法持久保存网关配置");
 }
 
 static bool begin_save(edge_app *app) {
@@ -581,11 +641,12 @@ static void settings_prepared(void *context, bool success, const void *reply) {
             }
         }
     }
-    if (app->config.gateway.enabled != change->settings.enabled) {
-        if (!edge_acquisition_set_gateway_enabled(app->acquisition, change->settings.enabled)) {
+    if (!app->config.gateway.enabled && change->settings.enabled) {
+        if (!edge_acquisition_set_gateway_enabled(app->acquisition, true)) {
             complete_change(app, "采集进程忙，请稍后重试");
             return;
         }
+        gateway->stop_sampling_pending = false;
         change->sampling_changed = true;
     }
     if (!begin_save(app))
@@ -622,6 +683,7 @@ bool edge_gateway_begin_change(edge_session *session, const iot_edge_v1_ModbusGa
     edge_gateway_change *change = &app->gateway.change;
     *change = (edge_gateway_change){
         .session = session, .complete = complete, .epoch = session->identity.epoch,
+        .connection_generation = session->connection_generation,
         .id = request->request_id, .order = request->has_order,
         .include_points = request->include_points, .offset = request->offset, .limit = request->limit,
     };

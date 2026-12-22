@@ -35,7 +35,8 @@ static struct { int fd; } ai_port = {7};
 static unsigned char ai_pending[64];
 static bool supported = true, ai_waiting, ai_valid = true;
 static char hardware_error[160], ai_error[160];
-static int writes, flushes, closed;
+static int writes, flushes, closed, notifications;
+static void queue_notification(bool change) { assert(change); ++notifications; }
 static bool write_fails;
 static void uloop_timeout_set(struct uloop_timeout *t, int delay)
 { t->delay = delay; t->armed = true; }
@@ -67,12 +68,14 @@ int main(void)
     ai_timeout(&ai_deadline);
     assert(!ai_waiting && !ai_valid && !ai_deadline.armed);
     assert(!strcmp(ai_error, "AI response timeout"));
+    assert(notifications == 1);
     ai_query(&ai_timer);
     assert(writes == 2 && ai_waiting && ai_deadline.armed);
     /* Deadline wins the tie: next request must retain its own deadline. */
     ai_timeout(&ai_deadline);
     ai_query(&ai_timer);
     assert(writes == 3 && ai_waiting && ai_deadline.armed);
+    assert(notifications == 1); /* No repeat invalidation until recovery. */
     /* Normal completed replies permit one request at every subsequent tick. */
     for (int i = 0; i < 10; ++i) {
         ai_waiting = false;
@@ -81,9 +84,11 @@ int main(void)
         assert(writes == 4 + i && ai_timer.delay == 1000 && ai_waiting);
     }
     ai_waiting = false;
+    ai_valid = true;
     write_fails = true;
     ai_query(&ai_timer);
     assert(!ai_waiting && !ai_valid && !ai_deadline.armed && closed == 1);
+    assert(notifications == 2);
     write_fails = false;
     ai_query(&ai_timer);
     assert(ai_port.fd == 7 && ai_waiting && ai_deadline.armed);

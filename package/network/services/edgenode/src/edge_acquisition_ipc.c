@@ -142,6 +142,7 @@ static bool payload_valid(const edge_acquisition_message *message) {
     case EDGE_ACQUISITION_CONTROL_RAW_TELEMETRY:
         return size == 1U;
     case EDGE_ACQUISITION_EVENT_IO_RESUMED:
+    case EDGE_ACQUISITION_CONTROL_IO_REFRESH:
     case EDGE_ACQUISITION_CONTROL_STOP:
     case EDGE_ACQUISITION_CONTROL_SL651_COMMIT:
     case EDGE_ACQUISITION_CONTROL_IO_QUIESCE:
@@ -218,9 +219,23 @@ void edge_acq_apply_external_io(edge_acquisition *acquisition, const uint8_t pla
             acquisition->platform_io[i] = enabled;
         acquisition->io_enabled |= acquisition->platform_io[i];
     }
+    /* A package installed after startup can be the first reason to run a
+     * worker. The same path handles negotiation after staging but before
+     * activation. Only the owner schedules it, never a quiesced worker. */
+    if (acquisition->io_enabled && !acquisition->worker_required) {
+        acquisition->worker_required = true;
+        acquisition->worker_restart_at_ms = edge_monotonic_ms();
+    }
     for (size_t i = 0; i < acquisition->device_count; ++i)
         if (!memcmp(acquisition->devices[i].platform_id, platform_id, 16U))
             acquisition->devices[i].external_io_enabled = enabled;
+}
+
+void edge_acquisition_refresh_external_io(edge_acquisition *acquisition) {
+    if (!acquisition || acquisition->worker_fd < 0 || !acquisition->io_enabled ||
+        acquisition->swap_state != EDGE_ACQ_RUNNING) return;
+    begin_message(acquisition, EDGE_ACQUISITION_CONTROL_IO_REFRESH, NULL, 0U);
+    (void)transmit(acquisition, MSG_DONTWAIT);
 }
 
 void edge_acq_ipc_stop(edge_acquisition *acquisition) {
@@ -487,6 +502,10 @@ static bool dispatch_control(edge_acquisition *acquisition, bool *stop) {
         break;
     case EDGE_ACQUISITION_CONTROL_EXTERNAL_IO_ENABLE:
         edge_acq_apply_external_io(acquisition, platform, message->payload.telemetry[0] != 0);
+        break;
+    case EDGE_ACQUISITION_CONTROL_IO_REFRESH:
+        if (acquisition->io_legacy)
+            acquisition->io_refresh = true;
         break;
     case EDGE_ACQUISITION_CONTROL_RAW_TELEMETRY:
         edge_acq_apply_telemetry_format(acquisition, platform, message->payload.telemetry[0] != 0);

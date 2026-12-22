@@ -92,6 +92,9 @@ bool edge_acquisition_set_raw_telemetry(edge_acquisition *acquisition,
 bool edge_acquisition_set_external_io(edge_acquisition *acquisition,
                                       const uint8_t platform_id[16], bool enabled);
 
+/* Heartbeat demand for old services without change notifications. */
+void edge_acquisition_refresh_external_io(edge_acquisition *acquisition);
+
 /* Drains worker events and restarts a failed worker; it performs no device I/O. */
 void edge_acquisition_tick(edge_acquisition *acquisition, uint64_t now_ms);
 

@@ -60,6 +60,28 @@ static unsigned long number_option(struct uci_context *context, struct uci_secti
     return parsed;
 }
 
+/* Runs inside the supervised config reader, never before procd registration.
+ * A configured model is an explicit override. Cache first-boot detection in
+ * UCI for other consumers, but do not require writable flash to identify it. */
+static bool load_model(struct uci_context *context, struct uci_package **package,
+                       struct uci_section *node, edge_app_config *config) {
+    if (config->model[0]) return true;
+    FILE *input = fopen("/tmp/sysinfo/model", "r");
+    if (!input) return false;
+    char detected[sizeof(config->model) + 1U];
+    const bool read = fgets(detected, sizeof(detected), input) != NULL;
+    fclose(input);
+    if (!read) return false;
+    const size_t n = strcspn(detected, "\r\n");
+    if (!n || n >= sizeof(config->model)) return false;
+    memcpy(config->model, detected, n);
+    config->model[n] = '\0';
+    struct uci_ptr ptr = {.p = *package, .s = node, .option = "model", .value = config->model};
+    if (uci_set(context, &ptr) == UCI_OK)
+        (void)uci_commit(context, package, false);
+    return true;
+}
+
 static bool duplicate_platform(const edge_app_config *config, const uint8_t id[16]) {
     for (size_t index = 0; index < config->platform_count; ++index)
         if (memcmp(config->platforms[index].id, id, 16U) == 0)
@@ -89,18 +111,18 @@ bool edge_config_load(edge_app_config *config, char *error, size_t error_size) {
         return false;
     }
 
-    bool have_node = false;
+    struct uci_section *node = NULL;
     bool have_hardware = false;
     bool have_modem = false;
     struct uci_element *element;
     uci_foreach_element(&package->sections, element) {
         struct uci_section *section = uci_to_section(element);
         if (strcmp(section->type, "node") == 0) {
-            if (have_node ||
+            if (node ||
                 !copy_option(context, section, "imei", config->imei, sizeof(config->imei),
                              false, error, error_size) ||
                 !copy_option(context, section, "model", config->model, sizeof(config->model),
-                             true, error, error_size))
+                             false, error, error_size))
                 goto fail;
             if (config->imei[0] != '\0' && !edge_protocol_validate_imei(config->imei)) {
                 edge_set_error(error, error_size, "node IMEI must be 15 digits with valid Luhn check");
@@ -120,7 +142,7 @@ bool edge_config_load(edge_app_config *config, char *error, size_t error_size) {
                 goto fail;
             config->heartbeat_interval_sec = (uint16_t)number_option(
                 context, section, "heartbeat_interval_sec", 300U, 5U, 3600U);
-            have_node = true;
+            node = section;
             continue;
         }
         if (strcmp(section->type, "hardware") == 0) {
@@ -191,8 +213,12 @@ bool edge_config_load(edge_app_config *config, char *error, size_t error_size) {
         ++config->platform_count;
     }
 
-    if (!have_node) {
+    if (!node) {
         edge_set_error(error, error_size, "one node section is required");
+        goto fail;
+    }
+    if (!load_model(context, &package, node, config)) {
+        edge_set_error(error, error_size, "missing UCI option: model");
         goto fail;
     }
     config->terminal_available = edge_capability_has_terminal();

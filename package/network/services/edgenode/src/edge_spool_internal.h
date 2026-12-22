@@ -2,10 +2,6 @@
 
 #include "edge_spool.h"
 
-/* Startup validates each source before replacing any recovered state. */
-bool edge_spool_restore_config(edge_spool *spool, const char *uuid);
-bool edge_spool_restore_outbox(edge_spool *spool, size_t maximum_bytes);
-
 /* Global retention consults live priority metadata before reading cold files. */
 #define EDGE_SPOOL_EVICTION_BUDGET 8U
 void edge_spool_regular_added(void);

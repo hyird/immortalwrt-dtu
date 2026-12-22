@@ -16,6 +16,19 @@ static void require(bool ok, const char *reason) {
     if (!ok) { fprintf(stderr, "%s\n", reason); exit(1); }
 }
 
+static bool restore(edge_spool *spool, const uint8_t platform[16], size_t maximum) {
+    if (!edge_spool_open(spool, platform, maximum)) return false;
+    edge_restore_result result;
+    do {
+        const size_t before = spool->outbox.count;
+        result = edge_spool_restore_step(spool);
+        require(spool->outbox.count - before <= 16U, "unbounded backlog batch");
+    } while (result == EDGE_RESTORE_MORE);
+    if (result == EDGE_RESTORE_DONE) return true;
+    edge_spool_free(spool);
+    return false;
+}
+
 #ifdef __linux__
 enum failure { NONE, OPEN_FILE, READ_FILE, FILE_BUFFER, DECODE_FIELD, CACHE_ENTRY };
 static enum failure fault;
@@ -117,9 +130,9 @@ static void retry_restore(edge_spool *spool, const uint8_t platform[16], const u
     edge_spool_free(spool);
     wire_size = size;
     fault = failure;
-    require(!edge_spool_init(spool, platform, size * 2) && fault == NONE,
+    require(!restore(spool, platform, size * 2) && fault == NONE,
             "transient failure did not abort outbox recovery");
-    require(edge_spool_init(spool, platform, size * 2), "retry outbox recovery");
+    require(restore(spool, platform, size * 2), "retry outbox recovery");
     const edge_memory_message *saved = edge_spool_outbox_first(spool);
     require(saved && !memcmp(saved->message_id, id, 16) && saved->payload_size == size &&
             !memcmp(saved->payload, wire, size), "transient failure lost or changed message");
@@ -169,7 +182,7 @@ static void check_pressure(void) {
     edge_spool spools[3];
     for (unsigned i = 0; i < 3U; ++i) {
         const uint8_t platform[16] = {(uint8_t)(i + 1U)};
-        require(edge_spool_init(&spools[i], platform, 65536U), "init pressure platform");
+        require(restore(&spools[i], platform, 65536U), "init pressure platform");
     }
     char path[232], protected_path[232], directory[192];
     seed(&spools[0], 1U, true, path);
@@ -180,6 +193,15 @@ static void check_pressure(void) {
     for (unsigned i = 4; i < 140; ++i)
         seed(&spools[i % 2U], (uint8_t)i, false, path);
 
+    edge_spool_free(&spools[1]);
+    const uint8_t second[16] = {2};
+    require(edge_spool_open(&spools[1], second, 65536U) &&
+            edge_spool_restore_step(&spools[1]) == EDGE_RESTORE_MORE &&
+            spools[1].outbox.count && spools[1].outbox.count <= 16U,
+            "backlog did not yield to the event loop");
+    edge_spool_free(&spools[1]);
+    require(restore(&spools[1], second, 65536U) && spools[1].outbox.count == 68U,
+            "interrupted recovery changed the backlog");
     pressure.active = spools;
     pressure.goal = 75U;
     edge_spool_set_maintenance(&spools[0], schedule, &pressure.scheduled);
@@ -263,7 +285,7 @@ int main(void) {
     size_t retry_size = record_wire(platform, one, iot_edge_v1_Protocol_PROTOCOL_EXTERNAL_IO, 2, retry);
     require(a == b && b == c, "unexpected record sizes");
     edge_spool spool;
-    require(edge_spool_init(&spool, platform, a * 2), "initialize spool");
+    require(restore(&spool, platform, a * 2), "initialize spool");
 #ifdef __linux__
     require(edge_spool_outbox_put(&spool, regular, normal, c), "save regular for recovery");
     retry_restore(&spool, platform, regular, normal, c, CACHE_ENTRY);
@@ -279,13 +301,13 @@ int main(void) {
     const uint8_t malformed[] = {0};
     require(edge_spool_outbox_put(&spool, other, malformed, sizeof(malformed)), "seed malformed file");
     edge_spool_free(&spool);
-    require(edge_spool_init(&spool, platform, a * 2) && spool.outbox.count == 1 &&
+    require(restore(&spool, platform, a * 2) && spool.outbox.count == 1 &&
             !edge_spool_outbox_ack(&spool, other), "malformed file blocked recovery");
     require(edge_spool_outbox_put(&spool, regular, normal, c), "save regular record");
     require(edge_spool_outbox_put_priority(&spool, two, second, b, true), "save second IO record");
     require(spool.outbox.count == 2 && !edge_spool_outbox_ack(&spool, regular), "priority did not evict only regular record");
     edge_spool_free(&spool);
-    require(edge_spool_init(&spool, platform, 1), "restore reduced-limit spool");
+    require(restore(&spool, platform, 1), "restore reduced-limit spool");
     require(spool.outbox.count == 2, "protected backlog lost on restart");
     const edge_memory_message *saved = edge_spool_outbox_first(&spool);
     /* Directory enumeration order is not an outbox identity guarantee. */

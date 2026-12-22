@@ -558,7 +558,7 @@ int edge_acq_dispatch_stream(edge_acquisition *acquisition, int fd, short intere
 
 void edge_acq_run_scheduler(edge_acquisition *acquisition) {
     struct edge_acq_events events = {.status_dirty = true};
-    struct edge_acq_local_job local = {.advertised = access("/etc/init.d/dtu-io", X_OK) == 0};
+    struct edge_acq_local_job local = {.advertised = acquisition->external_io_available};
     sigset_t mask;
     sigemptyset(&mask);
     sigaddset(&mask, SIGCHLD);

@@ -41,7 +41,8 @@ typedef struct {
 } edge_network_transaction;
 
 static bool reload_network(bool switch_mode, bool restoring);
-static bool restore_network_once(bool switch_mode);
+static bool restore_network(int guard, bool switch_mode, unsigned attempts);
+static int take_ownership(void);
 static bool set_deadline(int fd, uint64_t deadline);
 
 bool edge_network_pending(void) {
@@ -101,7 +102,7 @@ static bool validate_request(const iot_edge_v1_NetworkConfigRequest *request,
 }
 
 static bool prepare_request(const iot_edge_v1_NetworkConfigRequest *request,
-                            const char *protected_device_name, int guard_fd,
+                            const char *protected_device_name, int guard, int pending,
                             char *error, size_t error_size) {
     const bool managed = request->switch_mode || request->uplink_preference != 0;
     struct uci_context *context = uci_alloc_context();
@@ -128,7 +129,7 @@ static bool prepare_request(const iot_edge_v1_NetworkConfigRequest *request,
         break;
     case EDGE_NET_STAGE_READY:
         /* Persist the recovery boundary before even the first UCI delta. */
-        if (guard_fd >= 0 && !set_deadline(guard_fd, NETWORK_COMMITTING))
+        if (pending >= 0 && !set_deadline(pending, NETWORK_COMMITTING))
             break;
         ok = edge_net_commit_package(context, changes.network) &&
              edge_net_commit_package(context, changes.dhcp) &&
@@ -139,8 +140,8 @@ static bool prepare_request(const iot_edge_v1_NetworkConfigRequest *request,
     case EDGE_NET_STAGE_REJECTED:
         /* Supervised recovery belongs to the detached owner, even if this
          * writer dies. A direct caller must restore before returning. */
-        if (guard_fd < 0) {
-            if (!restore_network_once(request->switch_mode)) {
+        if (pending < 0) {
+            if (!restore_network(guard, request->switch_mode, 1U)) {
                 edge_net_set_error(error, error_size,
                     "UCI rejected the network configuration; rollback failed, backup retained");
                 break;
@@ -157,8 +158,15 @@ static bool prepare_request(const iot_edge_v1_NetworkConfigRequest *request,
 bool edge_network_prepare(const iot_edge_v1_NetworkConfigRequest *request,
                           const char *protected_device_name, char *error,
                           size_t error_size) {
-    return validate_request(request, error, error_size) &&
-           prepare_request(request, protected_device_name, -1, error, error_size);
+    const int guard = take_ownership();
+    if (guard < 0) {
+        edge_net_set_error(error, error_size, "cannot reserve network configuration");
+        return false;
+    }
+    const bool ok = validate_request(request, error, error_size) &&
+                    prepare_request(request, protected_device_name, guard, -1, error, error_size);
+    close(guard);
+    return ok;
 }
 
 static bool restore_package(const char *name, const char *backup) {
@@ -206,32 +214,29 @@ static bool restore_network_once(bool switch_mode) {
     return restored && reload_network(switch_mode, true);
 }
 
+static bool run_reload(const char *const argv[], bool restoring) {
+    /* The rollback writer leads a process group. Its outer deadline must
+     * terminate service scripts as well as the process waiting for them. */
+    return restoring ? edge_process_run_in_group(argv, -1, -1, false, 30000U) == 0
+                     : edge_process_run(argv, -1, -1) == 0;
+}
+
 static bool reload_network(bool switch_mode, bool restoring) {
     const bool reload_mwan3 = access(EDGE_MWAN3_BACKUP_PATH, F_OK) == 0;
     const char *mode = reload_mwan3 ? (restoring ? "restore-managed-mwan3" : "defer-managed-mwan3") :
                        switch_mode ? "edgenode-switch" : NULL;
     const char *network[] = {"/etc/init.d/network", "reload", mode, NULL};
-    if (access(EDGE_NETWORK_BACKUP_PATH, F_OK) == 0 && edge_process_run(network, -1, -1) != 0)
+    if (access(EDGE_NETWORK_BACKUP_PATH, F_OK) == 0 && !run_reload(network, restoring))
         return false;
     if (access(EDGE_DHCP_BACKUP_PATH, F_OK) == 0) {
         const char *dnsmasq[] = {"/etc/init.d/dnsmasq", "reload", NULL};
         const char *odhcpd[] = {"/etc/init.d/odhcpd", "reload", NULL};
-        if (edge_process_run(dnsmasq, -1, -1) != 0 ||
-            (access(odhcpd[0], X_OK) == 0 && edge_process_run(odhcpd, -1, -1) != 0))
+        if (!run_reload(dnsmasq, restoring) ||
+            (access(odhcpd[0], X_OK) == 0 && !run_reload(odhcpd, restoring)))
             return false;
     }
     const char *mwan3[] = {MWAN3_SERVICE, "reload", NULL};
-    return !reload_mwan3 || edge_process_run(mwan3, -1, -1) == 0;
-}
-
-static bool restore_network(bool switch_mode) {
-    for (unsigned attempt = 0U; attempt < NETWORK_RESTORE_ATTEMPTS; ++attempt) {
-        if (attempt && edge_process_wait_readable(-1, edge_monotonic_ms() + 1000U) < 0)
-            break;
-        if (restore_network_once(switch_mode))
-            return true;
-    }
-    return false;
+    return !reload_mwan3 || run_reload(mwan3, restoring);
 }
 
 static bool write_marker(const char *path, const edge_network_marker *marker) {
@@ -270,6 +275,64 @@ static int take_ownership(void) {
         return -1;
     }
     return fd;
+}
+
+static pid_t fork_writer(int guard) {
+    if (!lock_range(guard, 1, 1, F_UNLCK))
+        return -1;
+    const pid_t parent = getpid();
+    const pid_t writer = fork();
+    if (!writer) {
+        edge_process_reset_signals();
+        /* Check parent identity AFTER taking the writer lock. A new owner
+         * either excludes this writer or must wait for its exit. */
+        if (setpgid(0, 0) != 0 || !lock_range(guard, 1, 1, F_WRLCK) ||
+            !edge_process_bind_parent(parent, SIGKILL, "edge-net-write"))
+            _exit(1);
+    }
+    return writer;
+}
+
+static bool writer_succeeded(pid_t writer, uint64_t deadline) {
+    if (writer < 0)
+        return false;
+    const int pidfd = edge_process_pidfd_open(writer);
+    const bool ready = pidfd >= 0 && edge_process_wait_readable(pidfd, deadline) == 1 &&
+                       edge_monotonic_ms() < deadline;
+    if (!ready) {
+        edge_process_kill_group(writer, SIGKILL);
+        if (pidfd >= 0)
+            (void)edge_process_wait_readable(pidfd,
+                edge_monotonic_ms() + EDGE_NETWORK_WRITER_EXIT_MS);
+    }
+    if (pidfd >= 0)
+        close(pidfd);
+    int status;
+    return waitpid(writer, &status, WNOHANG) == writer && ready &&
+           WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static bool restore_network(int guard, bool switch_mode, unsigned attempts) {
+    /* Direct activation can fail during the byte-0 handoff. Reclaim it
+     * before releasing byte 1, so there is never an unowned transaction. */
+    if (!lock_range(guard, 0, 1, F_WRLCK))
+        return false;
+    for (unsigned attempt = 0; attempt < attempts; ++attempt) {
+        if (attempt && edge_process_wait_readable(-1, edge_monotonic_ms() + 1000U) < 0)
+            break;
+        const uint64_t deadline = edge_monotonic_ms() + EDGE_NETWORK_WRITER_TIMEOUT_MS;
+        const pid_t writer = fork_writer(guard);
+        if (!writer) {
+            edge_process_close_inherited_fds(guard);
+            _exit(restore_network_once(switch_mode) ? 0 : 1);
+        }
+        if (writer_succeeded(writer, deadline))
+            return true;
+        /* SIGKILL is not proof of exit. Never retry over a live writer. */
+        if (!lock_range(guard, 1, 1, F_WRLCK))
+            break;
+    }
+    return false;
 }
 
 static bool set_deadline(int fd, uint64_t deadline) {
@@ -322,7 +385,7 @@ static bool finish_rollback(const edge_network_marker *marker, bool restored) {
 
 /* Serialize the final decision with confirmation, never with a ubus query.
  * If a confirmer owns this short lock, its close will wake the guard. */
-static bool settle_transaction(int fd) {
+static bool settle_transaction(int guard, int fd) {
     edge_network_transaction transaction;
     if (!lock_range(fd, 0, 0, F_WRLCK) || !read_transaction(fd, &transaction))
         return false;
@@ -337,12 +400,14 @@ static bool settle_transaction(int fd) {
         if (!set_deadline(fd, NETWORK_COMMITTING))
             return false;
         (void)lock_range(fd, 0, 0, F_UNLCK);
-        restored = restore_network(transaction.switch_mode);
+        restored = restore_network(guard, transaction.switch_mode, NETWORK_RESTORE_ATTEMPTS);
         /* A takeover during cleanup must not re-apply half-deleted backups. */
         if (!set_deadline(fd, restored ? NETWORK_RESTORED : NETWORK_FAILED))
             return false;
     }
-    return finish_rollback(&transaction.ids, restored);
+    /* Even after the grace deadline, an uninterruptible writer may still
+     * own byte 1. Its close wakes recovery to publish the recorded outcome. */
+    return lock_range(guard, 1, 1, F_WRLCK) && finish_rollback(&transaction.ids, restored);
 }
 
 static void confirmation_window(int fd, uint32_t timeout_sec) {
@@ -365,12 +430,12 @@ static void confirmation_window(int fd, uint32_t timeout_sec) {
     close(events);
 }
 
-static _Noreturn void watch_transaction(int fd, bool switch_mode, uint32_t timeout_sec) {
+static _Noreturn void watch_transaction(int guard, int fd, bool switch_mode, uint32_t timeout_sec) {
     /* Allow the saved notification to leave before disrupting connectivity. */
     if (edge_process_wait_readable(-1, edge_monotonic_ms() + 1000U) == 0 &&
         reload_network(switch_mode, false))
         confirmation_window(fd, timeout_sec);
-    _exit(settle_transaction(fd) ? 0 : 1);
+    _exit(settle_transaction(guard, fd) ? 0 : 1);
 }
 
 bool edge_network_activate(uint32_t rollback_timeout_sec,
@@ -390,15 +455,20 @@ bool edge_network_activate(uint32_t rollback_timeout_sec,
     const int fd = reserve_transaction(&transaction);
     if (fd < 0) {
         if (errno != EEXIST && !edge_network_pending())
-            (void)finish_rollback(&transaction.ids, restore_network_once(switch_mode));
+            (void)finish_rollback(&transaction.ids, restore_network(guard, switch_mode, 1U));
         close(guard);
         return false;
     }
     /* This direct API already committed. Protect the handoff with byte 1;
      * if the parent exits first, a competing takeover can only roll back. */
     const pid_t worker = lock_range(guard, 0, 1, F_UNLCK) ? fork() : -1;
-    if (worker < 0)
-        (void)finish_rollback(&transaction.ids, restore_network_once(switch_mode));
+    if (worker < 0) {
+        const bool restored = restore_network(guard, switch_mode, 1U);
+        if (lock_range(guard, 1, 1, F_WRLCK))
+            (void)finish_rollback(&transaction.ids, restored);
+        else
+            (void)set_deadline(fd, NETWORK_FAILED);
+    }
     if (!worker) {
         edge_process_reset_signals();
         (void)setsid();
@@ -410,7 +480,7 @@ bool edge_network_activate(uint32_t rollback_timeout_sec,
         if (pending < 0 || !read_transaction(pending, &current) ||
             memcmp(&current.ids, &transaction.ids, sizeof(current.ids)))
             _exit(1);
-        watch_transaction(pending, switch_mode, rollback_timeout_sec);
+        watch_transaction(guard, pending, switch_mode, rollback_timeout_sec);
     }
     close(fd);
     close(guard);
@@ -421,43 +491,21 @@ static bool prepare_supervised(const iot_edge_v1_NetworkConfigRequest *request,
                                const char *protected_name, int guard, int fd, int notify_fd,
                                edge_network_job_reply *reply) {
     int channel[2];
-    if (!lock_range(guard, 1, 1, F_UNLCK) ||
-        socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, channel) != 0)
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, channel) != 0)
         return false;
-    const pid_t parent = getpid();
-    const pid_t writer = fork();
+    const uint64_t deadline = edge_monotonic_ms() + EDGE_NETWORK_WRITER_TIMEOUT_MS;
+    const pid_t writer = fork_writer(guard);
     if (!writer) {
         close(channel[0]);
         close(notify_fd);
-        /* Check parent identity AFTER taking the writer lock. Either a new
-         * owner is excluded, or no writes can occur in this process. */
-        if (!lock_range(guard, 1, 1, F_WRLCK) ||
-            !edge_process_bind_parent(parent, SIGKILL, "edge-net-write"))
-            _exit(1);
-        reply->activated = prepare_request(request, protected_name, fd,
+        reply->activated = prepare_request(request, protected_name, guard, fd,
                                            reply->message, sizeof(reply->message));
         _exit(send(channel[1], reply, sizeof(*reply), MSG_NOSIGNAL) == (ssize_t)sizeof(*reply)
                   ? 0 : 1);
     }
     close(channel[1]);
-    bool received = false;
-    if (writer > 0) {
-        const int pidfd = edge_process_pidfd_open(writer);
-        const uint64_t deadline = edge_monotonic_ms() + 120000U;
-        if (pidfd < 0 || edge_process_wait_readable(pidfd, deadline) != 1) {
-            (void)kill(writer, SIGKILL);
-            /* Do not wait for a stopped or uninterruptible writer. Its lock
-             * and the close notification transfer cleanup to the guard. */
-        } else {
-            int status;
-            if (waitpid(writer, &status, WNOHANG) == writer && WIFEXITED(status) &&
-                WEXITSTATUS(status) == 0)
-                received = recv(channel[0], reply, sizeof(*reply), MSG_DONTWAIT) ==
-                           (ssize_t)sizeof(*reply);
-        }
-        if (pidfd >= 0)
-            close(pidfd);
-    }
+    const bool received = writer_succeeded(writer, deadline) &&
+        recv(channel[0], reply, sizeof(*reply), MSG_DONTWAIT) == (ssize_t)sizeof(*reply);
     close(channel[0]);
     return received;
 }
@@ -498,13 +546,13 @@ bool edge_network_start(const iot_edge_v1_NetworkConfigRequest *request,
         if (!prepare_supervised(request, protected_device_name, guard, fd, notify_fd, &reply))
             reply = (edge_network_job_reply){.message = "network configuration worker timed out or exited"};
         if (!reply.activated && lock_range(guard, 1, 1, F_WRLCK))
-            (void)settle_transaction(fd);
+            (void)settle_transaction(guard, fd);
     }
     (void)send(notify_fd, &reply, sizeof(reply), MSG_NOSIGNAL | MSG_DONTWAIT);
     close(notify_fd);
     if (!reply.activated)
         _exit(1);
-    watch_transaction(fd, transaction.switch_mode, request->rollback_timeout_sec);
+    watch_transaction(guard, fd, transaction.switch_mode, request->rollback_timeout_sec);
 }
 
 static struct {
@@ -550,14 +598,15 @@ static void recover_pending(struct ev_loop *loop) {
     edge_process_reset_signals();
     (void)setsid();
     edge_process_close_inherited_fds(-1);
-    if (take_ownership() < 0)
+    const int ownership = take_ownership();
+    if (ownership < 0)
         _exit(1);
     const int fd = open(EDGE_NETWORK_PENDING_PATH, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0)
         _exit(1);
     /* The previous owner may have died immediately after link(). */
     (void)unlink(STAGING_PATH);
-    _exit(settle_transaction(fd) ? 0 : 1);
+    _exit(settle_transaction(ownership, fd) ? 0 : 1);
 }
 
 static void retry_recovery(struct ev_loop *loop, ev_timer *timer, int events) {

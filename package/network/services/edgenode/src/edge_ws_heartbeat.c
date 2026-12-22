@@ -25,6 +25,72 @@ void edge_ws_invalidate_command_clock(edge_session *session) {
     propagate_clock_loss(session, was_valid);
 }
 
+typedef struct {
+    edge_modem_info modem;
+    bool modem_valid, modem_available, external_io;
+} local_status;
+
+static bool read_status(void *context, void *reply) {
+    const edge_session *session = context;
+    local_status *status = reply;
+    if (session->heartbeat.start_transport)
+        status->external_io = access("/etc/init.d/dtu-io", X_OK) == 0;
+    const char *path = edge_ws_node_config(session)->modem_status_path;
+    if (path[0])
+        status->modem_valid = edge_modem_read_status(path, &status->modem, &status->modem_available);
+    return true;
+}
+
+static void send_when_ready(edge_session *session);
+
+static void status_ready(void *context, bool success, const void *reply) {
+    edge_session *session = context;
+    edge_ws_heartbeat *heartbeat = &session->heartbeat;
+    const local_status *status = reply;
+    heartbeat->modem_valid = success && status->modem_valid;
+    if (heartbeat->modem_valid) {
+        heartbeat->modem = status->modem;
+        heartbeat->modem_available = status->modem_available;
+    }
+    if (heartbeat->start_transport) {
+        void (*start)(edge_session *) = heartbeat->start_transport;
+        heartbeat->start_transport = NULL;
+        heartbeat->offers_external_io = success && status->external_io;
+        start(session);
+    } else {
+        send_when_ready(session);
+    }
+}
+
+static bool sample_status(edge_session *session) {
+    return edge_task_start(edge_ws_loop(session), &session->heartbeat.status, "edge-status", 1.,
+                           read_status, status_ready, session, sizeof(local_status));
+}
+
+/* Probe at each connect, before the transport can accept inbound frames.
+ * The offer belongs to this connection, not the startup configuration or
+ * another platform that might reconnect while approval is pending. */
+void edge_ws_prepare_hello(edge_session *session, void (*start_transport)(edge_session *)) {
+    session->heartbeat.start_transport = start_transport;
+    if (!sample_status(session))
+        status_ready(session, false, NULL);
+}
+
+void edge_ws_heartbeat_disconnect(edge_session *session) {
+    edge_ws_heartbeat *heartbeat = &session->heartbeat;
+    ev_timer_stop(edge_ws_loop(session), &heartbeat->timer);
+    edge_task_cancel(edge_ws_loop(session), &heartbeat->status);
+    heartbeat->start_transport = NULL;
+    heartbeat->offers_external_io = false;
+    heartbeat->modem_valid = false;
+    heartbeat->last_report_ms = 0U;
+    heartbeat->hello_sent_monotonic_ms = 0U;
+    heartbeat->initial_pending = false;
+    heartbeat->awaiting_traffic = false;
+    heartbeat->flush_pending = false;
+    heartbeat->flush_nonce = 0U;
+}
+
 static void populate_modem_fields(const edge_session *session,
                                   bool *modem_available_out,
                                   char *iccid, size_t iccid_size,
@@ -39,22 +105,20 @@ static void populate_modem_fields(const edge_session *session,
     *signal_csq = 99U;
     *signal_rssi_dbm = -1;
     *mobile_registration_status = -1;
-    edge_modem_info modem;
-    bool modem_available = false;
-    if (edge_modem_read_status(edge_ws_node_config(session)->modem_status_path,
-                               &modem, &modem_available)) {
-        *modem_available_out = modem_available;
-        edge_copy_text(iccid, iccid_size, modem.iccid);
-        *signal_csq = (uint32_t)modem.csq;
-        *signal_rssi_dbm = modem.rssi_dbm;
-        *signal_percent = modem.signal_percent;
-        *mobile_registered = modem.registered;
-        *mobile_registration_status = modem.registration_status;
-        *sim_state = modem.sim_state;
-        edge_copy_text(apn, apn_size, modem.apn);
-        edge_copy_text(mobile_operator, operator_size, modem.mobile_operator);
-        *mobile_connected = modem.connected;
-        edge_copy_text(mobile_ipv4, ipv4_size, modem.mobile_ipv4);
+    if (session->heartbeat.modem_valid) {
+        const edge_modem_info *modem = &session->heartbeat.modem;
+        *modem_available_out = session->heartbeat.modem_available;
+        edge_copy_text(iccid, iccid_size, modem->iccid);
+        *signal_csq = (uint32_t)modem->csq;
+        *signal_rssi_dbm = modem->rssi_dbm;
+        *signal_percent = modem->signal_percent;
+        *mobile_registered = modem->registered;
+        *mobile_registration_status = modem->registration_status;
+        *sim_state = modem->sim_state;
+        edge_copy_text(apn, apn_size, modem->apn);
+        edge_copy_text(mobile_operator, operator_size, modem->mobile_operator);
+        *mobile_connected = modem->connected;
+        edge_copy_text(mobile_ipv4, ipv4_size, modem->mobile_ipv4);
     }
 }
 
@@ -88,7 +152,7 @@ bool edge_ws_send_hello(edge_session *session) {
     hello->supports_command_start_before = true;
     hello->supports_device_config = true;
     hello->supports_raw_telemetry = true;
-    hello->supports_external_io = config->external_io_available;
+    hello->supports_external_io = session->heartbeat.offers_external_io;
     hello->supports_external_io_milliamps = hello->supports_external_io;
     hello->supports_modbus_gateway = true;
     hello->supports_modbus_gateway_order = true;
@@ -117,6 +181,12 @@ bool edge_ws_send_hello(edge_session *session) {
 }
 
 static bool send_heartbeat(edge_session *session) {
+    edge_ws_heartbeat *state = &session->heartbeat;
+    const bool flush = state->flush_pending && session->firmware.traffic_reports_left;
+    /* Ordinary overlapping probes may share a nonce. A preflash report
+     * needs its own receipt, not an ACK for a previous periodic heartbeat. */
+    if (flush)
+        state->clock.pending = false;
     const uint64_t probe_sent_ms = edge_monotonic_ms();
     const bool mapping_was_valid = session->heartbeat.clock.valid;
     uint64_t clock_nonce = 0U;
@@ -161,6 +231,12 @@ static bool send_heartbeat(edge_session *session) {
     heartbeat->outbox_bytes = session->platform.spool.outbox.bytes;
     if (!edge_ws_send_envelope(session, envelope))
         goto failed;
+    if (flush) {
+        state->flush_nonce = clock_nonce;
+        state->flush_tcp_id = heartbeat->tcp_traffic.sample_id;
+        state->flush_vpn_id = heartbeat->vpn_traffic.sample_id;
+    }
+    state->flush_pending = false;
     session->heartbeat.last_report_ms = edge_monotonic_ms();
     edge_app_status_changed(session->app);
     if (session->heartbeat.initial_pending) {
@@ -170,9 +246,9 @@ static bool send_heartbeat(edge_session *session) {
     return true;
 
 failed:
-    if (session->heartbeat.initial_pending) {
-        /* No probe left the node. Keep the HelloAck time mapping and start
-         * a fresh RTT measurement when the transport releases credit. */
+    if (state->initial_pending || flush) {
+        /* No probe left the node. Keep the last accepted time mapping and
+         * start a fresh RTT measurement when transport releases credit. */
         session->heartbeat.clock.pending = false;
         session->heartbeat.clock.pending_nonce = 0U;
         session->heartbeat.clock.pending_sent_monotonic_ms = 0U;
@@ -182,29 +258,37 @@ failed:
     return false;
 }
 
-/* Conntrack and VPN collection run in parallel. Coalesce report requests
- * (including preflash flushes) until both have replied or timed out. Only
- * then start the clock probe; the sample/ACK windows remain parent-owned. */
-static bool awaiting_counters(const edge_session *session) {
-    return session->heartbeat.awaiting_traffic || edge_ws_vpn_sample_pending(session);
+/* Coalesce concurrent requests. Start the clock probe only after all
+ * three sources have completed or timed out. */
+static bool sampling(const edge_session *session) {
+    return session->heartbeat.awaiting_traffic || edge_ws_vpn_sample_pending(session) ||
+           edge_task_active(&session->heartbeat.status);
 }
 
 static bool request_heartbeat(edge_session *session) {
-    if (awaiting_counters(session))
+    if (sampling(session))
         return true;
-    const bool vpn = edge_ws_vpn_request_sample(session);
-    return edge_app_request_traffic(session) || vpn || send_heartbeat(session);
+    if (session->identity.enrolled && session->identity.external_io && session->identity.node_io)
+        edge_acquisition_refresh_external_io(edge_app_acquisition(session->app));
+    if (edge_ws_node_config(session)->modem_status_path[0] && !sample_status(session))
+        session->heartbeat.modem_valid = false;
+    (void)edge_ws_vpn_request_sample(session);
+    (void)edge_app_request_traffic(session);
+    return sampling(session) || send_heartbeat(session);
+}
+
+static void send_when_ready(edge_session *session) {
+    if (!sampling(session))
+        (void)send_heartbeat(session);
 }
 
 void edge_ws_vpn_sample_ready(edge_session *session) {
-    if (!session->heartbeat.awaiting_traffic)
-        (void)send_heartbeat(session);
+    send_when_ready(session);
 }
 
 void edge_ws_traffic_ready(edge_session *session) {
     session->heartbeat.awaiting_traffic = false;
-    if (!edge_ws_vpn_sample_pending(session))
-        (void)send_heartbeat(session);
+    send_when_ready(session);
 }
 
 void edge_ws_start_status_reports(edge_session *session, unsigned interval, bool immediate) {
@@ -221,6 +305,10 @@ void edge_ws_start_status_reports(edge_session *session, unsigned interval, bool
 }
 
 bool edge_ws_send_status_report(edge_session *session) {
+    if (session->identity.enrolled && session->firmware.traffic_reports_left) {
+        session->heartbeat.flush_pending = true;
+        session->heartbeat.flush_nonce = 0U;
+    }
     if (!request_heartbeat(session))
         return false;
     edge_ws_send_outbox_window(session);
@@ -231,7 +319,9 @@ bool edge_ws_send_status_report(edge_session *session) {
 static void status_report_timer(struct ev_loop *loop, struct ev_timer *timer, int events) {
     (void)loop;
     (void)events;
-    (void)edge_ws_send_status_report(timer->data);
+    edge_session *session = timer->data;
+    if (!session->firmware.traffic_reports_left || !session->heartbeat.flush_nonce)
+        (void)edge_ws_send_status_report(session);
 }
 
 void edge_ws_heartbeat_init(edge_session *session) {
@@ -242,12 +332,14 @@ void edge_ws_heartbeat_init(edge_session *session) {
 void edge_ws_report_transport_writable(void *context) {
     edge_session *session = context;
     edge_ws_capability_transport_writable(session);
+    if (session->heartbeat.initial_pending ||
+        (session->heartbeat.flush_pending && session->firmware.traffic_reports_left))
+        send_when_ready(session);
     if (session->terminal.open && session->terminal.on_writable != NULL)
         session->terminal.on_writable(session);
-    if (session->heartbeat.initial_pending && !awaiting_counters(session))
-        (void)send_heartbeat(session);
     edge_ws_send_pending_modem_result(session);
     edge_ws_firmware_writable(session);
+    edge_ws_network_writable(session);
     edge_ws_send_outbox_window(session);
     edge_ws_send_dtu_status(session);
 }
@@ -277,7 +369,7 @@ void edge_ws_handle_hello_ack(edge_session *session, const iot_edge_v1_HelloAck 
     session->identity.enrolled = true;
     session->identity.raw_telemetry = ack->raw_telemetry;
     session->identity.external_io = ack->external_io && ack->raw_telemetry &&
-                                    edge_ws_node_config(session)->external_io_available;
+                                    session->heartbeat.offers_external_io;
     session->identity.node_io = session->identity.external_io && ack->node_io;
     if (!edge_acquisition_set_raw_telemetry(edge_app_acquisition(session->app),
                                            session->platform.config->id, session->identity.raw_telemetry)) {
@@ -288,6 +380,8 @@ void edge_ws_handle_hello_ack(edge_session *session, const iot_edge_v1_HelloAck 
         edge_ws_transport_close(&session->transport, 1002, "cannot activate external IO");
         return;
     }
+    if (session->identity.external_io)
+        edge_app_sync_acquisition_io(session->app);
     edge_syslog(LOG_INFO, "platform %s enrollment approved on existing WebSocket",
            session->platform.config->name);
     const unsigned heartbeat = ack->heartbeat_interval_sec != 0U
@@ -297,6 +391,7 @@ void edge_ws_handle_hello_ack(edge_session *session, const iot_edge_v1_HelloAck 
     edge_ws_initial_reports(session);
     if (edge_network_pending())
         edge_ws_arm_network_probe(session);
+    edge_ws_network_writable(session);
     (void)edge_ws_report_network_rollback(session->app, NULL);
     for (size_t i = 0; i < session->dtu.status_count; ++i) session->dtu.status_dirty[i] = true;
     edge_ws_send_dtu_status(session);
@@ -320,5 +415,15 @@ void edge_ws_handle_heartbeat_ack(edge_session *session,
         edge_ws_queue_capability_report(session, true);
     if (ack->request_device_status)
         edge_ws_send_device_status(session, true);
-    edge_ws_firmware_traffic_ack(session);
+    /* Unsolicited ACKs carry no nonce. Legacy peers without nonce echo
+     * can still identify a report by its nonempty traffic sample IDs. */
+    edge_ws_heartbeat *state = &session->heartbeat;
+    if (session->firmware.traffic_reports_left && state->flush_nonce &&
+        (ack->has_nonce ? ack->nonce == state->flush_nonce :
+                          state->flush_tcp_id || state->flush_vpn_id) &&
+        ack->traffic_sample_id == state->flush_tcp_id &&
+        ack->vpn_traffic_sample_id == state->flush_vpn_id) {
+        state->flush_nonce = 0U;
+        edge_ws_firmware_traffic_ack(session);
+    }
 }

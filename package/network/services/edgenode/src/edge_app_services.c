@@ -44,7 +44,10 @@ edge_gateway *edge_app_gateway(edge_app *app) {
 /* A fixed coalescing window, not a debounce: sustained input cannot starve
  * publication, and an idle session does not rewrite its entire config. */
 void edge_app_status_changed(edge_app *app) {
-    if (app->started && !app->stopping && !ev_is_active(&app->status_timer))
+    if (!app->started || app->stopping) return;
+    if (edge_task_active(&app->status_writer))
+        app->status_dirty = true;
+    else if (!ev_is_active(&app->status_timer))
         edge_timer_once(app->loop, &app->status_timer, 1.);
 }
 

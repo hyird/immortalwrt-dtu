@@ -135,6 +135,7 @@ static int above_stdio(int fd) {
 static _Noreturn void start_shell(int channel, pid_t parent,
                                   const iot_edge_v1_TerminalOpen *request) {
     edge_process_reset_signals();
+    (void)signal(SIGPIPE, SIG_DFL);
     if (!edge_process_bind_parent(parent, SIGKILL, NULL))
         _exit(126);
     edge_process_close_inherited_fds(channel);
@@ -238,8 +239,9 @@ edge_terminal_open_result edge_terminal_finish_open(const uint8_t terminal_id[16
             return EDGE_TERMINAL_OPEN_PENDING;
         }
     }
-    if (count == 0 && terminal->master >= 0 &&
-        !edge_process_reap_nonblock(&terminal->child)) {
+    /* An exec error is a separate packet. EOF after the master is success
+     * even if the child watcher has already collected a short-lived shell. */
+    if (count == 0 && terminal->master >= 0) {
         close(terminal->startup_fd);
         terminal->startup_fd = -1;
         return EDGE_TERMINAL_OPEN_READY;
@@ -398,13 +400,9 @@ ssize_t edge_terminal_read(const uint8_t terminal_id[16], uint8_t *output, size_
     if (size < 0 && (errno == EINTR ||
                      (terminal->child != 0 && (errno == EAGAIN || errno == EWOULDBLOCK))))
         return 0;
-    /* A normal PTY hangup can arrive before the child watcher runs. */
-    if (terminal->child > 0) {
-        int status;
-        const pid_t waited = waitpid(terminal->child, &status, WNOHANG);
-        if (waited > 0)
-            edge_terminal_child_exited(terminal->id, waited, status);
-    }
+    /* Only the child watcher owns the wait status. HUP may arrive first. */
+    if (terminal->child > 0)
+        return EDGE_TERMINAL_WAIT_EXIT;
     if (closed != NULL)
         *closed = true;
     if (exit_code != NULL)

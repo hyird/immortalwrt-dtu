@@ -198,7 +198,7 @@ static void arm_capability_report(edge_app *app, bool reset) {
     const uint64_t now = edge_monotonic_ms();
     uint64_t delay = 250U;
     if (ev_is_active(timer)) {
-        if (!reset || now >= queue->deadline_ms)
+        if (!reset || queue->inventory_retried || now >= queue->deadline_ms)
             return;
         const uint64_t remaining = queue->deadline_ms - now;
         if (remaining < delay)
@@ -245,6 +245,7 @@ static void capabilities_collected(void *context, bool success, const void *repl
      * a fresh snapshot instead of publishing an intermediate configuration. */
     if (edge_mutation_network_active(edge_app_network_job(app) != NULL)) {
         queue->retry_sec = 0U;
+        queue->inventory_retried = false;
         return;
     }
     if (!success) {
@@ -252,10 +253,15 @@ static void capabilities_collected(void *context, bool success, const void *repl
         return;
     }
     queue->retry_sec = 0U;
-    if (queue->inventory_changed) {
+    /* Discard at most one superseded read. Under continuous link churn,
+     * deliver the second successful snapshot and keep the newest event
+     * scheduled. Only a successful enqueue consumes a forced request. */
+    if (queue->inventory_changed && !queue->inventory_retried) {
+        queue->inventory_retried = true;
         arm_capability_report(app, false);
         return;
     }
+    queue->inventory_retried = false;
     const iot_edge_v1_CapabilityReport *network = reply;
     for (size_t index = 0; index < edge_app_settings(app)->platform_count; ++index) {
         edge_session *session = &edge_app_sessions(app)[index];
@@ -264,6 +270,8 @@ static void capabilities_collected(void *context, bool success, const void *repl
         if (send_capability_report(session, network, session->reporting.force)) {
             session->reporting.state = EDGE_CAPABILITY_IDLE;
             session->reporting.force = false;
+            if (queue->inventory_changed)
+                edge_ws_queue_capability_report(session, false);
         } else {
             session->reporting.state = EDGE_CAPABILITY_BLOCKED;
         }
@@ -276,6 +284,7 @@ static void capability_report_timer(struct ev_loop *loop, struct ev_timer *timer
     edge_capability_queue *queue = edge_app_capabilities(app);
     if (!capability_pending(app) || edge_mutation_network_active(edge_app_network_job(app) != NULL)) {
         queue->retry_sec = 0U;
+        queue->inventory_retried = false;
         return;
     }
     queue->inventory_changed = false;
@@ -322,6 +331,7 @@ void edge_ws_reports_stop(edge_app *app) {
     ev_timer_stop(loop, &queue->timer);
     edge_task_cancel(loop, &queue->collection);
     queue->retry_sec = 0U;
+    queue->inventory_retried = false;
 }
 
 void edge_ws_initial_reports(edge_session *session) {

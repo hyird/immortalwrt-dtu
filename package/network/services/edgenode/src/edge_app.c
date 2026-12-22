@@ -24,10 +24,9 @@ static void uplink_recovered(void *context) {
         edge_ws_wake(&app->sessions[i], now_ms);
 }
 
-static void status_timer(struct ev_loop *loop, struct ev_timer *timer, int events) {
-    (void)loop;
-    (void)events;
-    edge_app *app = timer->data;
+static bool write_status(void *context, void *output) {
+    (void)output;
+    const edge_app *app = context;
     edge_status_platform platforms[EDGE_MAX_PLATFORMS];
     for (size_t index = 0U; index < app->config.platform_count; ++index) {
         const edge_session *session = &app->sessions[index];
@@ -50,8 +49,27 @@ static void status_timer(struct ev_loop *loop, struct ev_timer *timer, int event
         .platforms = platforms,
         .platform_count = app->config.platform_count,
     };
-    if (!edge_status_write(&snapshot))
-        edge_timer_once(loop, timer, 10.);
+    return edge_status_write(&snapshot);
+}
+
+static void status_written(void *context, bool ok, const void *output) {
+    (void)output;
+    edge_app *app = context;
+    if (app->stopping) return;
+    if (!ok)
+        edge_timer_once(app->loop, &app->status_timer, 10.);
+    else if (app->status_dirty)
+        edge_app_status_changed(app);
+}
+
+static void status_timer(struct ev_loop *loop, struct ev_timer *timer, int events) {
+    (void)events;
+    edge_app *app = timer->data;
+    if (app->stopping) return;
+    app->status_dirty = false;
+    if (!edge_task_start(loop, &app->status_writer, "edge-status", 5., write_status,
+                         status_written, app, 0))
+        status_written(app, false, NULL);
 }
 
 static void close_platforms(edge_app *app) {
@@ -83,27 +101,57 @@ static bool read_checkpoints(void *context, void *output) {
     const edge_app *app = context;
     edge_checkpoint *checkpoints = output;
     for (size_t i = 0; i < app->config.platform_count; ++i)
-        edge_spool_read_checkpoint(app->config.platforms[i].id, &checkpoints[i]);
+        if (!edge_spool_read_checkpoint(app->config.platforms[i].id, &checkpoints[i],
+                                        edge_gateway_recover))
+            return false;
     return true;
+}
+
+static void restore_failed(edge_app *app) {
+    edge_syslog(LOG_ERR, "cannot restore platform sessions");
+    edge_log_local_fault(NULL, NULL, 0U, EDGE_LOCAL_FAULT_CONFIG, 4U);
+    ev_break(app->loop, EVBREAK_ALL);
+}
+
+static void restore_backlog(struct ev_loop *loop, ev_timer *timer, int events) {
+    (void)events;
+    edge_app *app = timer->data;
+    if (app->stopping) return;
+    if (app->restore_index == app->config.platform_count) {
+        edge_app_acquisition_start(app);
+        return;
+    }
+    edge_spool *spool = &app->sessions[app->restore_index].platform.spool;
+    const edge_restore_result result = edge_spool_restore_step(spool);
+    if (result == EDGE_RESTORE_ERROR) {
+        restore_failed(app);
+        return;
+    }
+    if (result == EDGE_RESTORE_DONE)
+        ++app->restore_index;
+    /* A continuation, never a retry: every turn consumes entries or EOF. */
+    edge_timer_once(loop, timer, 0.);
 }
 
 static void checkpoints_loaded(void *context, bool success, const void *reply) {
     edge_app *app = context;
     if (app->stopping) return;
-    if (!success) goto failed;
+    if (!success) {
+        restore_failed(app);
+        return;
+    }
     const edge_checkpoint *checkpoints = reply;
     for (size_t i = 0; i < app->config.platform_count; ++i) {
         edge_session *session = &app->sessions[i];
         if (!edge_platform_open(&session->platform, &app->config.platforms[i], &checkpoints[i]) ||
-            !edge_ws_init(session, app, i))
-            goto failed;
+            !edge_ws_init(session, app, i)) {
+            restore_failed(app);
+            return;
+        }
     }
-    edge_app_acquisition_start(app);
-    return;
-failed:
-    edge_syslog(LOG_ERR, "cannot restore platform sessions");
-    edge_log_local_fault(NULL, NULL, 0U, EDGE_LOCAL_FAULT_CONFIG, 4U);
-    ev_break(app->loop, EVBREAK_ALL);
+    ev_timer_init(&app->restore_timer, restore_backlog, 0., 0.);
+    app->restore_timer.data = app;
+    ev_timer_start(app->loop, &app->restore_timer);
 }
 
 void edge_app_start(edge_app *app) {
@@ -139,7 +187,8 @@ void edge_app_ready(edge_app *app) {
 
 bool edge_app_draining(edge_app *app) {
     app->stopping = true;
-    return edge_task_active(&app->publication) || app->gateway.migrating ||
+    return edge_task_active(&app->publication) || edge_task_active(&app->status_writer) ||
+           app->gateway.migrating ||
            edge_task_active(&app->gateway.persistence);
 }
 
@@ -147,6 +196,7 @@ void edge_app_destroy(edge_app *app) {
     if (app == NULL)
         return;
     if (!app->started) {
+        ev_timer_stop(app->loop, &app->restore_timer);
         edge_gateway_close(&app->gateway);
         edge_app_acquisition_close(app);
         close_platforms(app);

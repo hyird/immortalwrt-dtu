@@ -44,7 +44,9 @@ void edge_terminal_close(const uint8_t terminal_id[16]);
 /* Earliest remaining HUP grace deadline, or zero when no escalation is due. */
 uint64_t edge_terminal_reap(void);
 
-/* Nonblocking. After shell exit, keep reading until closed, even without EOF. */
+/* On hangup before child notification, stop PTY I/O and wait for the child
+ * watcher with a deadline. After exit drain until closed, even without EOF. */
+#define EDGE_TERMINAL_WAIT_EXIT (-1)
 ssize_t edge_terminal_read(const uint8_t terminal_id[16], uint8_t *output, size_t capacity,
                            bool *closed, int32_t *exit_code);
 /* Returns the active PTY master descriptor for event-driven I/O, or -1. */

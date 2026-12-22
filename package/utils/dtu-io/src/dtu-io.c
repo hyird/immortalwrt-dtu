@@ -2,17 +2,23 @@
 /* One owner for terminal GPIOs and the internal ADC UART.
  * No flash access, arbitrary-pin API or arbitrary serial commands.
  */
+#ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/gpio.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/vfs.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <termios.h>
 #include <unistd.h>
@@ -26,7 +32,9 @@
 #define INPUTS 4
 #define OUTPUTS 7
 #define LABEL_SIZE 97
-#define SAMPLE_MS 20
+#define CONFIG_TIMEOUT_MS 1500
+#define TRANSPORT_TIMEOUT_MS 3000
+#define RESTART_MS 500
 #define AI_SAMPLE_MS 1000
 #define AI_TIMEOUT_MS 1000
 #define AI_FRESH_MS 5000
@@ -53,6 +61,8 @@ static const struct pin outputs[OUTPUTS] = {
 	{"do6", "Y1.3", "transistor", 113, 24},
 };
 
+#include "transport.h"
+
 struct channel_config {
 	char label[LABEL_SIZE];
 	bool inverted, startup, controllable;
@@ -63,9 +73,9 @@ struct configuration {
 };
 static struct configuration config;
 static struct input_state state[INPUTS];
-static struct ubus_context *bus;
 static struct blob_buf reply;
-static struct uloop_timeout sample_timer;
+static struct uloop_timeout debounce_timer;
+static struct uloop_fd di_port = {.fd = -1};
 static struct uloop_timeout ai_timer, ai_deadline;
 static struct uloop_fd ai_port = {.fd = -1};
 static struct termios ai_saved_termios;
@@ -73,57 +83,86 @@ static struct ai_reply ai_pending, ai_values;
 static bool ai_valid, ai_waiting;
 static uint64_t ai_last_read;
 static char ai_error[160];
-static int di_fd = -1, do_fd = -1;
-static bool supported, di_valid, do_valid;
+static int do_fd = -1;
+static bool supported, di_valid, do_valid, volatile_config;
 static uint64_t do_bits;
 static const char *config_directory;
 static char hardware_error[160], di_error[160], do_error[160], config_error[160];
 
-/* Invalidate cached status, not raw edges or sample age. Even no-reply
- * libubus sends may wait for write space. Coalesce changes while ubusd is
- * busy, using a separate writable interest on the same connection. */
-static struct ubus_object object;
-static struct uloop_timeout lease;
-static struct uloop_fd notify_fd = {.fd = -1};
-static bool changed;
+static struct uloop_process transport, reader;
+static struct uloop_fd channel = {.fd = -1};
+static struct uloop_timeout transport_timeout, restart, config_timeout, lease;
+static int config_fd = -1, reload_slot = -1;
+static bool initialized, configured, subscribed, notice_pending, changed;
+static unsigned int deliveries;
+static bool receiving, timed_out;
+static int exit_code;
 
-static void notify_ready(struct uloop_fd *fd, unsigned int events)
+static void close_channel(void)
 {
-	(void)events;
-	uloop_fd_delete(fd);
-	if (fd->error || fd->eof) {
-		uloop_end();
-		return;
+	uloop_timeout_cancel(&transport_timeout);
+	uloop_timeout_cancel(&lease);
+	if (channel.fd >= 0) {
+		uloop_fd_delete(&channel);
+		close(channel.fd);
+		channel.fd = -1;
 	}
-	if (object.has_subscribers) {
-		ubus_notify(bus, &object, changed ? "changed" : "alive", NULL, -1);
-		uloop_timeout_set(&lease, NOTIFY_LEASE_MS);
-	}
-	changed = false;
+	/* A deferred request belongs to the old connection only. */
+	reload_slot = -1;
+	subscribed = notice_pending = changed = receiving = false;
+	deliveries = 0;
 }
 
+static void stop_transport(struct uloop_timeout *timer)
+{
+	(void)timer;
+	close_channel();
+	if (transport.pending)
+		kill(transport.pid, SIGKILL);
+}
+
+static void supervise_transport(void)
+{
+	if (!receiving && !deliveries)
+		uloop_timeout_cancel(&transport_timeout);
+	else if (!transport_timeout.pending)
+		uloop_timeout_set(&transport_timeout, TRANSPORT_TIMEOUT_MS);
+}
+
+static void respond(unsigned int slot, int status, struct blob_attr *data)
+{
+	struct response header = {.slot = slot, .status = status};
+	size_t size = data ? blob_raw_len(data) : 0;
+	struct iovec parts[] = {{&header, sizeof(header)}, {data, size}};
+	struct msghdr msg = {.msg_iov = parts, .msg_iovlen = data ? 2 : 1};
+	if (sendmsg(channel.fd, &msg, MSG_DONTWAIT | MSG_NOSIGNAL) !=
+	    (ssize_t)(sizeof(header) + size)) {
+		stop_transport(NULL);
+		return;
+	}
+	deliveries++;
+	supervise_transport();
+}
+
+/* Only one invalidation in flight. Coalesce subsequent transitions until
+ * the transport confirms delivery, never waiting for socket space here. */
 static void queue_notification(bool change)
 {
-	if (!object.has_subscribers)
+	if (!subscribed)
 		return;
 	changed |= change;
-	if (!notify_fd.registered && uloop_fd_add(&notify_fd, ULOOP_WRITE))
-		uloop_end();
+	if (notice_pending)
+		return;
+	notice_pending = true;
+	uloop_timeout_cancel(&lease);
+	respond(NOTICE_SLOT, changed, NULL);
+	changed = false;
 }
 
 static void renew_lease(struct uloop_timeout *timer)
 {
 	(void)timer;
 	queue_notification(false);
-}
-
-static void subscribers_changed(struct ubus_context *ctx, struct ubus_object *obj)
-{
-	(void)ctx;
-	if (obj->has_subscribers)
-		uloop_timeout_set(&lease, NOTIFY_LEASE_MS);
-	else
-		uloop_timeout_cancel(&lease);
 }
 
 static uint64_t monotonic_ms(void)
@@ -163,9 +202,11 @@ static void ai_received(struct uloop_fd *port, unsigned int events)
 		ai_close();
 		return;
 	}
-	while ((count = read(port->fd, data, sizeof(data))) > 0) {
+	/* Level-triggered: leave any further bytes for the next dispatch so a
+	 * noisy UART cannot starve deadlines or GPIO interrupts. */
+	if ((count = read(port->fd, data, sizeof(data))) > 0) {
 		if (!ai_waiting)
-			continue;
+			return;
 		ai_feed(&ai_pending, data, count);
 		if (ai_pending.failed) {
 			ai_failure("Invalid AI response");
@@ -374,7 +415,9 @@ static int request_lines(int chip, const struct pin *pins, unsigned int count,
 {
 	struct gpio_v2_line_request request = {0};
 	request.num_lines = count;
-	request.config.flags = output ? GPIO_V2_LINE_FLAG_OUTPUT : GPIO_V2_LINE_FLAG_INPUT;
+	request.config.flags = output ? GPIO_V2_LINE_FLAG_OUTPUT :
+		(GPIO_V2_LINE_FLAG_INPUT | GPIO_V2_LINE_FLAG_EDGE_RISING |
+		 GPIO_V2_LINE_FLAG_EDGE_FALLING);
 	snprintf(request.consumer, sizeof(request.consumer), "dtu-io");
 	for (unsigned int i = 0; i < count; i++)
 		request.offsets[i] = pins[i].offset;
@@ -396,12 +439,11 @@ static void hardware_init(void)
 {
 	struct gpiochip_info info = {0};
 	int chip;
-	supported = read_board();
 	if (!supported) {
 		snprintf(hardware_error, sizeof(hardware_error), "No verified I/O profile for this board");
 		return;
 	}
-	chip = open("/dev/gpiochip0", O_RDONLY | O_CLOEXEC);
+	chip = open("/dev/gpiochip0", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 	if (chip < 0 || ioctl(chip, GPIO_GET_CHIPINFO_IOCTL, &info) < 0) {
 		snprintf(hardware_error, sizeof(hardware_error), "GPIO controller: %s", strerror(errno));
 		goto out;
@@ -419,9 +461,14 @@ static void hardware_init(void)
 			goto out;
 		}
 	}
-	di_fd = request_lines(chip, inputs, INPUTS, false);
-	if (di_fd < 0)
+	di_port.fd = request_lines(chip, inputs, INPUTS, false);
+	if (di_port.fd < 0 || fcntl(di_port.fd, F_SETFL, O_NONBLOCK) < 0 ||
+	    uloop_fd_add(&di_port, ULOOP_READ)) {
 		snprintf(di_error, sizeof(di_error), "Request DI: %s", strerror(errno));
+		if (di_port.fd >= 0)
+			close(di_port.fd);
+		di_port.fd = -1;
+	}
 	do_fd = request_lines(chip, outputs, OUTPUTS, true);
 	if (do_fd < 0)
 		snprintf(do_error, sizeof(do_error), "Request DO: %s", strerror(errno));
@@ -430,41 +477,94 @@ out:
 		close(chip);
 }
 
-static void sample(struct uloop_timeout *timer)
+static void inputs_lost(void)
 {
+	uloop_timeout_cancel(&debounce_timer);
+	for (unsigned int i = 0; i < INPUTS; i++)
+		state[i].valid = false;
+	if (di_valid)
+		queue_notification(true);
+	di_valid = false;
+}
+
+/* Consume a bounded batch of both-edge events and reconcile the entire
+ * bank with the present levels, including any edges lost to FIFO overflow.
+ * A bounce back to the same candidate still restarts its quiet period. */
+static void refresh_inputs(void)
+{
+	if (di_port.fd < 0)
+		return;
+	struct gpio_v2_line_event edges[16 * INPUTS];
 	struct gpio_v2_line_values di = {.mask = (1U << INPUTS) - 1};
-	struct gpio_v2_line_values dout = {.mask = (1U << OUTPUTS) - 1};
-	uint64_t now = monotonic_ms();
-	const bool had_di = di_valid, had_do = do_valid;
-	const uint64_t previous = do_bits;
-	bool input_changed = false;
-	di_valid = di_fd >= 0 && !ioctl(di_fd, GPIO_V2_LINE_GET_VALUES_IOCTL, &di);
-	if (di_fd >= 0 && !di_valid)
+	ssize_t n = read(di_port.fd, edges, sizeof(edges));
+	if (!n || (n < 0 && errno != EAGAIN && errno != EINTR) || di_port.error || di_port.eof) {
+		snprintf(di_error, sizeof(di_error), "DI event stream disconnected");
+		uloop_fd_delete(&di_port);
+		close(di_port.fd);
+		di_port.fd = -1;
+		inputs_lost();
+		return;
+	}
+	if (ioctl(di_port.fd, GPIO_V2_LINE_GET_VALUES_IOCTL, &di) < 0) {
 		snprintf(di_error, sizeof(di_error), "Read DI: %s", strerror(errno));
-	else if (di_valid)
-		di_error[0] = 0;
+		inputs_lost();
+		return;
+	}
+	uint64_t now = monotonic_ms(), due = UINT64_MAX;
+	bool notify = !di_valid;
+	di_valid = true;
+	di_error[0] = 0;
 	for (unsigned int i = 0; i < INPUTS; i++) {
 		struct input_state *item = &state[i];
-		if (!di_valid) {
-			item->valid = false;
-			continue;
-		}
 		bool stable = item->stable;
+		for (ssize_t j = 0; j < n / (ssize_t)sizeof(*edges); j++)
+			if (edges[j].offset == inputs[i].offset)
+				item->since = now;
 		input_sample(item, !!(di.bits & (UINT64_C(1) << i)),
 			     config.di[i].inverted, config.di[i].debounce_ms, now);
-		input_changed |= stable != item->stable;
+		notify |= stable != item->stable;
+		uint64_t deadline = item->since + config.di[i].debounce_ms;
+		if (item->stable != item->candidate && deadline < due)
+			due = deadline;
 	}
-	do_valid = do_fd >= 0 && !ioctl(do_fd, GPIO_V2_LINE_GET_VALUES_IOCTL, &dout);
-	if (do_fd >= 0 && !do_valid)
-		snprintf(do_error, sizeof(do_error), "Read DO: %s", strerror(errno));
-	else if (do_valid) {
-		do_error[0] = 0;
-		do_bits = dout.bits;
-	}
-	if (input_changed || had_di != di_valid || had_do != do_valid || previous != do_bits)
+	uloop_timeout_cancel(&debounce_timer);
+	/* uloop compares truncated millisecond differences; round up so a
+	 * fractional tick cannot commit before the configured quiet interval. */
+	if (due != UINT64_MAX)
+		uloop_timeout_set(&debounce_timer, (int)(due - now) + 1);
+	if (notify)
 		queue_notification(true);
-	if (timer && (di_fd >= 0 || do_fd >= 0))
-		uloop_timeout_set(timer, SAMPLE_MS);
+}
+
+static void input_edge(struct uloop_fd *fd, unsigned int events)
+{
+	(void)fd; (void)events;
+	refresh_inputs();
+}
+
+static void settle(struct uloop_timeout *timer)
+{
+	(void)timer;
+	refresh_inputs();
+}
+
+/* Outputs are exclusively owned. Read the whole bank on acquisition and
+ * after a masked write; never replay cached bits over unrelated channels. */
+static bool read_outputs(uint64_t mask, uint64_t expected)
+{
+	struct gpio_v2_line_values values = {.mask = (1U << OUTPUTS) - 1};
+	bool valid = !ioctl(do_fd, GPIO_V2_LINE_GET_VALUES_IOCTL, &values) &&
+		(values.bits & mask) == expected;
+	if (valid != do_valid || (valid && do_bits != values.bits))
+		queue_notification(true);
+	do_valid = valid;
+	if (valid) {
+		do_bits = values.bits;
+		do_error[0] = 0;
+	} else {
+		snprintf(do_error, sizeof(do_error), "DO readback failed");
+	}
+	return valid;
 }
 
 static void pin_metadata(const struct pin *pin, const struct channel_config *item,
@@ -480,25 +580,18 @@ static void pin_metadata(const struct pin *pin, const struct channel_config *ite
 		blobmsg_add_string(&reply, "error", hardware_error[0] ? hardware_error : error);
 }
 
-static int status_method(struct ubus_context *ctx, struct ubus_object *object,
-			 struct ubus_request_data *request, const char *method,
-			 struct blob_attr *message)
+static void build_status(void)
 {
-	(void)object; (void)method; (void)message;
 	void *array, *item;
-	/* Sample timing is driven only by the timer, never by a caller's poll rate. */
 	blob_buf_init(&reply, 0);
 	blobmsg_add_string(&reply, "board", supported ? "ECM30" : "unknown");
 	blobmsg_add_string(&reply, "version", "1.0.0");
 	blobmsg_add_u8(&reply, "supported", supported);
 	blobmsg_add_u8(&reply, "change_notifications", true);
-	blobmsg_add_u32(&reply, "sample_ms", SAMPLE_MS);
+	blobmsg_add_u32(&reply, "sample_ms", 0); /* edge-triggered digital inputs */
 	blobmsg_add_u32(&reply, "ai_sample_ms", AI_SAMPLE_MS);
 	blobmsg_add_string(&reply, "error", hardware_error);
 	blobmsg_add_string(&reply, "config_error", config_error);
-	struct statfs config_fs;
-	bool volatile_config = !statfs(config_directory ? config_directory : "/etc/config", &config_fs) &&
-		(config_fs.f_type == 0x01021994 || (unsigned long)config_fs.f_type == 0x858458f6);
 	blobmsg_add_u8(&reply, "volatile_config", volatile_config); /* tmpfs or ramfs */
 	array = blobmsg_open_array(&reply, "di");
 	for (unsigned int i = 0; supported && i < INPUTS; i++) {
@@ -525,13 +618,14 @@ static int status_method(struct ubus_context *ctx, struct ubus_object *object,
 	}
 	blobmsg_close_array(&reply, array);
 	array = blobmsg_open_array(&reply, "ai");
+	const uint64_t age = monotonic_ms() - ai_last_read;
 	for (unsigned int i = 0; supported && i < 4; i++) {
 		char id[8];
 		snprintf(id, sizeof(id), "AI%u", i);
 		item = blobmsg_open_table(&reply, NULL);
 		blobmsg_add_string(&reply, "name", id);
 		blobmsg_add_u32(&reply, "terminal", 11 + i);
-		bool fresh = ai_valid && monotonic_ms() - ai_last_read < AI_FRESH_MS;
+		bool fresh = ai_valid && age < AI_FRESH_MS;
 		blobmsg_add_string(&reply, "range", "4-20 mA");
 		blobmsg_add_string(&reply, "unit", "uA");
 		blobmsg_add_u8(&reply, "available", fresh);
@@ -540,7 +634,7 @@ static int status_method(struct ubus_context *ctx, struct ubus_object *object,
 			 * cur_val is integer microamps; the LuCI view formats it as mA. */
 			blobmsg_add_string(&reply, "value", ai_values.current[3 - i]);
 			blobmsg_add_string(&reply, "original", ai_values.original[3 - i]);
-			blobmsg_add_u32(&reply, "age_ms", monotonic_ms() - ai_last_read);
+			blobmsg_add_u32(&reply, "age_ms", age);
 		} else {
 			blobmsg_add_string(&reply, "error", ai_error[0] ? ai_error : "Waiting for AI response");
 		}
@@ -549,40 +643,19 @@ static int status_method(struct ubus_context *ctx, struct ubus_object *object,
 	blobmsg_close_array(&reply, array);
 	array = blobmsg_open_array(&reply, "ao");
 	blobmsg_close_array(&reply, array);
-	ubus_send_reply(ctx, request, reply.head);
-	return UBUS_STATUS_OK;
 }
 
-enum { SET_CHANNEL, SET_VALUE, SET_COUNT };
-static const struct blobmsg_policy set_policy[SET_COUNT] = {
-	[SET_CHANNEL] = {.name = "channel", .type = BLOBMSG_TYPE_STRING},
-	[SET_VALUE] = {.name = "value", .type = BLOBMSG_TYPE_BOOL},
-};
-
-static int set_method(struct ubus_context *ctx, struct ubus_object *object,
-		      struct ubus_request_data *request, const char *method,
-		      struct blob_attr *message)
+static int set_output(unsigned int index, bool value)
 {
-	(void)object; (void)method;
-	struct blob_attr *args[SET_COUNT];
 	struct gpio_v2_line_values values = {0};
-	unsigned int index;
-	if (!message)
-		return UBUS_STATUS_INVALID_ARGUMENT;
-	blobmsg_parse(set_policy, SET_COUNT, args, blob_data(message), blob_len(message));
-	if (!args[SET_CHANNEL] || !args[SET_VALUE] || blobmsg_get_u8(args[SET_VALUE]) > 1)
-		return UBUS_STATUS_INVALID_ARGUMENT;
-	for (index = 0; index < OUTPUTS; index++)
-		if (!strcmp(blobmsg_get_string(args[SET_CHANNEL]), outputs[index].id))
-			break;
-	if (index == OUTPUTS)
+	if (index >= OUTPUTS)
 		return UBUS_STATUS_INVALID_ARGUMENT;
 	if (!supported || do_fd < 0 || config_error[0])
 		return UBUS_STATUS_NOT_SUPPORTED;
 	if (!config.dout[index].controllable)
 		return UBUS_STATUS_PERMISSION_DENIED;
 	values.mask = UINT64_C(1) << index;
-	values.bits = blobmsg_get_u8(args[SET_VALUE]) ? values.mask : 0;
+	values.bits = value ? values.mask : 0;
 	if (ioctl(do_fd, GPIO_V2_LINE_SET_VALUES_IOCTL, &values) < 0) {
 		if (do_valid)
 			queue_notification(true);
@@ -590,129 +663,280 @@ static int set_method(struct ubus_context *ctx, struct ubus_object *object,
 		snprintf(do_error, sizeof(do_error), "Write DO: %s", strerror(errno));
 		return UBUS_STATUS_UNKNOWN_ERROR;
 	}
-	bool expected = !!values.bits;
-	if (ioctl(do_fd, GPIO_V2_LINE_GET_VALUES_IOCTL, &values) < 0 ||
-	    !!(values.bits & values.mask) != expected) {
-		if (do_valid)
-			queue_notification(true);
-		do_valid = false;
-		snprintf(do_error, sizeof(do_error), "DO readback failed");
+	if (!read_outputs(values.mask, values.bits))
 		return UBUS_STATUS_UNKNOWN_ERROR;
-	}
-	/* Updating one bit never replays a cached value over the other outputs. */
-	if (!do_valid || ((do_bits ^ values.bits) & values.mask))
-		queue_notification(true);
-	do_bits = (do_bits & ~values.mask) | (values.bits & values.mask);
-	do_valid = true;
-	do_error[0] = 0;
 	blob_buf_init(&reply, 0);
-	blobmsg_add_u8(&reply, "value", expected);
-	ubus_send_reply(ctx, request, reply.head);
+	blobmsg_add_u8(&reply, "value", value);
 	return UBUS_STATUS_OK;
 }
 
-static int reload_method(struct ubus_context *ctx, struct ubus_object *object,
-			 struct ubus_request_data *request, const char *method,
-			 struct blob_attr *message)
+/* Start with a fresh uloop in the transport, and shed every hardware and
+ * supervisor descriptor before either helper can enter a blocking library. */
+static int launch(struct uloop_process *process, const char *mode)
 {
-	(void)ctx; (void)object; (void)request; (void)method; (void)message;
-	struct configuration next;
-	const bool was_invalid = config_error[0] != 0;
-	if (!load_config(&next)) {
-		if (!was_invalid)
-			queue_notification(true);
-		fprintf(stderr, "%s; keeping previous settings\n", config_error);
-		return UBUS_STATUS_INVALID_ARGUMENT;
+	int pair[2];
+	if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair))
+		return -1;
+	const pid_t parent = getpid();
+	process->pid = fork();
+	if (process->pid == 0) {
+		if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent ||
+		    dup2(pair[1], WORKER_FD) < 0 || fcntl(WORKER_FD, F_SETFD, 0) < 0)
+			_exit(1);
+		execl("/proc/self/exe", "dtu-io", mode, config_directory, (char *)NULL);
+		_exit(1);
 	}
-	for (unsigned int i = 0; i < INPUTS; i++)
-		if (config.di[i].inverted != next.di[i].inverted ||
-		    config.di[i].debounce_ms != next.di[i].debounce_ms)
-			state[i].valid = false;
-	for (unsigned int i = 0; i < OUTPUTS; i++)
-		if (was_invalid || config.dout[i].controllable != next.dout[i].controllable) {
-			queue_notification(true);
+	close(pair[1]);
+	if (process->pid < 0) {
+		close(pair[0]);
+		return -1;
+	}
+	uloop_process_add(process);
+	return pair[0];
+}
+
+static void start_transport(struct uloop_timeout *timer)
+{
+	(void)timer;
+	channel.fd = launch(&transport, "--transport");
+	if (channel.fd < 0)
+		uloop_timeout_set(&restart, RESTART_MS);
+	else if (uloop_fd_add(&channel, ULOOP_READ))
+		stop_transport(NULL);
+	else
+		uloop_timeout_set(&transport_timeout, TRANSPORT_TIMEOUT_MS);
+}
+
+static void transport_exited(struct uloop_process *p, int status)
+{
+	(void)p; (void)status;
+	close_channel();
+	uloop_timeout_set(&restart, RESTART_MS);
+}
+
+struct settings {
+	struct configuration channels;
+	char error[sizeof(config_error)];
+	bool supported, volatile_config;
+};
+
+static int read_settings(void)
+{
+	struct settings next = {0};
+	struct statfs fs;
+	if (!load_config(&next.channels))
+		memcpy(next.error, config_error, sizeof(next.error));
+	next.supported = read_board();
+	next.volatile_config = !statfs(config_directory ? config_directory : "/etc/config", &fs) &&
+		(fs.f_type == 0x01021994 || (unsigned long)fs.f_type == 0x858458f6);
+	return send(WORKER_FD, &next, sizeof(next), MSG_DONTWAIT | MSG_NOSIGNAL) != sizeof(next);
+}
+
+static void settings_failed(int status, const char *reason)
+{
+	if (!configured) {
+		/* Never apply output defaults when startup configuration failed. */
+		exit_code = 1;
+		uloop_end();
+		return;
+	}
+	bool was_valid = !config_error[0];
+	snprintf(config_error, sizeof(config_error), "%s", reason);
+	if (was_valid)
+		queue_notification(true);
+	if (reload_slot >= 0)
+		respond(reload_slot, status, NULL);
+	reload_slot = -1;
+}
+
+static void reader_timeout(struct uloop_timeout *timer)
+{
+	(void)timer;
+	timed_out = true;
+	kill(reader.pid, SIGKILL);
+	/* Bound the caller independently of reaping. Leave the reader slot
+	 * occupied until SIGCHLD; a late result must never be installed. */
+	settings_failed(UBUS_STATUS_TIMEOUT, "Configuration timeout");
+}
+
+static bool start_reader(void)
+{
+	config_fd = launch(&reader, "--config");
+	if (config_fd < 0)
+		return false;
+	timed_out = false;
+	uloop_timeout_set(&config_timeout, CONFIG_TIMEOUT_MS);
+	return true;
+}
+
+static void settings_ready(struct uloop_process *p, int status)
+{
+	(void)p;
+	struct settings next;
+	uloop_timeout_cancel(&config_timeout);
+	bool complete = !timed_out && WIFEXITED(status) && !WEXITSTATUS(status) &&
+		recv(config_fd, &next, sizeof(next), MSG_DONTWAIT | MSG_TRUNC) == sizeof(next);
+	close(config_fd);
+	config_fd = -1;
+	if (timed_out)
+		return;
+	if (!complete || next.error[0]) {
+		settings_failed(UBUS_STATUS_INVALID_ARGUMENT,
+				complete ? next.error : "Configuration reader failed");
+	} else {
+		for (unsigned int i = 0; i < INPUTS; i++)
+			if (config.di[i].inverted != next.channels.di[i].inverted ||
+			    config.di[i].debounce_ms != next.channels.di[i].debounce_ms)
+				state[i].valid = false;
+		bool updated = config_error[0] || memcmp(&config, &next.channels, sizeof(config));
+		config_error[0] = 0;
+		config = next.channels;
+		volatile_config = next.volatile_config;
+		if (!configured) {
+			configured = true;
+			supported = next.supported;
+			start_transport(NULL);
+		} else {
+			refresh_inputs();
+			if (updated)
+				queue_notification(true);
+			if (reload_slot >= 0)
+				respond(reload_slot, UBUS_STATUS_OK, NULL);
+		}
+	}
+	reload_slot = -1;
+}
+
+static void receive_command(struct uloop_fd *fd, unsigned int events)
+{
+	(void)events;
+	struct command cmd;
+	ssize_t n = recv(fd->fd, &cmd, sizeof(cmd), MSG_TRUNC | MSG_DONTWAIT);
+	if (n < 0 && (errno == EINTR || errno == EAGAIN))
+		return;
+	if (n != sizeof(cmd) || fd->eof || fd->error) {
+		stop_transport(NULL);
+		return;
+	}
+	switch (cmd.op) {
+	case REGISTERED:
+		uloop_timeout_cancel(&transport_timeout);
+		/* Only the first successful registration can apply startup levels.
+		 * Replacing a stalled bus endpoint must not touch the lines or UART. */
+		if (!initialized) {
+			initialized = true;
+			hardware_init();
+			refresh_inputs();
+			if (do_fd >= 0)
+				read_outputs(0, 0);
+			if (supported && !hardware_error[0])
+				uloop_timeout_set(&ai_timer, 1);
+		}
+		break;
+	case RECEIVING:
+		receiving = true;
+		supervise_transport();
+		break;
+	case RECEIVED:
+		receiving = false;
+		supervise_transport();
+		break;
+	case DELIVERED:
+		deliveries--;
+		uloop_timeout_cancel(&transport_timeout);
+		supervise_transport();
+		if (cmd.slot == NOTICE_SLOT) {
+			notice_pending = false;
+			if (changed)
+				queue_notification(true);
+			else if (subscribed)
+				uloop_timeout_set(&lease, NOTIFY_LEASE_MS);
+		}
+		break;
+	case SUBSCRIPTION:
+		subscribed = cmd.value;
+		if (subscribed)
+			uloop_timeout_set(&lease, NOTIFY_LEASE_MS);
+		else {
+			changed = false;
+			uloop_timeout_cancel(&lease);
+		}
+		break;
+	case STATUS:
+		build_status();
+		respond(cmd.slot, UBUS_STATUS_OK, reply.head);
+		break;
+	case SET_OUTPUT: {
+		int status = set_output(cmd.index, cmd.value);
+		if (channel.fd >= 0)
+			respond(cmd.slot, status, status == UBUS_STATUS_OK ? reply.head : NULL);
+		break;
+	}
+	case RELOAD:
+		if (reader.pending) {
+			respond(cmd.slot, UBUS_STATUS_SYSTEM_ERROR, NULL);
 			break;
 		}
-	config = next;
-	return UBUS_STATUS_OK;
-}
-
-static const struct ubus_method methods[] = {
-	UBUS_METHOD_NOARG("status", status_method),
-	UBUS_METHOD("set_output", set_method, set_policy),
-	UBUS_METHOD_NOARG("reload", reload_method),
-};
-static struct ubus_object_type object_type = UBUS_OBJECT_TYPE("dtu.io", methods);
-static struct ubus_object object = {
-	.name = "dtu.io", .type = &object_type,
-	.subscribe_cb = subscribers_changed,
-	.methods = methods, .n_methods = ARRAY_SIZE(methods),
-};
-
-static void disconnect(struct ubus_context *ctx)
-{
-	(void)ctx;
-	uloop_end(); /* procd reconnects by respawning, re-registering the object. */
+		reload_slot = cmd.slot;
+		if (!start_reader())
+			settings_failed(UBUS_STATUS_SYSTEM_ERROR, "Cannot start configuration reader");
+		break;
+	}
 }
 
 int main(int argc, char **argv)
 {
-	int result = 1;
+	if (argc == 2 || argc == 3) {
+		if (!strcmp(argv[1], "--transport"))
+			return run_transport();
+		if (!strcmp(argv[1], "--config")) {
+			config_directory = argv[2];
+			return read_settings();
+		}
+	}
 	if (argc == 3 && !strcmp(argv[1], "-c"))
 		config_directory = argv[2];
 	else if (argc != 1) {
 		fprintf(stderr, "Usage: dtu-io [-c config-directory]\n");
 		return 2;
 	}
-	if (!load_config(&config)) {
-		fprintf(stderr, "%s\n", config_error);
-		return 1; /* Never apply output defaults from an invalid configuration. */
-	}
 	if (uloop_init())
 		return 1;
-	bus = ubus_connect(NULL);
-	if (!bus)
-		goto out;
-	ubus_add_uloop(bus);
-	bus->connection_lost = disconnect;
-	notify_fd.fd = fcntl(bus->sock.fd, F_DUPFD_CLOEXEC, 0);
-	if (notify_fd.fd < 0)
-		goto out;
-	notify_fd.cb = notify_ready;
+	transport.cb = transport_exited;
+	transport_timeout.cb = stop_transport;
+	restart.cb = start_transport;
+	channel.cb = receive_command;
+	reader.cb = settings_ready;
+	config_timeout.cb = reader_timeout;
 	lease.cb = renew_lease;
-	/* Claim the singleton ubus object before acquiring or changing any GPIOs. */
-	if (ubus_add_object(bus, &object))
-		goto out;
-	hardware_init();
-	sample_timer.cb = sample;
-	sample(&sample_timer);
+	di_port.cb = input_edge;
+	debounce_timer.cb = settle;
 	ai_timer.cb = ai_query;
 	ai_deadline.cb = ai_timeout;
-	if (supported && !hardware_error[0])
-		uloop_timeout_set(&ai_timer, 1);
-	uloop_run();
-	result = 0;
-out:
-	uloop_timeout_cancel(&lease);
-	if (notify_fd.fd >= 0) {
-		uloop_fd_delete(&notify_fd);
-		close(notify_fd.fd);
-	}
-	uloop_timeout_cancel(&sample_timer);
+	if (start_reader())
+		uloop_run();
+	else
+		exit_code = 1;
+	stop_transport(NULL);
+	if (reader.pending)
+		kill(reader.pid, SIGKILL);
+	if (config_fd >= 0)
+		close(config_fd);
+	uloop_timeout_cancel(&debounce_timer);
 	uloop_timeout_cancel(&ai_timer);
 	uloop_timeout_cancel(&ai_deadline);
 	ai_close();
 	if (do_fd >= 0) {
 		struct gpio_v2_line_values off = {.mask = (1U << OUTPUTS) - 1};
 		if (ioctl(do_fd, GPIO_V2_LINE_SET_VALUES_IOCTL, &off) < 0)
-			fprintf(stderr, "Cannot clear outputs on exit: %s\n", strerror(errno));
+			exit_code = 1;
 		close(do_fd);
 	}
-	if (di_fd >= 0)
-		close(di_fd);
-	if (bus)
-		ubus_free(bus);
+	if (di_port.fd >= 0) {
+		uloop_fd_delete(&di_port);
+		close(di_port.fd);
+	}
 	blob_buf_free(&reply);
 	uloop_done();
-	return result;
+	return exit_code;
 }

@@ -13,7 +13,7 @@ typedef struct {
     edge_task collection;
     uint64_t deadline_ms;
     unsigned retry_sec;
-    bool inventory_changed;
+    bool inventory_changed, inventory_retried;
 } edge_capability_queue;
 
 /* Cross-platform services borrow these objects from the application loop.
@@ -21,6 +21,7 @@ typedef struct {
 struct ev_loop *edge_app_loop(const edge_app *app);
 const edge_app_config *edge_app_settings(const edge_app *app);
 edge_acquisition *edge_app_acquisition(const edge_app *app);
+void edge_app_sync_acquisition_io(edge_app *app);
 edge_gateway *edge_app_gateway(edge_app *app);
 void edge_app_status_changed(edge_app *app);
 edge_session *edge_app_sessions(edge_app *app);

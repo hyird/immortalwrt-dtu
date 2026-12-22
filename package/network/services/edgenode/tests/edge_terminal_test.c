@@ -13,23 +13,39 @@
 #include <sys/wait.h>
 #include <time.h>
 
+#include "edge_process.h"
 #include "edge_terminal.h"
+#include "edge_util.h"
 
 bool edge_capability_has_terminal(void) {
     return true;
 }
 
-static bool fail_exec;
+static bool fail_exec, pipe_producer;
 
 const char *edge_terminal_test_shell(void) {
     if (fail_exec)
         return "/proc/self/exe/not-a-program";
+    if (pipe_producer) {
+        if (setenv("EDGENODE_TEST_PIPE_PRODUCER", "1", 1) < 0)
+            _exit(126);
+        return "/proc/self/exe";
+    }
     /* The parent has the PTY now, but exec has not yet happened. */
     raise(SIGSTOP);
     return "/proc/self/exe";
 }
 
 static int shell_main(void) {
+    if (getenv("EDGENODE_TEST_PIPE_PRODUCER")) {
+        int stream[2];
+        if (pipe(stream) < 0 || write(STDOUT_FILENO, "tail", 4) != 4)
+            return 3;
+        close(stream[0]);
+        /* A producer whose reader left must die here, not run past EPIPE. */
+        (void)write(stream[1], "X", 1);
+        return 4;
+    }
     struct winsize size;
     const char *term = getenv("TERM");
     if (!term || strcmp(term, "xterm-256color") != 0 ||
@@ -189,6 +205,42 @@ static void test_open(const uint8_t id[16], const uint8_t other[16]) {
     edge_terminal_reap();
 }
 
+static void test_fast_producer(const uint8_t id[16]) {
+    iot_edge_v1_TerminalOpen open = iot_edge_v1_TerminalOpen_init_zero;
+    open.terminal_id.size = 16U;
+    memcpy(open.terminal_id.bytes, id, 16U);
+    open.rows = 31U;
+    open.columns = 89U;
+    int fd, status;
+    char error[129];
+    void (*previous)(int) = signal(SIGPIPE, SIG_IGN);
+    require(previous != SIG_ERR, "cannot set daemon SIGPIPE disposition");
+    pipe_producer = true;
+    const pid_t shell = edge_terminal_open(&open, &fd, error, sizeof(error));
+    pipe_producer = false;
+    require(signal(SIGPIPE, previous) == SIG_IGN, "terminal changed daemon SIGPIPE disposition");
+    require(shell > 0, "cannot start producer");
+    const int pidfd = edge_process_pidfd_open(shell);
+    require(pidfd >= 0 && edge_process_wait_readable(pidfd, edge_monotonic_ms() + 2000U) == 1,
+            "pipe producer kept running after reader exit");
+    close(pidfd);
+    /* Let the startup and PTY callbacks run before delivering SIGCHLD. */
+    require(edge_terminal_finish_open(id, error, sizeof(error)) == EDGE_TERMINAL_OPEN_PENDING &&
+                edge_terminal_finish_open(id, error, sizeof(error)) == EDGE_TERMINAL_OPEN_READY,
+            "fast shell exit mistaken for an exec failure");
+    read_exact(edge_terminal_fd(id), "tail");
+    bool closed;
+    int32_t exit_code;
+    uint8_t byte;
+    require(edge_terminal_read(id, &byte, 1, &closed, &exit_code) == EDGE_TERMINAL_WAIT_EXIT &&
+                !closed, "PTY hangup discarded the pending shell status");
+    require(waitpid(shell, &status, WNOHANG) == shell && WIFSIGNALED(status) &&
+                WTERMSIG(status) == SIGPIPE && edge_terminal_child_exited(id, shell, status),
+            "login shell inherited ignored SIGPIPE");
+    require(edge_terminal_read(id, &byte, 1, &closed, &exit_code) == 0 &&
+                closed && exit_code == -1, "signal exit reported success");
+}
+
 static void test_inherited_slave(const uint8_t id[16], const char *tail) {
     int master, slave;
     require(openpty(&master, &slave, NULL, NULL, NULL) == 0, "cannot open PTY");
@@ -315,6 +367,7 @@ int main(int argc, char **argv) {
     close(pipes[0]);
     close(other_pipes[0]);
     test_open(terminal_id, other_terminal_id);
+    test_fast_producer(terminal_id);
     test_inherited_slave(terminal_id, "tail");
     test_inherited_slave(terminal_id, "");
     /* A shell that ignores HUP must not hold up the event loop on close. */
@@ -342,10 +395,17 @@ int main(int argc, char **argv) {
                            (double)(after.tv_nsec - before.tv_nsec) / 1e9;
     require(elapsed < 0.08, "terminal close blocked waiting for child");
     require(kill(stubborn, 0) == 0, "HUP-resistant child was not retained");
-    for (unsigned tick = 0; tick < 100; ++tick) {
-        edge_terminal_reap();
-        usleep(5000);
-    }
+    const int stubborn_fd = edge_process_pidfd_open(stubborn);
+    require(stubborn_fd >= 0, "cannot watch stubborn child");
+    const uint64_t deadline = edge_terminal_reap();
+    if (deadline)
+        require(edge_process_wait_readable(stubborn_fd, deadline) == 0,
+                "child exited before grace expired");
+    edge_terminal_reap();
+    require(edge_process_wait_readable(stubborn_fd, edge_monotonic_ms() + 1000U) == 1,
+            "child survived escalation");
+    close(stubborn_fd);
+    edge_terminal_reap();
     errno = 0;
     require(waitpid(stubborn, NULL, WNOHANG) < 0 && errno == ECHILD,
             "deferred child was not reaped");

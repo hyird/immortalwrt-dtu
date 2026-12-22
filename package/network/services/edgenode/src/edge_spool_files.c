@@ -69,6 +69,9 @@ bool spool_file_publish(const spool_file *file) {
             return false;
         }
         replacing = true;
+    } else if (errno != ENOENT) {
+        unlink(file->temporary);
+        return false;
     }
     if (!edge_file_publish(file->path, file->temporary, true)) {
         if (replacing)
@@ -86,30 +89,19 @@ bool spool_file_publish(const spool_file *file) {
     return true;
 }
 
-uint8_t *spool_read_file(const char *path, size_t maximum, size_t *size, bool *invalid) {
-    *size = 0U;
-    if (invalid != NULL)
-        *invalid = false;
+static spool_read_result file_size(const char *path, size_t maximum, size_t *size) {
     struct stat info;
-    if (stat(path, &info) != 0)
-        return NULL;
-    if (!S_ISREG(info.st_mode) || info.st_size <= 0 || (uint64_t)info.st_size > maximum) {
-        if (invalid != NULL)
-            *invalid = true;
-        return NULL;
+    if (lstat(path, &info) != 0) {
+        if (errno == ENOENT) return SPOOL_READ_MISSING;
+        return errno == ENOTDIR ? SPOOL_READ_INVALID : SPOOL_READ_RETRY;
     }
-    uint8_t *data = malloc((size_t)info.st_size);
-    if (data == NULL)
-        return NULL;
-    if (!spool_read_into(path, data, (size_t)info.st_size)) {
-        free(data);
-        return NULL;
-    }
+    if (!S_ISREG(info.st_mode) || info.st_size <= 0 || (uint64_t)info.st_size > maximum)
+        return SPOOL_READ_INVALID;
     *size = (size_t)info.st_size;
-    return data;
+    return SPOOL_READ_OK;
 }
 
-bool spool_read_into(const char *path, uint8_t *data, size_t size) {
+static bool read_into(const char *path, uint8_t *data, size_t size) {
     const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0)
         return false;
@@ -123,6 +115,35 @@ bool spool_read_into(const char *path, uint8_t *data, size_t size) {
     }
     close(fd);
     return offset == size;
+}
+
+spool_read_result spool_read_bounded(const char *path, uint8_t *data, size_t maximum, size_t *size) {
+    size_t length;
+    *size = 0;
+    const spool_read_result result = file_size(path, maximum, &length);
+    if (result != SPOOL_READ_OK)
+        return result;
+    if (!read_into(path, data, length))
+        return SPOOL_READ_RETRY;
+    *size = length;
+    return SPOOL_READ_OK;
+}
+
+uint8_t *spool_read_file(const char *path, size_t maximum, size_t *size, bool *invalid) {
+    size_t length;
+    *size = 0;
+    const spool_read_result result = file_size(path, maximum, &length);
+    if (invalid)
+        *invalid = result == SPOOL_READ_INVALID;
+    if (result != SPOOL_READ_OK)
+        return NULL;
+    uint8_t *data = malloc(length);
+    if (!data || !read_into(path, data, length)) {
+        free(data);
+        return NULL;
+    }
+    *size = length;
+    return data;
 }
 
 bool spool_remove_tree(const char *path) {

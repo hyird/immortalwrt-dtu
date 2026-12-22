@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -914,12 +915,35 @@ static void verify_scaled_write_readback(void) {
 }
 
 /* Fail the settings commit after map publication and listener preparation. */
-static bool save_allowed, interrupt_save;
+static bool save_allowed, interrupt_save, pause_disable;
 static unsigned *saves, replies;
+static bool *interrupt_order;
+
+_Noreturn void __real__exit(int status);
+_Noreturn void __wrap__exit(int status) {
+    if (interrupt_order && !status) {
+        /* The order writer has finished all cleanup, but hasn't reported
+         * successful exit to its parent. Only that fork inherits the hook. */
+        assert(getpid() != main_pid && access("map.previous", F_OK) && errno == ENOENT);
+        *interrupt_order = true;
+        raise(SIGKILL);
+    }
+    __real__exit(status);
+}
 
 bool edge_config_save_modbus_gateway(const edge_gateway_config *config) {
     assert(getpid() != main_pid && !strcmp(config->interface_name, "lan"));
     ++*saves;
+    if (pause_disable) {
+        assert(!config->enabled);
+        sigset_t release;
+        sigemptyset(&release);
+        sigaddset(&release, SIGUSR2);
+        assert(!sigprocmask(SIG_BLOCK, &release, NULL));
+        assert(!kill(main_pid, SIGUSR1));
+        int signal_number;
+        assert(!sigwait(&release, &signal_number) && signal_number == SIGUSR2);
+    }
     if (interrupt_save) {
         if (config->port == fault_port)
             _exit(9); /* Killed after map rename but before UCI acknowledgement. */
@@ -955,7 +979,8 @@ iot_edge_v1_Envelope *edge_ws_begin_message(edge_session *session, pb_size_t tag
     iot_edge_v1_Envelope *output = &session->app->messages.outbound;
     const uint8_t random[10] = {0};
     assert(edge_protocol_init_envelope(output, session->platform.config->id,
-                                       session->identity.node_id, session->identity.epoch,
+                                       session->identity.enrolled ? session->identity.node_id : NULL,
+                                       session->identity.epoch,
                                        ++session->sequence, 0, random));
     output->which_payload = tag;
     return output;
@@ -968,6 +993,154 @@ bool edge_ws_send_envelope(edge_session *session, iot_edge_v1_Envelope *output) 
     assert(edge_protocol_encode(output, workspace->wire, sizeof(workspace->wire), &size, NULL));
     ++replies;
     return true;
+}
+
+static void disable_paused(struct ev_loop *loop, ev_signal *signal, int events) {
+    (void)events;
+    ev_signal_stop(loop, signal);
+}
+
+static void verify_writes_during_disable(bool succeeds) {
+    fixture test;
+    setup(&test, false, PLC_ONLY, false, false, 1.0);
+    const int original = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    assert(original >= 0 && !chdir(test.directory));
+    edge_app *app = test.app;
+    edge_session *session = &app->sessions[0];
+    session->app = app;
+    session->platform.config = &app->config.platforms[0];
+    memcpy(app->config.platforms[0].id, test.platform, 16);
+    session->identity.epoch = 71;
+    session->websocket_open = session->identity.enrolled = true;
+    fault_port = test.gateway_port;
+    app->config.gateway = (edge_gateway_config){
+        .enabled = true, .unit_id = 1, .port = fault_port, .interface_name = "lan",
+    };
+    iot_edge_v1_ModbusGatewayRequest *input = &app->messages.inbound.payload.modbus_gateway_request;
+    input->has_settings = true;
+    input->settings.port = fault_port;
+    strcpy(input->settings.interface_name, "lan");
+    id(&input->request_id, 19);
+    const unsigned before = replies;
+    save_allowed = succeeds;
+    pause_disable = true;
+    ev_signal ready;
+    ev_signal_init(&ready, disable_paused, SIGUSR1);
+    ev_signal_start(test.loop, &ready);
+    edge_ws_handle_gateway_request(session, &app->messages.inbound);
+    while (ev_is_active(&ready)) {
+        assert(edge_task_active(&app->gateway.persistence));
+        ev_run(test.loop, EVRUN_ONCE);
+    }
+    pause_disable = false;
+
+    const int first = connect_north(&test), second = connect_north(&test), reader = connect_north(&test);
+    test.hold_writes = true;
+    request(first, 1, 6, 1, 0xaaaa, NULL, 0);
+    wait_held(&test);
+    request(second, 2, 6, 2, 0xbbbb, NULL, 0);
+    expect_read(&test, reader, 3, 1, 2, (const uint16_t[]){0x1122, 0x3344});
+    release_write(&test);
+    expect_echo(&test, first, 1, 6, 1, 0xaaaa);
+    expect_echo(&test, second, 2, 6, 2, 0xbbbb);
+    assert(test.writes == 2 && test.registers[20] == 0xaaaa && test.registers[21] == 0xbbbb);
+    expect_read(&test, reader, 4, 1, 2, (const uint16_t[]){0xaaaa, 0xbbbb});
+    assert(replies == before && edge_gateway_busy(app));
+    assert(!kill(app->gateway.persistence.child.pid, SIGUSR2));
+    finish_gateway_jobs(&test);
+    const iot_edge_v1_ModbusGatewayResult *result = &app->messages.outbound.payload.modbus_gateway_result;
+    assert(replies == before + 1 && result->success == succeeds && result->request_id.bytes[0] == 19);
+    assert(result->settings.enabled == !succeeds && !!app->gateway.server == !succeeds);
+    if (!succeeds)
+        expect_read(&test, reader, 5, 1, 2, (const uint16_t[]){0xaaaa, 0xbbbb});
+    close(first);
+    close(second);
+    close(reader);
+    assert(!fchdir(original));
+    close(original);
+    teardown(&test);
+    save_allowed = false;
+}
+
+static void verify_interrupted_order(fixture *test, uint16_t first, uint16_t last) {
+    edge_app *app = test->app;
+    edge_session *session = &app->sessions[0];
+    const uint8_t *platform = session->platform.config->id;
+    const unsigned before = replies;
+    iot_edge_v1_ModbusGatewayRequest *request = &app->messages.inbound.payload.modbus_gateway_request;
+    memset(request, 0, sizeof(*request));
+    id(&request->request_id, 9);
+    request->has_order = true;
+    uint8_t previous[32], live_digest[32], boot_digest[32];
+    assert(edge_modbus_gateway_digest(app->gateway.map, platform, previous));
+    request->order.expected_digest.size = sizeof(previous);
+    memcpy(request->order.expected_digest.bytes, previous, sizeof(previous));
+    request->order.addresses.size = 4;
+    put_word(request->order.addresses.bytes, last);
+    put_word(request->order.addresses.bytes + 2, first);
+
+    /* A FIFO without a reader fences the worker before rename, even when it
+     * runs before the parent expires its deadline. No new order was saved. */
+    assert(!mkfifo("map.tmp", 0600));
+    edge_ws_handle_gateway_request(session, &app->messages.inbound);
+    assert(edge_task_active(&app->gateway.persistence));
+    ev_invoke(test->loop, &app->gateway.persistence.deadline, EV_TIMER);
+    finish_gateway_jobs(test);
+    const iot_edge_v1_ModbusGatewayResult *result = &app->messages.outbound.payload.modbus_gateway_result;
+    assert(replies == before + 1 && !result->success && !result->order_applied);
+    assert(edge_modbus_gateway_digest(app->gateway.map, platform, live_digest));
+    assert(!memcmp(previous, live_digest, sizeof(previous)));
+    assert(access("map.tmp", F_OK) && errno == ENOENT);
+
+    id(&request->request_id, 12);
+    bool *killed = mmap(NULL, sizeof(*killed), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    assert(killed != MAP_FAILED);
+    interrupt_order = killed;
+    edge_ws_handle_gateway_request(session, &app->messages.inbound);
+    interrupt_order = NULL;
+    finish_gateway_jobs(test);
+    assert(*killed && !munmap(killed, sizeof(*killed)));
+    assert(replies == before + 2 && result->success && result->order_applied && result->request_id.bytes[0] == 12);
+    edge_acquisition_source source = {.platform_id = platform, .config = &test->config};
+    edge_modbus_gateway *boot = edge_gateway_prepare(&source, 1, &app->config.gateway);
+    assert(boot && edge_modbus_gateway_digest(boot, platform, boot_digest));
+    assert(edge_modbus_gateway_digest(app->gateway.map, platform, live_digest));
+    assert(!memcmp(boot_digest, live_digest, 32) && memcmp(live_digest, previous, 32));
+    iot_edge_v1_ModbusGatewayPoint point = {0};
+    assert(edge_modbus_gateway_describe(boot, platform, (const uint8_t[16]){2},
+                                        "word", &point, edge_monotonic_ms()));
+    assert(point.address == last);
+    edge_modbus_gateway_free(boot);
+}
+
+static void verify_pending_pages(fixture *test) {
+    edge_app *app = test->app;
+    edge_session *session = &app->sessions[0];
+    const unsigned before = replies;
+    session->identity.enrolled = false;
+    session->identity.epoch = 0;
+    ++session->connection_generation;
+    iot_edge_v1_ModbusGatewayRequest *input = &app->messages.inbound.payload.modbus_gateway_request;
+    memset(input, 0, sizeof(*input));
+    id(&input->request_id, 10);
+    input->include_points = true;
+    input->limit = 2;
+    edge_ws_handle_gateway_request(session, &app->messages.inbound);
+    memset(input, 0, sizeof(*input));
+    finish_gateway_jobs(test);
+    const iot_edge_v1_ModbusGatewayResult *output = &app->messages.outbound.payload.modbus_gateway_result;
+    assert(replies == before + 1 && output->success && output->request_id.bytes[0] == 10);
+    assert(output->points_count == 2 && !strcmp(output->points[0].state, "gateway_disabled"));
+
+    id(&input->request_id, 11);
+    input->include_points = true;
+    edge_ws_handle_gateway_request(session, &app->messages.inbound);
+    assert(edge_task_active(&app->gateway.page));
+    ++session->connection_generation; /* Reconnected but still pending, same epoch zero. */
+    finish_gateway_jobs(test);
+    assert(replies == before + 1);
+    session->identity.enrolled = true;
+    session->identity.epoch = 44;
 }
 
 static void verify_deferred_settings(fixture *test, const iot_edge_v1_ModbusGatewaySettings *settings) {
@@ -1057,8 +1230,9 @@ static void verify_deferred_settings(fixture *test, const iot_edge_v1_ModbusGate
                                         "readonly", &first, edge_monotonic_ms()));
     assert(edge_modbus_gateway_describe(app->gateway.map, platform, sample.device_id,
                                         "word", &last, edge_monotonic_ms()));
+    const uint16_t old_last = (uint16_t)last.address;
     input->order.addresses.size = 4;
-    put_word(input->order.addresses.bytes, (uint16_t)last.address);
+    put_word(input->order.addresses.bytes, old_last);
     put_word(input->order.addresses.bytes + 2, (uint16_t)first.address);
     edge_ws_handle_gateway_request(session, &app->messages.inbound);
     assert(edge_gateway_busy(app) && replies == 3);
@@ -1075,6 +1249,8 @@ static void verify_deferred_settings(fixture *test, const iot_edge_v1_ModbusGate
     assert(edge_modbus_gateway_describe(app->gateway.map, platform, sample.device_id,
                                         "word", &last, edge_monotonic_ms()));
     assert(last.address == first.address && !strcmp(last.value, "93") && *saves == 1);
+    verify_interrupted_order(test, (uint16_t)first.address, old_last);
+    const unsigned before_disable = replies;
 
     memset(input, 0, sizeof(*input));
     id(&input->request_id, 6);
@@ -1084,13 +1260,15 @@ static void verify_deferred_settings(fixture *test, const iot_edge_v1_ModbusGate
     input->include_points = true;
     input->limit = 2;
     edge_ws_handle_gateway_request(session, &app->messages.inbound);
-    assert(edge_gateway_busy(app) && app->gateway.server && replies == 5);
+    assert(edge_gateway_busy(app) && app->gateway.server && replies == before_disable);
     memset(input, 0, sizeof(*input));
     finish_gateway_jobs(test);
-    assert(*saves == 2 && replies == 6 && output->success && output->request_id.bytes[0] == 6);
+    assert(*saves == 2 && replies == before_disable + 1 && output->success && output->request_id.bytes[0] == 6);
     assert(!app->gateway.server && !app->gateway.map && !output->settings.enabled);
     assert(output->points_count == 2 && !strcmp(output->points[0].state, "gateway_disabled"));
     assert(access("map.csv", F_OK) != 0 && errno == ENOENT);
+    verify_pending_pages(test);
+    const unsigned before_shutdown = replies;
 
     /* Shutdown can race validation, but must not turn it into a new write. */
     memset(input, 0, sizeof(*input));
@@ -1101,7 +1279,7 @@ static void verify_deferred_settings(fixture *test, const iot_edge_v1_ModbusGate
     finish_refresh();
     app->stopping = true;
     finish_gateway_jobs(test);
-    assert(*saves == 2 && replies == 6 && !app->config.gateway.enabled);
+    assert(*saves == 2 && replies == before_shutdown && !app->config.gateway.enabled);
     edge_gateway_migrate(app);
     assert(!app->gateway.migrating);
     save_allowed = false;
@@ -1237,6 +1415,8 @@ int main(void) {
     saves = mmap(NULL, sizeof(*saves), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     assert(saves != MAP_FAILED);
     verify_settings_rollback();
+    verify_writes_during_disable(false);
+    verify_writes_during_disable(true);
     verify_same_interface_event_preserves_recovery();
     assert(!munmap(saves, sizeof(*saves)));
     verify_derived_gateway(false);

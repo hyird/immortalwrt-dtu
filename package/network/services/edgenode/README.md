@@ -46,7 +46,9 @@ Linux 主机测试在 CMake 配置时增加 `-DEDGENODE_GATEWAY_NETWORK_TESTS=ON
 
 - 平台心跳、网络确认和网关设置不再同步等待 ubus 或连接流量查询。ubus 重启后自动重新订阅并核对网关绑定；查询期间接口变化时拒绝旧设置，请重新提交。
 - 启动和重载时后台读取 UCI 和 DTU 检查点。采集配置按平台排队，网关映射与配置保存完成后才启用新任务并回复平台；保存失败则恢复旧任务。
-- 外部 IO 订阅变化通知，保留设备指定的采样周期和写后回读；旧服务无通知时才兼容刷新。VPN 流量在心跳和升级前按需读取。
+- 外部 IO 订阅变化通知，保留设备指定的采样周期和写后回读。断连时按点位采样期限使旧值失效，不等重连；旧服务无通知时随心跳按需刷新。重连平台时重新识别外设服务。VPN 流量在心跳和升级前按需读取。
+- 网络回滚写入超时会终止本次尝试；恢复失败保留备份。网络变更结果分平台补发。看门狗的启动和重启动作不等待日志服务。
+- 重启时分批恢复积压消息，并核对临时配置和持久化检查点。升级分块写完才请求下一块；校验超时或交接前异常退出时，保留交接保护期并恢复已移走的覆盖版程序。
 - 运行状态按变化合并写入，LuCI 与看门狗按快照时间补算消息年龄。主循环独立报告健康状态，平台空闲时不依赖状态文件反复更新。
 - 采集切换先排空已接收的写任务和待提交样本。超时则恢复原任务；禁用外部 IO 不丢弃待提交样本。SL651 内容无效的报文不予确认，也不阻止同链路后续报文。
 - 日志被占用时跳过本次写入，查询返回忙。升级前检查临时空间，空间不足则拒绝升级，不靠批量删除遥测腾出空间。服务重载后重新跟踪正在校验的升级。
@@ -384,8 +386,8 @@ be enabled at the same time. The daemon maps `http://` to `ws://`, maps `https:/
 Do not append that path to the configured URL. HTTP/WS sends credentials and telemetry
 without transport encryption.
 
-The default IMEI and model are empty: the init service reads IMEI from the modem and
-model from `/tmp/sysinfo/model` before starting the platform client. To override either
+The default IMEI and model are empty. The modem monitor reads the IMEI and the
+configuration worker reads `/tmp/sysinfo/model` after service startup. To override either
 value explicitly, use UCI and restart the service:
 
 ```sh

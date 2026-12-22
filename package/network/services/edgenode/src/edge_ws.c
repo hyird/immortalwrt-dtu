@@ -116,17 +116,13 @@ void edge_ws_wake(edge_session *session, uint64_t now_ms) {
 static void clear_connection(edge_session *session) {
     edge_ws_clear_report_snapshots(session);
     ev_timer_stop(edge_ws_loop(session), &session->liveness_timer);
-    ev_timer_stop(edge_ws_loop(session), &session->heartbeat.timer);
+    edge_ws_heartbeat_disconnect(session);
     edge_ws_network_disarm(session);
     edge_ws_reset_terminal_flow(session);
     session->websocket_open = false;
     session->identity.enrolled = false;
     session->identity.epoch = 0U;
-    session->heartbeat.last_report_ms = 0U;
-    session->heartbeat.initial_pending = false;
-    session->heartbeat.awaiting_traffic = false;
     session->network_probe.nonce = 0U;
-    session->heartbeat.hello_sent_monotonic_ms = 0U;
 }
 
 static void schedule_reconnect(edge_session *session) {
@@ -143,6 +139,7 @@ static void schedule_reconnect(edge_session *session) {
 static void websocket_open(void *user) {
     edge_session *session = user;
     edge_app_register_traffic(session);
+    ++session->connection_generation;
     session->websocket_open = true;
     edge_app_status_changed(session->app);
     session->heartbeat.hello_sent_monotonic_ms = 0U;
@@ -179,9 +176,7 @@ static void websocket_close(void *user, int code, const char *reason) {
     schedule_reconnect(session);
 }
 
-static void start_connection(edge_session *session) {
-    edge_retry_attempt_started(&session->retry, edge_monotonic_ms());
-    edge_app_status_changed(session->app);
+static void start_transport(edge_session *session) {
     if (!edge_url_make_platform_transport(session->platform.config->url,
                                           session->transport_url,
                                           sizeof(session->transport_url))) {
@@ -206,6 +201,12 @@ static void start_connection(edge_session *session) {
     }
     edge_ws_transport_set_writable_callback(&session->transport, edge_ws_report_transport_writable);
     arm_reconnect_timer(session);
+}
+
+static void start_connection(edge_session *session) {
+    edge_retry_attempt_started(&session->retry, edge_monotonic_ms());
+    edge_app_status_changed(session->app);
+    edge_ws_prepare_hello(session, start_transport);
 }
 
 static void reconnect_timer(struct ev_loop *loop, struct ev_timer *timer, int events) {

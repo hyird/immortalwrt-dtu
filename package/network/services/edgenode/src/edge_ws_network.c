@@ -35,16 +35,49 @@ static bool edge_ws_send_network_result(edge_session *session,
     return edge_ws_send_envelope(session, output);
 }
 
-static bool edge_ws_broadcast_network_result(edge_app *app,
-                                             const uint8_t request_id[16], bool success,
-                                             bool rolled_back, const char *message) {
-    bool queued = false;
-    for (size_t index = 0U; index < edge_app_settings(app)->platform_count; ++index) {
-        edge_session *session = &edge_app_sessions(app)[index];
-        if (session->websocket_open && session->identity.enrolled)
-            queued |= edge_ws_send_network_result(session, request_id, success, rolled_back, message);
+static const char saved_message[] = "network configuration saved locally and is being applied";
+static const char confirmed_message[] = "network configuration confirmed";
+
+static bool connected(const edge_session *session) {
+    return session->websocket_open && session->identity.enrolled;
+}
+
+static bool awaiting_result(const edge_ws_network_delivery *delivery, const uint8_t id[16]) {
+    if (!delivery->count)
+        return false;
+    const unsigned last = (delivery->head + delivery->count - 1U) % EDGE_WS_NETWORK_RESULTS;
+    return !memcmp(delivery->results[last].request_id, id, 16U);
+}
+
+static bool flush_results(edge_session *session) {
+    edge_ws_network_delivery *delivery = &session->network_delivery;
+    while (delivery->count) {
+        const edge_ws_network_result *result = &delivery->results[delivery->head];
+        if (!edge_ws_send_network_result(session, result->request_id, true, false,
+                result->confirmed ? confirmed_message : saved_message))
+            return false;
+        delivery->head = (delivery->head + 1U) % EDGE_WS_NETWORK_RESULTS;
+        --delivery->count;
     }
-    return queued;
+    return true;
+}
+
+static void broadcast_success(edge_app *app, const uint8_t id[16], bool confirmed) {
+    for (size_t i = 0; i < edge_app_settings(app)->platform_count; ++i) {
+        edge_session *session = &edge_app_sessions(app)[i];
+        edge_ws_network_delivery *delivery = &session->network_delivery;
+        /* A disconnect cannot strand a queued "applying" without its outcome. */
+        if (!connected(session) && !(confirmed && awaiting_result(delivery, id)))
+            continue;
+        if (!delivery->count && edge_ws_send_network_result(session, id, true, false,
+                confirmed ? confirmed_message : saved_message))
+            continue;
+        /* Admission reserves space for both reports before starting a job. */
+        const unsigned tail = (delivery->head + delivery->count) % EDGE_WS_NETWORK_RESULTS;
+        memcpy(delivery->results[tail].request_id, id, 16U);
+        delivery->results[tail].confirmed = confirmed;
+        ++delivery->count;
+    }
 }
 
 void edge_ws_network_disarm(edge_session *session) {
@@ -62,8 +95,7 @@ static void network_checked(void *context, const uint8_t *request_id, bool confi
     edge_session *session = context;
     if (request_id && confirmed) {
         edge_ws_network_disarm(session);
-        edge_ws_broadcast_network_result(session->app, request_id, true, false,
-                                         "network configuration confirmed");
+        broadcast_success(session->app, request_id, true);
         edge_ws_network_inventory_changed(session->app);
         return;
     }
@@ -102,14 +134,44 @@ bool edge_ws_report_network_rollback(edge_app *app, const uint8_t *expected_id) 
     bool restored;
     if (!edge_network_read_rollback(&marker, &restored))
         return false;
-    if (edge_ws_broadcast_network_result(app, marker.request_id, false, restored,
-            restored ? "network configuration rolled back"
-                     : "network rollback failed; backup retained for recovery")) {
-        (void)edge_network_ack_rollback(&marker, restored);
-        edge_ws_network_inventory_changed(app);
+    /* The watchdog serializes rollback markers. Remember acceptance until
+     * the same marker can be removed, even across disconnects and ACK errors. */
+    bool known = false, pending = false, sent = false;
+    const size_t count = edge_app_settings(app)->platform_count;
+    for (size_t i = 0; i < count; ++i) {
+        edge_session *session = &edge_app_sessions(app)[i];
+        edge_ws_network_delivery *delivery = &session->network_delivery;
+        known |= delivery->rollback_pending || delivery->rollback_sent;
+        if (!delivery->rollback_sent) {
+            const bool online = connected(session);
+            delivery->rollback_pending |= online || awaiting_result(delivery, marker.request_id);
+            if (online && flush_results(session) &&
+                edge_ws_send_network_result(session, marker.request_id, false, restored,
+                    restored ? "network configuration rolled back"
+                             : "network rollback failed; backup retained for recovery")) {
+                delivery->rollback_sent = true;
+                delivery->rollback_pending = false;
+            }
+        }
+        pending |= delivery->rollback_pending;
+        sent |= delivery->rollback_sent;
     }
+    if (!known && (pending || sent))
+        edge_ws_network_inventory_changed(app);
+    if (sent && !pending && edge_network_ack_rollback(&marker, restored))
+        for (size_t i = 0; i < count; ++i)
+            edge_app_sessions(app)[i].network_delivery.rollback_sent = false;
     /* A matching rollback supersedes the worker reply even while offline. */
     return expected_id && !memcmp(expected_id, marker.request_id, sizeof(marker.request_id));
+}
+
+void edge_ws_network_writable(edge_session *session) {
+    if (!connected(session))
+        return;
+    if (session->network_delivery.rollback_pending)
+        (void)edge_ws_report_network_rollback(session->app, NULL);
+    else
+        (void)flush_results(session);
 }
 
 static void network_timer(struct ev_loop *loop, struct ev_timer *timer, int events) {
@@ -126,6 +188,14 @@ void edge_ws_network_probe_init(edge_session *session) {
     session->network_probe.timer.data = session;
 }
 
+static void resume_pending_reports(edge_app *app) {
+    for (size_t i = 0; i < edge_app_settings(app)->platform_count; ++i) {
+        edge_session *session = &edge_app_sessions(app)[i];
+        if (session->reporting.state != EDGE_CAPABILITY_IDLE)
+            edge_ws_queue_capability_report(session, false);
+    }
+}
+
 static void transaction_changed(void *context) {
     edge_app *app = context;
     const bool pending = edge_network_pending();
@@ -137,8 +207,12 @@ static void transaction_changed(void *context) {
                  !ev_is_active(&session->network_probe.timer))
             edge_timer_once(edge_app_loop(app), &session->network_probe.timer, 0.);
     }
-    if (!pending)
+    if (!pending) {
         (void)edge_ws_report_network_rollback(app, NULL);
+        /* A confirmed change can still have been pending at the first
+         * inventory timer. Closing the transaction releases that request. */
+        resume_pending_reports(app);
+    }
 }
 
 void edge_ws_network_start(edge_app *app) {
@@ -157,28 +231,25 @@ static void finish_network_job(edge_ws_network_job *job, const edge_network_job_
     edge_app_set_network_job(app, NULL);
     if (edge_app_vpn_worker(app))
         edge_ws_vpn_start(app);
-    const bool connected = session->websocket_open && session->identity.enrolled;
     const bool rolled_back = edge_ws_report_network_rollback(app, job->request_id);
     const bool success = reply->activated && !rolled_back;
-    const char *message = success ? "network configuration saved locally and is being applied" :
+    const char *message = success ? saved_message :
                           reply->message[0] ? reply->message : "network configuration failed";
     if (success || rolled_back)
         edge_app_refresh_gateway(app);
     if (success) {
-        edge_ws_broadcast_network_result(app, job->request_id, true, false, message);
+        broadcast_success(app, job->request_id, false);
         /* A reconnect during preparation changes the epoch, not the owner. */
-        if (connected)
+        if (connected(session))
             edge_ws_arm_network_probe(session);
-    } else if (!rolled_back && connected) {
+    } else if (!rolled_back && connected(session)) {
         edge_ws_send_network_result(session, job->request_id, false, false, message);
     }
     edge_ws_log_uuid_task(session, "network-config", job->request_id,
                           success ? EDGE_TASK_ACCEPTED : EDGE_TASK_REJECTED, message);
     /* A failed preparation can leave no future pending-file event. */
     if (!success)
-        for (size_t i = 0; i < edge_app_settings(app)->platform_count; ++i)
-            if (edge_app_sessions(app)[i].reporting.state != EDGE_CAPABILITY_IDLE)
-                edge_ws_queue_capability_report(&edge_app_sessions(app)[i], false);
+        resume_pending_reports(app);
     free(job);
 }
 
@@ -208,6 +279,12 @@ void edge_ws_handle_network_config(edge_session *session,
 
     /* Consume a previous outcome before reserving the next transaction. */
     (void)edge_ws_report_network_rollback(app, NULL);
+    for (size_t i = 0; i < edge_app_settings(app)->platform_count; ++i) {
+        if (edge_app_sessions(app)[i].network_delivery.count > EDGE_WS_NETWORK_RESULTS - 2U) {
+            edge_copy_text(message, sizeof(message), "previous network configuration reports are pending");
+            goto rejected;
+        }
+    }
     edge_ws_network_job *job = malloc(sizeof(*job));
     if (job)
         ev_io_init(&job->io, network_job_io_cb, -1, EV_READ);
@@ -232,6 +309,9 @@ void edge_ws_handle_network_config(edge_session *session,
     job->io.data = job;
     ev_io_start(edge_app_loop(app), &job->io);
     edge_app_set_network_job(app, job);
+    /* A short transaction may both start and finish during a single
+     * collection. Keep the requests but never reuse that fork snapshot. */
+    edge_ws_reports_stop(app);
     return;
 
 rejected:

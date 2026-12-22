@@ -2575,6 +2575,52 @@ static bool external_io_telemetry(void *context, const uint8_t platform_id[16], 
     return allow_external_io_commit;
 }
 
+static void expiry_sample(void *context, const uint8_t platform[16],
+                          const edge_acquisition_sample *sample) {
+    (void)platform;
+    unsigned *samples = context;
+    assert(!strcmp(sample->element_id, "00000000-0000-4000-8000-000000000001"));
+    assert(sample->valid == (*samples == 0));
+    ++*samples;
+}
+
+static void verify_disconnected_point(const edge_acquisition_source *source) {
+    unsigned samples = 0;
+    edge_acquisition *acquisition = edge_acquisition_create(&(edge_acquisition_options){
+        .callbacks = {.telemetry = telemetry, .command = command, .sample = expiry_sample},
+        .context = &samples,
+    });
+    char error[128];
+    const uint64_t now = monotonic_ms();
+    assert(acquisition && edge_acquisition_apply_multi(acquisition, source, 1, now, error, sizeof(error)));
+    struct edge_acq_local_job jobs = {0};
+    acquisition->local_job = &jobs;
+    edge_local_driver.tick_shared(acquisition, now);
+    struct pollfd input;
+    edge_acq_local_interest(acquisition, &input, now);
+    assert(poll(&input, 1, 2000) == 1);
+    edge_acq_local_ready(acquisition, now);
+    assert(samples == 1);
+    /* Leave the record unacknowledged. Its retry and the point's expiry
+     * both fall before the subscription may reconnect. */
+    edge_local_driver.tick_shared(acquisition, now);
+    const pid_t pid = jobs.watch.pid;
+    assert(pid > 0 && kill(pid, SIGKILL) == 0);
+    assert(waitpid(pid, NULL, 0) == pid);
+    edge_acq_local_ready(acquisition, now + 1);
+    edge_acq_local_exited(acquisition);
+    assert(!acquisition->io_connected && acquisition->io_reconnect_ms > now + 1000);
+    assert(edge_acq_local_deadline(acquisition) == now + 1000);
+    edge_local_driver.tick_shared(acquisition, now + 999);
+    assert(samples == 1);
+    edge_local_driver.tick_shared(acquisition, now + 1000);
+    assert(samples == 2 && edge_acq_local_deadline(acquisition) > now + 1000);
+    edge_local_driver.tick_shared(acquisition, now + 2000);
+    assert(samples == 2 && !jobs.watch.pid);
+    acquisition->local_job = NULL;
+    destroy_fixture(acquisition);
+}
+
 static void verify_external_io_independent_of_protocol(bool standalone) {
     external_io_reports = 0;
     allow_external_io_commit = false;
@@ -2604,7 +2650,10 @@ static void verify_external_io_independent_of_protocol(bool standalone) {
     });
     assert(acquisition);
     char error[256] = {0};
-    if (standalone) source.external_io = false;
+    if (standalone) {
+        verify_disconnected_point(&source);
+        source.external_io = false;
+    }
     assert(edge_acquisition_apply_multi(acquisition, &source, 1U, monotonic_ms(), error, sizeof(error)));
     assert(edge_acquisition_start(acquisition, error, sizeof(error)));
     if (standalone) {
@@ -2792,21 +2841,33 @@ static void verify_io_subscription_deadlines(bool legacy) {
     const uint64_t now = monotonic_ms();
     edge_acq_local_ready(acquisition, now);
     assert(acquisition->io_connected && acquisition->io_capability.channels[1].controllable);
-    const uint64_t next = edge_acq_local_deadline(acquisition);
+    /* Neither generation needs an idle sample timer. Only a legacy service
+     * needs a status request when a platform asks for fresh counters. */
+    assert(edge_acq_local_deadline(acquisition) == UINT64_MAX);
+    int pair[2];
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0, pair) == 0);
+    acquisition->worker_fd = pair[0];
+    edge_acquisition_refresh_external_io(acquisition);
+    acquisition->worker_fd = pair[1];
+    bool stop = false;
+    assert(edge_acq_ipc_control(acquisition, &stop) && !stop);
+    acquisition->worker_fd = -1;
+    close(pair[0]);
+    close(pair[1]);
     if (legacy) {
-        assert(next > now && next < jobs.watch.deadline_ms);
-        edge_local_driver.tick_shared(acquisition, next);
+        assert(edge_acq_local_deadline(acquisition) <= now);
+        edge_local_driver.tick_shared(acquisition, now);
         assert(jobs.sampling);
         assert(poll(&input, 1, 2000) == 1);
-        edge_acq_local_ready(acquisition, next);
-        assert(!jobs.sampling && edge_acq_local_deadline(acquisition) > next);
+        edge_acq_local_ready(acquisition, now);
+        assert(!jobs.sampling && edge_acq_local_deadline(acquisition) == UINT64_MAX);
         acquisition->io_enabled = false;
     } else {
         /* A quiet node has only a subscription lease, never a sample timer. */
-        assert(next == UINT64_MAX);
+        assert(edge_acq_local_deadline(acquisition) == UINT64_MAX);
     }
     const int pidfd = edge_process_pidfd_open(jobs.watch.pid);
-    const uint64_t loss = legacy ? next : jobs.watch.deadline_ms;
+    const uint64_t loss = legacy ? now : jobs.watch.deadline_ms;
     assert(edge_acq_local_interest(acquisition, &input, loss) == UINT64_MAX && input.fd == -1);
     assert(edge_acq_local_deadline(acquisition) == UINT64_MAX);
     assert(pidfd >= 0 && edge_process_wait_readable(pidfd, monotonic_ms() + 2000U) == 1);
@@ -2842,13 +2903,20 @@ static void verify_node_io_without_device(void) {
     edge_test_io_change = true;
     const uint8_t platform[16]={0x61}, command_id[16]={0x62};
     edge_runtime_config config={0};
-    edge_acquisition_source source={.platform_id=platform,.config=&config,.raw_telemetry=true,.external_io=true};
+    edge_acquisition_source source={.platform_id=platform,.config=&config,.raw_telemetry=true};
     edge_acquisition *acquisition=edge_acquisition_create(&(edge_acquisition_options){
         .callbacks = {.telemetry = telemetry, .command = node_io_result},
     });
     char error[256]={0};
     assert(acquisition && edge_acquisition_apply_multi(acquisition,&source,1U,monotonic_ms(),error,sizeof(error)));
     assert(edge_acquisition_start(acquisition,error,sizeof(error)));
+    assert(!edge_acquisition_child(acquisition));
+    assert(edge_acquisition_set_external_io(acquisition, platform, true));
+    const uint64_t start = edge_acquisition_deadline(acquisition);
+    assert(start && start <= monotonic_ms());
+    edge_acquisition_tick(acquisition, start);
+    assert(edge_acquisition_child(acquisition) > 0);
+    source.external_io = true;
     const uint64_t deadline=monotonic_ms()+5000U;
     while (!edge_acquisition_io_capability(acquisition)->channels[1].value && monotonic_ms()<deadline) {
         struct pollfd event={.fd=edge_acquisition_event_fd(acquisition),.events=POLLIN};

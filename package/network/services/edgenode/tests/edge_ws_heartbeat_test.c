@@ -10,6 +10,60 @@
 #include "edge_ws_reports.h"
 #include "edge_ws_handlers.h"
 #include "edge_ws_system.h"
+#include "edge_network.h"
+
+static pid_t loop_pid;
+static bool installed, stall_probe, io_enabled;
+static unsigned flush_acks;
+int __real_access(const char *path, int mode);
+int __wrap_access(const char *path, int mode) {
+    if (strcmp(path, "/etc/init.d/dtu-io"))
+        return __real_access(path, mode);
+    assert(getpid() != loop_pid && mode == X_OK);
+    if (stall_probe)
+        raise(SIGSTOP);
+    return installed ? 0 : -1;
+}
+
+bool edge_network_pending(void) { return false; }
+void edge_ws_arm_network_probe(edge_session *session) { (void)session; assert(false); }
+void edge_ws_network_writable(edge_session *session) { (void)session; }
+void edge_ws_firmware_resume(edge_session *session) { assert(session->identity.enrolled); }
+void edge_ws_firmware_traffic_ack(edge_session *session) {
+    assert(session->firmware.traffic_reports_left);
+    --session->firmware.traffic_reports_left;
+    ++flush_acks;
+}
+
+bool edge_acquisition_set_raw_telemetry(edge_acquisition *acquisition,
+                                        const uint8_t id[16], bool enabled) {
+    (void)acquisition;
+    assert(id[0] == 1U);
+    return enabled;
+}
+bool edge_acquisition_set_external_io(edge_acquisition *acquisition,
+                                      const uint8_t id[16], bool enabled) {
+    (void)acquisition;
+    assert(id[0] == 1U);
+    io_enabled = enabled;
+    return true;
+}
+void edge_acquisition_refresh_external_io(edge_acquisition *acquisition) {
+    (void)acquisition;
+    assert(io_enabled);
+}
+void edge_app_sync_acquisition_io(edge_app *app) {
+    assert(io_enabled && app->sessions[0].identity.external_io);
+}
+const edge_external_io_snapshot *edge_acquisition_io_capability(const edge_acquisition *acquisition) {
+    (void)acquisition;
+    return NULL;
+}
+void edge_acquisition_status_for_platform(edge_acquisition *acquisition, const uint8_t id[16],
+                                           iot_edge_v1_DeviceStatusReport *report) {
+    (void)acquisition; (void)id; (void)report;
+    assert(false);
+}
 
 static int query_fd;
 ssize_t __real_sendto(int, const void *, size_t, int, const struct sockaddr *, socklen_t);
@@ -146,6 +200,8 @@ static void check_report(edge_session *session, uint64_t epoch,
     assert(report->has_vpn_traffic && report->vpn_traffic.download_bytes == vpn_download);
     assert(report->tcp_traffic.sample_id == 1U && report->vpn_traffic.sample_id == vpn_id);
     assert(report->active_config_version == 42U && session->heartbeat.last_report_ms != 0U);
+    if (session->app->config.modem_status_path[0])
+        assert(report->modem_available && report->signal_csq == 17U);
     edge_protocol_release(&incoming);
     free(packet);
     bridge->queue = (edge_ws_queue){0};
@@ -154,6 +210,160 @@ static void check_report(edge_session *session, uint64_t epoch,
 static void check_initial_report(edge_session *session, uint64_t epoch) {
     check_report(session, epoch, 1U, 19U);
     assert(ev_timer_remaining(session->app->loop, &session->heartbeat.timer) == 900.0);
+}
+
+static void open_transport(edge_session *session) {
+    assert(!session->websocket_open);
+    session->websocket_open = true;
+    assert(edge_ws_send_hello(session));
+}
+
+static void verify_reconnect(edge_session *session, edge_ws_bridge *bridge) {
+    loop_pid = getpid();
+    session->websocket_open = false;
+    edge_ws_prepare_hello(session, open_transport);
+    edge_ws_heartbeat_disconnect(session);
+    assert(!session->websocket_open && !bridge->queue.head);
+
+    char *path = session->app->config.modem_status_path;
+    strcpy(path, "/tmp/edgenode-heartbeat-XXXXXX");
+    const int fd = mkstemp(path);
+    static const char status[] = "available=1\ncsq=17\n";
+    assert(fd >= 0 && write(fd, status, sizeof(status) - 1U) == (ssize_t)(sizeof(status) - 1U));
+    close(fd);
+
+    /* No config reload: install, uninstall, then an inaccessible service.
+     * An installation change during approval cannot alter the actual offer. */
+    for (unsigned i = 0; i < 3; ++i) {
+        installed = i != 1;
+        stall_probe = i == 2;
+        const bool expected = installed && !stall_probe;
+        edge_command_clock_reset(&session->heartbeat.clock);
+        edge_ws_prepare_hello(session, open_transport);
+        edge_task *task = &session->heartbeat.status;
+        assert(edge_task_active(task) && !session->websocket_open && !bridge->queue.head);
+        if (stall_probe)
+            ev_invoke(bridge->loop, &task->deadline, EV_TIMER);
+        while (edge_task_active(task))
+            ev_run(bridge->loop, EVRUN_ONCE);
+        edge_ws_packet *packet = bridge->queue.head;
+        assert(packet && !packet->next && session->websocket_open);
+        iot_edge_v1_Envelope incoming = iot_edge_v1_Envelope_init_zero;
+        assert(edge_protocol_decode(packet->bytes, packet->size, &incoming, NULL));
+        assert(incoming.which_payload == iot_edge_v1_Envelope_hello_tag);
+        assert(incoming.payload.hello.supports_external_io == expected);
+        assert(incoming.payload.hello.supports_external_io_milliamps == expected);
+        assert(incoming.payload.hello.supports_node_io == expected);
+        assert(incoming.payload.hello.modem_available == !stall_probe);
+        edge_protocol_release(&incoming);
+        free(packet);
+        bridge->queue = (edge_ws_queue){0};
+
+        installed = !expected;
+        iot_edge_v1_HelloAck ack = iot_edge_v1_HelloAck_init_zero;
+        ack.negotiated_protocol_version = EDGENODE_PROTOCOL_VERSION;
+        ack.assigned_node_id.size = 16;
+        ack.assigned_node_id.bytes[0] = 2;
+        ack.session_epoch = i + 1U;
+        ack.heartbeat_interval_sec = 900U;
+        ack.raw_telemetry = ack.external_io = ack.node_io = true;
+        edge_ws_handle_hello_ack(session, &ack);
+        assert(session->identity.external_io == expected && session->identity.node_io == expected);
+        assert(io_enabled == expected);
+        edge_ws_clear_report_snapshots(session);
+        edge_ws_report_transport_writable(session);
+        assert(!bridge->queue.head && edge_task_active(task));
+        while (edge_task_active(task))
+            ev_run(bridge->loop, EVRUN_ONCE);
+        check_initial_report(session, ack.session_epoch);
+        edge_ws_heartbeat_disconnect(session);
+        session->websocket_open = session->identity.enrolled = false;
+        session->identity.epoch = 0;
+    }
+    assert(unlink(path) == 0);
+    path[0] = '\0';
+    edge_command_clock_reset(&session->heartbeat.clock);
+    session->websocket_open = true;
+}
+
+static void verify_flush(edge_session *session, edge_ws_bridge *bridge) {
+    /* After ACK of the old sample the flush must include every intervening
+     * refresh. Exhaust credit after sampling starts, before its completion. */
+    edge_vpn_ack(&session->vpn, 1U);
+    edge_command_clock_reset(&session->heartbeat.clock);
+    session->firmware.traffic_reports_left = 1;
+    assert(edge_ws_send_status_report(session));
+    assert(!bridge->queue.head && !session->heartbeat.clock.pending && sampling == session);
+    iot_edge_v1_HeartbeatAck ack = iot_edge_v1_HeartbeatAck_init_zero;
+    edge_ws_handle_heartbeat_ack(session, &ack);
+    bridge->queue.bytes = EDGE_WS_QUEUE_LIMIT;
+    finish_vpn_sample(session);
+    assert(!bridge->queue.head && !session->heartbeat.clock.pending);
+    edge_ws_handle_heartbeat_ack(session, &ack);
+    assert(!flush_acks);
+    bridge->queue.bytes = 0U;
+    edge_ws_report_transport_writable(session);
+    edge_ws_report_transport_writable(session);
+    assert(!sampling && refreshes == 3U);
+    check_report(session, 8U, 2U, 33U);
+
+    /* A delayed response, a partial receipt, and a duplicate must never
+     * advance the verifier. Only the enqueued report has this nonce. */
+    const uint64_t nonce = session->heartbeat.clock.pending_nonce;
+    ack.has_nonce = true;
+    ack.nonce = nonce - 1U;
+    ack.traffic_sample_id = 1U;
+    ack.vpn_traffic_sample_id = 2U;
+    edge_ws_handle_heartbeat_ack(session, &ack);
+    ack.nonce = nonce;
+    ack.vpn_traffic_sample_id = 0U;
+    edge_ws_handle_heartbeat_ack(session, &ack);
+    assert(!flush_acks && session->firmware.traffic_reports_left == 1U);
+    ack.vpn_traffic_sample_id = 2U;
+    edge_ws_handle_heartbeat_ack(session, &ack);
+    edge_ws_handle_heartbeat_ack(session, &ack);
+    assert(flush_acks == 1U && !session->firmware.traffic_reports_left);
+
+    /* A failed immediate enqueue also waits for writable. With no remaining
+     * counters an unsolicited ACK cannot act as the empty report's receipt. */
+    session->vpn.enabled = false;
+    session->firmware.traffic_reports_left = 1;
+    bridge->queue.bytes = EDGE_WS_QUEUE_LIMIT;
+    assert(!edge_ws_send_status_report(session));
+    bridge->queue.bytes = 0U;
+    edge_ws_report_transport_writable(session);
+    edge_ws_packet *packet = bridge->queue.head;
+    assert(packet && !packet->next);
+    iot_edge_v1_Envelope incoming = iot_edge_v1_Envelope_init_zero;
+    assert(edge_protocol_decode(packet->bytes, packet->size, &incoming, NULL));
+    assert(incoming.which_payload == iot_edge_v1_Envelope_heartbeat_tag);
+    assert(!incoming.payload.heartbeat.has_tcp_traffic && !incoming.payload.heartbeat.has_vpn_traffic);
+    ack = (iot_edge_v1_HeartbeatAck)iot_edge_v1_HeartbeatAck_init_zero;
+    edge_ws_handle_heartbeat_ack(session, &ack);
+    assert(flush_acks == 1U);
+    ack.has_nonce = true;
+    ack.nonce = incoming.payload.heartbeat.nonce;
+    edge_ws_handle_heartbeat_ack(session, &ack);
+    assert(flush_acks == 2U);
+    edge_protocol_release(&incoming);
+    free(packet);
+    bridge->queue = (edge_ws_queue){0};
+
+    /* Legacy ACKs without a nonce still identify a nonempty sample. */
+    session->app->traffic.windows[0].upload += 1U;
+    session->firmware.traffic_reports_left = 1;
+    assert(edge_ws_send_status_report(session));
+    packet = bridge->queue.head;
+    assert(packet && !packet->next);
+    assert(edge_protocol_decode(packet->bytes, packet->size, &incoming, NULL));
+    ack = (iot_edge_v1_HeartbeatAck)iot_edge_v1_HeartbeatAck_init_zero;
+    ack.traffic_sample_id = incoming.payload.heartbeat.tcp_traffic.sample_id;
+    assert(ack.traffic_sample_id == 2U);
+    edge_ws_handle_heartbeat_ack(session, &ack);
+    assert(flush_acks == 3U);
+    edge_protocol_release(&incoming);
+    free(packet);
+    bridge->queue = (edge_ws_queue){0};
 }
 
 int main(void) {
@@ -176,6 +386,7 @@ int main(void) {
                              .limit = EDGE_WS_IPC_MESSAGE_LIMIT};
     session->transport.worker = &bridge;
     edge_ws_heartbeat_init(session);
+    verify_reconnect(session, &bridge);
     edge_ws_start_status_reports(session, 300U, false);
     assert(!bridge.queue.head && ev_timer_remaining(app->loop, &session->heartbeat.timer) == 300.0);
 
@@ -247,15 +458,7 @@ int main(void) {
         ev_timer_stop(app->loop, &session->heartbeat.timer);
     }
     edge_traffic_close(&app->traffic);
-    /* After the old sample is ACKed, a preflash report includes every
-     * refresh since that sample, even with no conntrack query available. */
-    edge_vpn_ack(&session->vpn, 1U);
-    edge_command_clock_reset(&session->heartbeat.clock);
-    session->firmware.traffic_reports_left = 1;
-    assert(edge_ws_send_status_report(session));
-    assert(!bridge.queue.head && !session->heartbeat.clock.pending && sampling == session);
-    finish_vpn_sample(session);
-    check_report(session, 8U, 2U, 33U);
+    verify_flush(session, &bridge);
     verify_modem_backpressure(session, &bridge);
     ev_loop_destroy(app->loop);
     free(app);

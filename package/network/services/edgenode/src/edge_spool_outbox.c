@@ -24,29 +24,23 @@ bool edge_spool_parse_id(const char *name, uint8_t id[16]) {
     return edge_hex_to_bytes(name, id, 16U);
 }
 
-static bool load_outbox(edge_spool *spool, const char *directory) {
-    DIR *input = opendir(directory);
-    if (input == NULL)
-        return errno == ENOENT;
-    for (;;) {
+static edge_restore_result load_batch(edge_spool *spool, const char *directory) {
+    size_t bytes = 0;
+    for (unsigned n = 0; n < 16U && bytes < 64U * 1024U; ++n) {
         errno = 0;
-        struct dirent *entry = readdir(input);
-        if (entry == NULL) {
-            const bool complete = errno == 0;
-            closedir(input);
-            return complete;
-        }
+        struct dirent *entry = readdir(spool->restore);
+        if (!entry)
+            return errno ? EDGE_RESTORE_ERROR : EDGE_RESTORE_DONE;
         uint8_t message_id[16];
         if (!edge_spool_parse_id(entry->d_name, message_id))
             continue;
         char path[232];
         size_t size = 0U;
-        if (!spool_path(path, sizeof(path), directory, entry->d_name)) {
-            closedir(input);
-            return false;
-        }
+        if (!spool_path(path, sizeof(path), directory, entry->d_name))
+            return EDGE_RESTORE_ERROR;
         bool invalid;
         uint8_t *data = spool_read_file(path, EDGENODE_MAX_WS_MESSAGE, &size, &invalid);
+        bytes += size;
         iot_edge_v1_Envelope envelope;
         const edge_outbox_decode_result result = data
             ? edge_protocol_decode_outbox(data, size, &envelope, NULL)
@@ -83,9 +77,8 @@ static bool load_outbox(edge_spool *spool, const char *directory) {
             edge_protocol_release(&envelope);
         if (preserve) {
             free(data);
-            closedir(input);
             edge_syslog(LOG_ERR, "cannot restore outbox message: %s", path);
-            return false;
+            return EDGE_RESTORE_ERROR;
         }
         if (!entry_ok) {
             unlink(path);
@@ -95,19 +88,25 @@ static bool load_outbox(edge_spool *spool, const char *directory) {
         }
         free(data);
     }
+    return EDGE_RESTORE_MORE;
 }
 
-bool edge_spool_restore_outbox(edge_spool *spool, size_t maximum_bytes) {
+edge_restore_result edge_spool_restore_step(edge_spool *spool) {
     char directory[192];
-    if (!spool_path(directory, sizeof(directory), spool->directory, "outbox") ||
-        !spool_mkdir(directory))
-        return false;
-    /* Admit an existing backlog even when the configured limit was reduced.
-     * New writes respect that limit until the backlog drains. */
-    edge_memory_outbox_init(&spool->outbox, 8U * 1024U * 1024U);
-    const bool restored = load_outbox(spool, directory);
-    spool->outbox.maximum_bytes = maximum_bytes;
-    return restored;
+    if (!spool_path(directory, sizeof(directory), spool->directory, "outbox"))
+        return EDGE_RESTORE_ERROR;
+    if (!spool->restore && !(spool->restore = opendir(directory)))
+        return EDGE_RESTORE_ERROR;
+    /* Existing messages survive a reduced admission limit. */
+    const size_t maximum = spool->outbox.maximum_bytes;
+    spool->outbox.maximum_bytes = 8U * 1024U * 1024U;
+    const edge_restore_result result = load_batch(spool, directory);
+    spool->outbox.maximum_bytes = maximum;
+    if (result != EDGE_RESTORE_MORE) {
+        closedir(spool->restore);
+        spool->restore = NULL;
+    }
+    return result;
 }
 
 bool edge_spool_outbox_put(edge_spool *spool, const uint8_t message_id[16],
@@ -296,6 +295,5 @@ bool edge_spool_outbox_ack(edge_spool *spool, const uint8_t message_id[16]) {
         return false;
     if (unlink(path) != 0 && errno != ENOENT)
         return false;
-    spool_sync_directory(outbox);
     return edge_memory_outbox_ack(&spool->outbox, message_id);
 }

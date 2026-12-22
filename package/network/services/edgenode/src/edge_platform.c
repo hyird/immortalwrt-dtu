@@ -5,9 +5,9 @@
 bool edge_platform_open(edge_platform *platform, const edge_platform_config *config,
                         const edge_checkpoint *checkpoint) {
     platform->config = config;
-    if (!edge_spool_init(&platform->spool, config->id, config->outbox_max_bytes))
+    if (!edge_spool_open(&platform->spool, config->id, config->outbox_max_bytes) ||
+        !edge_spool_restore_checkpoint(&platform->spool, checkpoint))
         return false;
-    edge_spool_restore_checkpoint(&platform->spool, checkpoint);
     const edge_memory_config_set *active = &platform->spool.active_config;
     char error[256];
     if (!active->revision || edge_runtime_config_load(&platform->runtime_config, active,

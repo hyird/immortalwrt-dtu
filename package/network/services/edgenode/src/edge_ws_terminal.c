@@ -5,6 +5,7 @@
 #include <string.h>
 
 #define EDGE_TERMINAL_OPEN_TIMEOUT_SEC 5.0
+#define EDGE_TERMINAL_EXIT_TIMEOUT_MS 1000U
 #define EDGE_TERMINAL_ACK_TIMEOUT_MS 15000U
 
 /* Closed PTYs outlive their sessions across reload. The deadline watcher
@@ -36,6 +37,7 @@ void edge_ws_reset_terminal_flow(edge_session *session) {
         edge_terminal_close(term->id);
     reap_closed(edge_ws_loop(session));
     term->input_deadline_ms = 0;
+    term->exit_deadline_ms = 0;
     term->opening = false;
     term->open = false;
     memset(term->output, 0, sizeof(term->output));
@@ -105,14 +107,15 @@ static bool send_terminal_output(edge_session *session) {
 
 /* Event-driven PTY I/O: subscribe only to readable output when no frame is
  * awaiting ACK, and writable PTY input only while input bytes are buffered.
- * Transport credit wakes pending sends. Only ACK deadlines use a timer. */
+ * Transport credit wakes pending sends. Hangup waits for SIGCHLD, not
+ * repeated readability on the hung-up master. */
 static void terminal_sync_watchers(edge_session *session) {
     edge_ws_terminal_state *term = &session->terminal;
     const int fd = edge_terminal_fd(term->id);
     int events = term->output_size ? 0 : EV_READ;
     if (edge_terminal_has_pending_input(term->id))
         events |= EV_WRITE;
-    if (fd < 0 || events == 0) {
+    if (fd < 0 || events == 0 || term->exit_deadline_ms) {
         ev_io_stop(edge_ws_loop(session), &term->io);
     } else if (!ev_is_active(&term->io) ||
                term->io.fd != fd ||
@@ -128,7 +131,7 @@ static void terminal_sync_watchers(edge_session *session) {
         ev_feed_event(edge_ws_loop(session), &term->io, EV_READ);
 
     ev_timer_stop(edge_ws_loop(session), &term->timer);
-    uint64_t deadline = term->output_size ? term->output_deadline_ms : 0;
+    uint64_t deadline = term->output_size ? term->output_deadline_ms : term->exit_deadline_ms;
     if (term->input_ack_sequence && (!deadline || term->input_deadline_ms < deadline))
         deadline = term->input_deadline_ms;
     if (deadline) {
@@ -144,6 +147,7 @@ static void terminal_child(struct ev_loop *loop, struct ev_child *watcher, int e
     if (!edge_terminal_child_exited(session->terminal.id, watcher->rpid, watcher->rstatus))
         return;
     ev_child_stop(loop, watcher);
+    session->terminal.exit_deadline_ms = 0;
     /* During startup the channel still carries the result, including a
      * possible exec error. Never switch the watcher to the PTY early. */
     if (!session->terminal.opening)
@@ -219,7 +223,7 @@ static void terminal_finish_open(edge_session *session) {
 void edge_ws_handle_terminal_data(edge_session *session,
                                   const iot_edge_v1_TerminalData *data) {
     edge_ws_terminal_state *term = &session->terminal;
-    if (!term->open || !ev_is_active(&term->child))
+    if (!term->open || term->exit_deadline_ms || !ev_is_active(&term->child))
         return;
     if (data->terminal_id.size != 16U ||
         memcmp(data->terminal_id.bytes, term->id, sizeof(term->id)) != 0) {
@@ -259,7 +263,7 @@ void edge_ws_handle_terminal_data_ack(edge_session *session,
 void edge_ws_handle_terminal_resize(edge_session *session,
                                     const iot_edge_v1_TerminalResize *resize) {
     edge_ws_terminal_state *term = &session->terminal;
-    if (!term->open || !ev_is_active(&term->child))
+    if (!term->open || term->exit_deadline_ms || !ev_is_active(&term->child))
         return;
     if (resize->terminal_id.size != 16U ||
         memcmp(resize->terminal_id.bytes, term->id, sizeof(term->id)) != 0)
@@ -309,7 +313,9 @@ static void edge_ws_terminal_io(struct ev_loop *loop, struct ev_io *watcher,
         const ssize_t size =
             edge_terminal_read(term->id, term->output, sizeof(term->output),
                                &closed, &exit_code);
-        if (size > 0) {
+        if (size == EDGE_TERMINAL_WAIT_EXIT) {
+            term->exit_deadline_ms = edge_monotonic_ms() + EDGE_TERMINAL_EXIT_TIMEOUT_MS;
+        } else if (size > 0) {
             if (term->output_sequence == UINT64_MAX) {
                 edge_ws_fail_terminal(session, "terminal output sequence exhausted");
                 return;
@@ -342,6 +348,10 @@ static void edge_ws_terminal_timer(struct ev_loop *loop, struct ev_timer *timer,
     }
     if (!term->open)
         return;
+    if (term->exit_deadline_ms && edge_monotonic_ms() >= term->exit_deadline_ms) {
+        edge_ws_fail_terminal(session, "terminal exit timed out");
+        return;
+    }
     if (term->input_ack_sequence && edge_monotonic_ms() >= term->input_deadline_ms) {
         edge_ws_fail_terminal(session, "terminal input acknowledgement timed out");
         return;

@@ -4,6 +4,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* The detached owner bounds each complete prepare or rollback, including
+ * all reload commands. A killed writer keeps its exclusion lock until exit. */
+#define EDGE_NETWORK_WRITER_TIMEOUT_MS 120000U
+#define EDGE_NETWORK_WRITER_EXIT_MS 1000U
+
 void edge_net_set_error(char *output, size_t capacity, const char *message);
 bool edge_net_parse_ipv4(const char *text, uint32_t *value);
 bool edge_net_valid_section_name(const char *value);

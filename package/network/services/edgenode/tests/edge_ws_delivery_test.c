@@ -7,8 +7,47 @@
 #include <unistd.h>
 
 #include "edge_app_internal.h"
+#include "edge_capability.h"
+#include "edge_terminal.h"
 #include "edge_ws_handlers.h"
+#include "edge_ws_reports.h"
+#include "edge_ws_system.h"
 #include "edge_ws_transport_internal.h"
+
+bool edge_capability_has_terminal(void) {
+    return true;
+}
+
+const char *edge_terminal_test_shell(void) {
+    return "/proc/self/exe";
+}
+
+/* Exercise the real decoder and dispatcher without linking unrelated
+ * services. A frame reaching any of these routes is a test failure. */
+#define UNEXPECTED_ROUTE(name, type) \
+    void name(edge_session *session, type value) { \
+        (void)session; (void)value; abort(); \
+    }
+UNEXPECTED_ROUTE(edge_ws_handle_hello_ack, const iot_edge_v1_HelloAck *)
+UNEXPECTED_ROUTE(edge_ws_handle_heartbeat_ack, const iot_edge_v1_HeartbeatAck *)
+UNEXPECTED_ROUTE(edge_ws_handle_config, iot_edge_v1_Envelope *)
+UNEXPECTED_ROUTE(edge_ws_handle_device_command, const iot_edge_v1_CommandRequest *)
+UNEXPECTED_ROUTE(edge_ws_network_pong, uint64_t)
+UNEXPECTED_ROUTE(edge_ws_handle_network_config, const iot_edge_v1_NetworkConfigRequest *)
+UNEXPECTED_ROUTE(edge_ws_handle_vpn_config, const iot_edge_v1_VpnConfigRequest *)
+UNEXPECTED_ROUTE(edge_ws_handle_firmware_update, const iot_edge_v1_FirmwareUpdateRequest *)
+UNEXPECTED_ROUTE(edge_ws_handle_firmware_chunk, const iot_edge_v1_FirmwareChunk *)
+UNEXPECTED_ROUTE(edge_ws_handle_modem_control, const iot_edge_v1_ModemControlRequest *)
+UNEXPECTED_ROUTE(edge_ws_handle_log_request, const iot_edge_v1_Envelope *)
+UNEXPECTED_ROUTE(edge_ws_handle_gateway_request, const iot_edge_v1_Envelope *)
+UNEXPECTED_ROUTE(edge_ws_handle_log_level_request, const iot_edge_v1_Envelope *)
+UNEXPECTED_ROUTE(edge_ws_handle_serial_debug, const iot_edge_v1_SerialDebugRequest *)
+#undef UNEXPECTED_ROUTE
+
+void edge_ws_start_status_reports(edge_session *session, unsigned interval, bool immediate) {
+    (void)session; (void)interval; (void)immediate;
+    abort();
+}
 
 static unsigned ack_wakeups;
 
@@ -56,6 +95,16 @@ static void check_admission(edge_session *session) {
     session->terminal.open = true;
     assert(edge_ws_admit(session, input));
     session->terminal.open = false;
+    session->terminal.opening = true;
+    assert(!edge_ws_admit(session, input));
+    input->which_payload = iot_edge_v1_Envelope_terminal_close_tag;
+    input->payload.terminal_close.terminal_id.size = 0U;
+    assert(!edge_ws_admit(session, input));
+    assert(edge_protocol_set_id(&input->payload.terminal_close.terminal_id, session->terminal.id));
+    session->identity.enrolled = false;
+    assert(!edge_ws_admit(session, input));
+    session->identity.enrolled = true;
+    session->terminal.opening = false;
 }
 
 typedef struct {
@@ -83,13 +132,23 @@ static sample enqueue(edge_session *session, uint8_t id) {
 }
 
 /* Consume the actual worker queue without starting a network process. */
-static uint64_t receive(edge_session *session, const sample *record) {
+static iot_edge_v1_Envelope *dequeue(edge_session *session) {
     edge_ws_queue *queue = &session->transport.worker->queue;
     edge_ws_packet *packet = queue->head;
     iot_edge_v1_Envelope *in = &edge_ws_workspace(session)->inbound;
     assert(packet && edge_protocol_decode(packet->bytes, packet->size, in, NULL));
     assert(edge_protocol_same_id(&in->node_id, session->identity.node_id));
     assert(in->session_epoch == session->identity.epoch);
+    queue->head = packet->next;
+    if (!queue->head) queue->tail = NULL;
+    --queue->packets;
+    queue->bytes -= packet->size;
+    free(packet);
+    return in;
+}
+
+static uint64_t receive(edge_session *session, const sample *record) {
+    iot_edge_v1_Envelope *in = dequeue(session);
     assert(edge_protocol_same_id(&in->message_id, record->message_id));
     assert(in->which_payload == iot_edge_v1_Envelope_telemetry_batch_tag);
     assert(in->payload.telemetry_batch.records_count == 1U);
@@ -99,11 +158,6 @@ static uint64_t receive(edge_session *session, const sample *record) {
     assert(item->values_count == 1U && !strcmp(item->values[0].element_id, "temperature"));
     const uint64_t sequence = in->sequence;
     edge_protocol_release(in);
-    queue->head = packet->next;
-    if (!queue->head) queue->tail = NULL;
-    --queue->packets;
-    queue->bytes -= packet->size;
-    free(packet);
     return sequence;
 }
 
@@ -117,10 +171,78 @@ static void acknowledge(edge_session *session, const sample *record) {
     assert(!edge_memory_outbox_find(&session->platform.spool.outbox, record->id));
 }
 
-int main(void) {
+static void dispatch_terminal(edge_session *session, pb_size_t tag, const uint8_t id[16]) {
+    iot_edge_v1_Envelope *frame = edge_ws_begin_message(session, tag);
+    assert(frame);
+    if (tag == iot_edge_v1_Envelope_terminal_open_tag) {
+        assert(edge_protocol_set_id(&frame->payload.terminal_open.terminal_id, id));
+        frame->payload.terminal_open.rows = 31U;
+        frame->payload.terminal_open.columns = 89U;
+    } else if (tag == iot_edge_v1_Envelope_terminal_close_tag) {
+        assert(edge_protocol_set_id(&frame->payload.terminal_close.terminal_id, id));
+    } else {
+        assert(tag == iot_edge_v1_Envelope_terminal_data_ack_tag);
+        assert(edge_protocol_set_id(&frame->payload.terminal_data_ack.terminal_id, id));
+        frame->payload.terminal_data_ack.sequence = 1U;
+    }
+    uint8_t wire[256];
+    size_t size;
+    assert(edge_protocol_encode(frame, wire, sizeof(wire), &size, NULL));
+    edge_ws_receive(session, wire, size, true);
+}
+
+static void check_terminal(edge_session *session) {
+    struct ev_loop *loop = edge_ws_loop(session);
+    edge_ws_terminal_state *term = &session->terminal;
+    const uint8_t id[16] = {7}, other[16] = {8};
+    edge_ws_terminal_init(session);
+    dispatch_terminal(session, iot_edge_v1_Envelope_terminal_open_tag, id);
+    assert(term->opening && !term->open);
+    dispatch_terminal(session, iot_edge_v1_Envelope_terminal_close_tag, other);
+    assert(term->opening && !session->transport.worker->queue.head);
+    dispatch_terminal(session, iot_edge_v1_Envelope_terminal_close_tag, id);
+    assert(!term->opening && !term->open && !ev_is_active(&term->child) &&
+           !ev_is_active(&term->io) && !ev_is_active(&term->timer));
+
+    /* Reuse the same ID immediately. Deliver SIGCHLD before either startup
+     * packet to force a successful exec and exit to race with the handshake. */
+    dispatch_terminal(session, iot_edge_v1_Envelope_terminal_open_tag, id);
+    assert(term->opening);
+    ev_io_stop(loop, &term->io);
+    while (term->opening && ev_is_active(&term->child))
+        ev_run(loop, EVRUN_ONCE);
+    assert(term->opening);
+    ev_io_start(loop, &term->io);
+    while (term->opening || (term->open && !term->output_sent))
+        ev_run(loop, EVRUN_ONCE);
+    iot_edge_v1_Envelope *in = dequeue(session);
+    assert(in->which_payload == iot_edge_v1_Envelope_terminal_opened_tag &&
+           edge_protocol_same_id(&in->payload.terminal_opened.terminal_id, id));
+    edge_protocol_release(in);
+    in = dequeue(session);
+    const iot_edge_v1_TerminalData *data = &in->payload.terminal_data;
+    assert(in->which_payload == iot_edge_v1_Envelope_terminal_data_tag &&
+           edge_protocol_same_id(&data->terminal_id, id) && data->sequence == 1U &&
+           data->data.size == 4U && !memcmp(data->data.bytes, "tail", 4U));
+    edge_protocol_release(in);
+    assert(term->open && !session->transport.worker->queue.head);
+    dispatch_terminal(session, iot_edge_v1_Envelope_terminal_data_ack_tag, id);
+    while (term->open)
+        ev_run(loop, EVRUN_ONCE);
+    in = dequeue(session);
+    assert(in->which_payload == iot_edge_v1_Envelope_terminal_close_tag &&
+           edge_protocol_same_id(&in->payload.terminal_close.terminal_id, id) &&
+           in->payload.terminal_close.exit_code == 37);
+    edge_protocol_release(in);
+    assert(!session->transport.worker->queue.head);
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "-l"))
+        return write(STDOUT_FILENO, "tail", 4) == 4 ? 37 : 1;
     edge_app *app = calloc(1U, sizeof(*app));
     assert(app);
-    app->loop = ev_loop_new(EVFLAG_AUTO);
+    app->loop = ev_default_loop(EVFLAG_AUTO);
     assert(app->loop);
     edge_session *session = &app->sessions[0];
     session->app = app;
@@ -128,7 +250,7 @@ int main(void) {
     memcpy(app->config.platforms[0].id, &pid, sizeof(pid));
     session->platform.config = &app->config.platforms[0];
     edge_spool *spool = &session->platform.spool;
-    assert(edge_spool_init(spool, session->platform.config->id, EDGENODE_MAX_WS_MESSAGE));
+    assert(edge_spool_open(spool, session->platform.config->id, EDGENODE_MAX_WS_MESSAGE));
     edge_ws_outbox_start(session);
     edge_ws_bridge bridge = {.polling = true, .connected = true, .limit = EDGE_WS_IPC_MESSAGE_LIMIT};
     session->transport.worker = &bridge;
@@ -136,6 +258,7 @@ int main(void) {
     session->identity.node_id[0] = 5U;
     session->identity.epoch = 7U;
     check_admission(session);
+    check_terminal(session);
 
     const edge_report_snapshot empty = {0};
     const iot_edge_v1_Envelope *status = edge_ws_begin_message(session, iot_edge_v1_Envelope_device_status_report_tag);

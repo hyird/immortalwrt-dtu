@@ -4,9 +4,11 @@
 #include "edge_async_job.h"
 #include "edge_device_runtime.h"
 #include "edge_dtu.h"
+#include "edge_modem.h"
 #include "edge_platform.h"
 #include "edge_report.h"
 #include "edge_retry.h"
+#include "edge_task.h"
 #include "edge_vpn.h"
 #include "edge_ws_transport.h"
 #include <sys/types.h>
@@ -22,7 +24,7 @@ typedef struct {
     uint8_t output[4096];
     size_t output_size;
     uint64_t output_sequence;
-    uint64_t output_deadline_ms, input_deadline_ms;
+    uint64_t output_deadline_ms, input_deadline_ms, exit_deadline_ms;
     uint64_t input_ack_sequence;
     bool opening;
     bool open;
@@ -52,6 +54,20 @@ typedef struct {
     edge_report_snapshot snapshots[EDGE_DTU_MAX_CHANNELS];
 } edge_ws_dtu_state;
 
+/* Two success reports per transaction. Keep IDs, not encoded envelopes:
+ * retries must use the current enrollment epoch. */
+#define EDGE_WS_NETWORK_RESULTS 8U
+typedef struct {
+    uint8_t request_id[16];
+    bool confirmed;
+} edge_ws_network_result;
+
+typedef struct {
+    edge_ws_network_result results[EDGE_WS_NETWORK_RESULTS];
+    uint8_t head, count;
+    bool rollback_pending, rollback_sent;
+} edge_ws_network_delivery;
+
 typedef struct {
     struct ev_timer timer;
     struct edge_network_check *check;
@@ -75,9 +91,14 @@ typedef struct {
 typedef struct {
     ev_timer timer;
     edge_command_clock clock;
+    edge_task status;
+    void (*start_transport)(edge_session *);
+    edge_modem_info modem;
     uint64_t last_report_ms, last_inbound_ms, hello_sent_monotonic_ms;
+    uint64_t flush_nonce, flush_tcp_id, flush_vpn_id;
     uint16_t interval_sec;
-    bool initial_pending;
+    bool modem_valid, modem_available, offers_external_io;
+    bool initial_pending, flush_pending;
     bool awaiting_traffic;
 } edge_ws_heartbeat;
 
@@ -104,7 +125,7 @@ struct edge_session {
     uint32_t outbox_backoff_ms;
     edge_retry retry;
     char transport_url[EDGE_URL_MAX + 32U];
-    uint64_t sequence;
+    uint64_t sequence, connection_generation;
     bool websocket_open;
 
     edge_ws_identity identity;
@@ -117,6 +138,7 @@ struct edge_session {
     edge_ws_serial_debug_state serial_debug;
     edge_ws_dtu_state dtu;
     edge_ws_network_probe_state network_probe;
+    edge_ws_network_delivery network_delivery;
 };
 
 bool edge_ws_init(edge_session *session, edge_app *app, size_t index);

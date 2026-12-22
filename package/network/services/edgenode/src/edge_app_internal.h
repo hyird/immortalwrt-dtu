@@ -20,6 +20,10 @@ struct edge_app {
     edge_app_config config;
     struct ev_timer acquisition_timer;
     struct ev_timer status_timer;
+    edge_task status_writer;
+    bool status_dirty;
+    ev_timer restore_timer;
+    size_t restore_index;
     edge_capability_queue capabilities;
     struct ev_io acquisition_io;
     ev_child acquisition_child;
@@ -49,5 +53,4 @@ size_t edge_app_sources(
 void edge_app_acquisition_init(edge_app *app);
 void edge_app_acquisition_start(edge_app *app);
 void edge_app_ready(edge_app *app);
-void edge_app_sync_acquisition_io(edge_app *app);
 void edge_app_acquisition_close(edge_app *app);

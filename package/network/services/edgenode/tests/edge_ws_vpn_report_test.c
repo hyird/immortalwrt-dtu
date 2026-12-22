@@ -32,7 +32,8 @@ static unsigned *collected, delivered[2];
 static bool seen_up[2], seen_vpn[2];
 static int notify_fd;
 static bool rollback_ready, job_rejected;
-static unsigned applied[2], restored[2], rejected[2], probes[2];
+static unsigned applied[2], confirmed[2], restored[2], rejected[2], probes[2];
+static uint8_t network_requester = 1;
 static const uint8_t change_id[16] = {42};
 
 bool edge_ws_transport_send(edge_ws_transport *transport, const void *data, size_t size) {
@@ -46,9 +47,12 @@ bool edge_ws_transport_send(edge_ws_transport *transport, const void *data, size
     if (incoming.which_payload == iot_edge_v1_Envelope_network_config_result_tag) {
         const iot_edge_v1_NetworkConfigResult *result = &incoming.payload.network_config_result;
         assert(result->request_id.size == 16 && !memcmp(result->request_id.bytes, change_id, 16));
-        if (result->success)
+        if (result->success && !strcmp(result->message, "network configuration confirmed")) {
+            assert(confirmed[slot] < applied[slot]);
+            ++confirmed[slot];
+        } else if (result->success) {
             ++applied[slot];
-        else if (result->rolled_back)
+        } else if (result->rolled_back)
             ++restored[slot];
         else
             ++rejected[slot];
@@ -109,7 +113,7 @@ bool edge_network_start(const iot_edge_v1_NetworkConfigRequest *request,
                         const char *protected_name, const uint8_t owner[16],
                         int fd, char *error, size_t error_size) {
     (void)protected_name; (void)error; (void)error_size;
-    assert(owner[0] == 1 && !memcmp(request->request_id.bytes, change_id, 16));
+    assert(owner[0] == network_requester && !memcmp(request->request_id.bytes, change_id, 16));
     notify_fd = dup(fd);
     assert(notify_fd >= 0);
     return true;
@@ -132,7 +136,7 @@ void edge_network_check_start(struct ev_loop *loop, struct edge_network_check **
                               edge_network_checked done, void *context) {
     (void)loop;
     assert(!*slot);
-    if (transaction_pending && owner[0] == 1 &&
+    if (transaction_pending && owner[0] == network_requester &&
         (!confirm_id || !memcmp(confirm_id, change_id, sizeof(change_id))))
         done(context, change_id, confirm_id != NULL);
 }
@@ -224,9 +228,18 @@ static void network_job_checks(edge_app *app) {
     blocked = true;
     (void)edge_ws_report_network_rollback(app, NULL);
     assert(rollback_ready);
-    blocked = false;
     peer->websocket_open = true;
     (void)edge_ws_report_network_rollback(app, NULL);
+    assert(rollback_ready && restored[0] == 1 && restored[1] == 2);
+    (void)edge_ws_report_network_rollback(app, NULL);
+    edge_ws_network_writable(peer);
+    assert(rollback_ready && restored[0] == 1 && restored[1] == 2);
+    owner->websocket_open = false;
+    blocked = false;
+    (void)edge_ws_report_network_rollback(app, NULL);
+    assert(rollback_ready && restored[0] == 1 && restored[1] == 2);
+    owner->websocket_open = true;
+    edge_ws_network_writable(owner);
     assert(!rollback_ready && restored[0] == 2 && restored[1] == 2);
     (void)edge_ws_report_network_rollback(app, NULL);
     assert(restored[0] == 2 && restored[1] == 2);
@@ -250,9 +263,36 @@ static void network_job_checks(edge_app *app) {
     edge_ws_network_pong(owner, nonce + 1U);
     assert(applied[0] == 1 && applied[1] == 1);
     edge_ws_network_pong(owner, nonce);
-    assert(applied[0] == 2 && applied[1] == 2 && !owner->network_probe.nonce);
+    assert(confirmed[0] == 1 && confirmed[1] == 1 && !owner->network_probe.nonce);
     transaction_pending = false;
     ev_timer_stop(app->loop, &app->capabilities.timer);
+
+    /* B can finish a change while A has no credit. A must receive both
+     * phases in order after reenrollment, and B must not get duplicates. */
+    network_requester = 2;
+    peer->identity.epoch = 2;
+    blocked = true;
+    edge_ws_handle_network_config(peer, &request);
+    transaction_pending = true;
+    complete_change(app, true);
+    ev_run(app->loop, EVRUN_NOWAIT);
+    assert(applied[0] == 1 && applied[1] == 2 && probes[1] == 1);
+    edge_ws_network_pong(peer, peer->network_probe.nonce);
+    assert(confirmed[0] == 1 && confirmed[1] == 2);
+    transaction_pending = false;
+    ev_timer_stop(app->loop, &app->capabilities.timer);
+    edge_ws_network_disarm(owner);
+    owner->identity.enrolled = false;
+    blocked = false;
+    edge_ws_network_writable(owner);
+    assert(applied[0] == 1 && confirmed[0] == 1);
+    owner->identity.enrolled = true;
+    ++owner->identity.epoch;
+    edge_ws_network_writable(owner);
+    edge_ws_network_writable(owner);
+    edge_ws_network_writable(peer);
+    assert(applied[0] == 2 && applied[1] == 2 && confirmed[0] == 2 && confirmed[1] == 2);
+    network_requester = 1;
 
     /* Stopping must release the parent endpoint without reporting failure
      * or taking ownership of the detached worker. */
@@ -417,6 +457,55 @@ int main(void) {
     start_collection(app);
     finish_collection(app);
     expect_delivered(6, 3);
+
+    /* Every read is invalidated. The force must still beat deduplication
+     * on the second successful read, followed by the final link state. */
+    edge_ws_queue_capability_report(first, true);
+    start_collection(app);
+    edge_ws_network_inventory_changed(app);
+    finish_collection(app);
+    expect_delivered(6, 3);
+    start_collection(app);
+    link_up = true;
+    edge_ws_network_inventory_changed(app);
+    finish_collection(app);
+    expect_delivered(7, 4);
+    assert(!seen_up[0] && !seen_up[1]);
+    start_collection(app);
+    finish_collection(app);
+    expect_delivered(8, 5);
+    assert(seen_up[0] && seen_up[1] && !ev_is_active(timer));
+
+    /* A pending transaction takes precedence even on the bounded retry. */
+    edge_ws_queue_capability_report(first, true);
+    start_collection(app);
+    edge_ws_network_inventory_changed(app);
+    finish_collection(app);
+    start_collection(app);
+    transaction_pending = true;
+    edge_ws_network_inventory_changed(app);
+    finish_collection(app);
+    expect_delivered(8, 5);
+    assert(!ev_is_active(timer));
+    transaction_pending = false;
+    edge_ws_network_inventory_changed(app);
+    start_collection(app);
+    finish_collection(app);
+    expect_delivered(9, 5);
+
+    /* Even a transaction ending before the retry's worker exits must
+     * invalidate the read, not the outstanding forced delivery. */
+    edge_ws_queue_capability_report(first, true);
+    start_collection(app);
+    edge_ws_network_inventory_changed(app);
+    finish_collection(app);
+    start_collection(app);
+    edge_ws_reports_stop(app);
+    assert(!edge_task_active(task) && !ev_is_active(timer));
+    edge_ws_network_inventory_changed(app);
+    start_collection(app);
+    finish_collection(app);
+    expect_delivered(10, 5);
     network_job_checks(app);
 
     /* No callback may outlive the last recipient or the application. */

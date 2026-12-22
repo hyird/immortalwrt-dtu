@@ -8,8 +8,10 @@ import tempfile
 fixture = sys.argv[1]
 with tempfile.TemporaryDirectory(prefix='edgenode-dtu-') as directory:
     root = Path(directory)
-    def run(action, revision):
-        subprocess.run([fixture, action, str(revision)], cwd=root, check=True, timeout=10)
+    def run(action, revision, expected=0):
+        result = subprocess.run([fixture, action, str(revision)], cwd=root, timeout=10)
+        if result.returncode != expected:
+            raise AssertionError((action, revision, result.returncode, expected))
     run('write', 1)
     shutil.rmtree(root / 'spool')
     run('read', 1)
@@ -49,4 +51,65 @@ with tempfile.TemporaryDirectory(prefix='edgenode-dtu-') as directory:
     run('read', 6)
     shutil.rmtree(root / 'spool')
     run('read', 6)
-print('PASS config validation, checkpoint reboot, empty replacement, corruption, rollback and retry')
+
+    # The process dies after promoting a complete tmpfs snapshot. Losing the
+    # supervisor too must not turn a replayed commit into an ACK.
+    run('write', 7)
+    old_commit = (active / 'commit.pb').read_bytes()
+    run('interrupt', 8, 74)
+    new_commit = (active / 'commit.pb').read_bytes()
+    assert new_commit != old_commit
+    for fault in ('emfile', 'enomem', 'rollback_failure'):
+        run(fault, 0)
+        assert (active / 'commit.pb').read_bytes() == new_commit
+        assert (previous / 'commit.pb').read_bytes() == old_commit
+    run('rolled_back', 7)
+    assert (active / 'commit.pb').read_bytes() == old_commit and not previous.exists()
+    run('write', 8)
+    run('ack', 8)
+    shutil.rmtree(root / 'spool')
+    run('ack', 8)
+
+    # An empty replacement still has to publish the old platform's checkpoint.
+    run('write', 9)
+    run('interrupt_empty', 10, 74)
+    run('rolled_back', 9)
+    run('published', 10, 74)
+    run('ack', 10)
+    assert not previous.exists()
+    shutil.rmtree(root / 'spool')
+    run('ack', 10)
+
+    # First DTU: no pre-existing checkpoint, no previous tmpfs directory.
+    shutil.rmtree(root / 'checkpoints')
+    run('interrupt', 11, 74)
+    run('rolled_back', 0)
+    run('write', 11)
+    shutil.rmtree(root / 'checkpoints')
+    for source in (active, previous):
+        if source == previous:
+            active.rename(previous)
+        for fault in ('emfile', 'enomem'):
+            run(fault, 0)
+            assert (source / 'commit.pb').is_file()
+        run('read', 11)
+
+    # A deployed snapshot need not carry the new pending indicator. A valid
+    # older checkpoint still decides the transaction, not the tmpfs rename.
+    run('write', 12)
+    run('interrupt', 13, 74)
+    (active / 'checkpoint.pending').unlink()
+    run('rolled_back', 12)
+    run('ack', 12)
+
+    # First DTU added to a legacy tmpfs-only platform, with no flash file.
+    shutil.rmtree(root / 'spool')
+    shutil.rmtree(root / 'checkpoints')
+    run('empty', 14)
+    run('interrupt', 15, 74)
+    (active / 'checkpoint.pending').unlink()
+    run('rolled_back', 14)
+    run('write', 15)
+    shutil.rmtree(root / 'spool')
+    run('ack', 15)
+print('PASS config validation, cross-media recovery, transient failures, rollback and replay')

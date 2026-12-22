@@ -48,7 +48,7 @@ struct edge_acquisition {
     bool gateway_enabled;
     edge_external_io_snapshot io_capability;
     bool io_capability_seen;
-    uint64_t io_next_read_ms;
+    bool io_refresh, io_legacy;
     struct {
         bool pending;
         uint64_t retry_ms;

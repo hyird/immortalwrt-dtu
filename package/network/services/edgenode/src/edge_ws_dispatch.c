@@ -33,8 +33,13 @@ bool edge_ws_admit(const edge_session *session, const iot_edge_v1_Envelope *enve
     case iot_edge_v1_Envelope_terminal_data_tag:
     case iot_edge_v1_Envelope_terminal_data_ack_tag:
     case iot_edge_v1_Envelope_terminal_resize_tag:
-    case iot_edge_v1_Envelope_terminal_close_tag:
         return session->identity.enrolled && session->terminal.open;
+    case iot_edge_v1_Envelope_terminal_close_tag:
+        return session->identity.enrolled &&
+               (session->terminal.open ||
+                (session->terminal.opening &&
+                 edge_protocol_same_id(&envelope->payload.terminal_close.terminal_id,
+                                       session->terminal.id)));
     default:
         return session->identity.enrolled;
     }
