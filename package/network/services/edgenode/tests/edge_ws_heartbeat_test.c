@@ -483,14 +483,22 @@ int main(void) {
     edge_ws_start_status_reports(session, 300U, false);
     assert(!bridge.queue.head && ev_timer_remaining(app->loop, &session->heartbeat.timer) == 300.0);
 
-    session->identity.enrolled = true;
-    session->identity.node_id[0] = 2U;
-    session->identity.epoch = 7U;
-    edge_ws_queue_capability_report(session, true);
-    edge_ws_start_status_reports(session, 900U, true);
+    /* Approval on the pending socket must not wait for either report timer. */
+    iot_edge_v1_HelloAck approval = iot_edge_v1_HelloAck_init_zero;
+    approval.negotiated_protocol_version = EDGENODE_PROTOCOL_VERSION;
+    approval.assigned_node_id.size = 16U;
+    approval.assigned_node_id.bytes[0] = 3U;
+    approval.session_epoch = 7U;
+    approval.heartbeat_interval_sec = 900U;
+    approval.raw_telemetry = true;
+    edge_ws_handle_hello_ack(session, &approval);
+    assert(session->identity.enrolled &&
+           !memcmp(session->identity.node_id, approval.assigned_node_id.bytes, 16U));
     assert(bridge.queue.head && !session->heartbeat.initial_pending && !refreshes);
     edge_ws_report_transport_writable(session);
-    check_initial_report(session, 7U);
+    check_initial_report(session, approval.session_epoch);
+    edge_ws_handle_hello_ack(session, &approval);
+    assert(!bridge.queue.head && !session->heartbeat.initial_pending);
     assert(session->reporting.state == EDGE_CAPABILITY_PENDING &&
            session->reporting.force && ev_is_active(&app->capabilities.timer));
 
