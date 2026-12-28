@@ -595,6 +595,17 @@ static bool valid_digits(const char *value, size_t minimum, size_t maximum)
 	return true;
 }
 
+/* Some SIMs report hexadecimal digits inside the identifier, not just at the end. */
+static bool valid_iccid(const char *value, size_t length)
+{
+	if (length < 18U || length > 22U || !isdigit((unsigned char)value[0]))
+		return false;
+	for (size_t i = 1U; i < length; ++i)
+		if (!isxdigit((unsigned char)value[i]))
+			return false;
+	return true;
+}
+
 static bool valid_imei(const char *value)
 {
 	unsigned sum = 0U;
@@ -659,7 +670,7 @@ static bool sync_identity_from_status(void)
 	fclose(status);
 	if (!valid_imei(imei))
 		return false;
-	if (!valid_digits(iccid, 18U, 22U))
+	if (!valid_iccid(iccid, strlen(iccid)))
 		iccid[0] = '\0';
 
 	context = uci_alloc_context();
@@ -789,24 +800,30 @@ static bool first_numeric_value(const char *response, char *destination, size_t 
 	return false;
 }
 
-static bool first_digits_value(const char *response, size_t minimum, size_t maximum,
-	char *destination, size_t capacity)
+static bool iccid_from_response(const char *response, char *destination, size_t capacity)
 {
-	const char *cursor = response;
-
-	while (cursor != NULL && *cursor != '\0') {
-		const char *start = cursor;
+	while (*response != '\0') {
+		const char *start = response + strspn(response, " \t");
+		const char *end = start + strcspn(start, "\r\n");
+		const char *tag = start + (*start == '+');
 		size_t length;
 
-		while (*start != '\0' && !isdigit((unsigned char)*start))
+		response = end + strspn(end, "\r\n");
+		if (strncmp(tag, "QCCID:", 6U) == 0 || strncmp(tag, "ICCID:", 6U) == 0)
+			start = tag + 6U;
+		else if (strncmp(tag, "CCID:", 5U) == 0)
+			start = tag + 5U;
+		start += strspn(start, " \t");
+		while (end > start && (end[-1] == ' ' || end[-1] == '\t'))
+			--end;
+		if (end - start >= 2 && *start == '"' && end[-1] == '"') {
 			++start;
-		if (*start == '\0')
-			break;
-		cursor = start;
-		while (isdigit((unsigned char)*cursor))
-			++cursor;
-		length = (size_t)(cursor - start);
-		if (length >= minimum && length <= maximum && length < capacity) {
+			--end;
+		}
+
+		/* Validate the whole value: never accept a numeric fragment or an unrelated URC. */
+		length = (size_t)(end - start);
+		if (length < capacity && valid_iccid(start, length)) {
 			memcpy(destination, start, length);
 			destination[length] = '\0';
 			return true;
@@ -936,7 +953,7 @@ static bool sim_absent_response(const char *response)
 		strstr(response, "+CME ERROR: 13") != NULL);
 }
 
-static void parse_probe_result(FILE *status, const char *label, const struct at_result *result)
+static bool parse_probe_result(FILE *status, const char *label, const struct at_result *result)
 {
 	const char *value;
 	char text[256];
@@ -971,10 +988,9 @@ static void parse_probe_result(FILE *status, const char *label, const struct at_
 			}
 		}
 	} else if (strcmp(label, "iccid") == 0) {
-		if (first_digits_value(result->response, 18U, 22U, text, sizeof(text)))
-			write_value(status, "iccid", text);
-		else
-			write_response_value(status, "iccid", result);
+		if (!iccid_from_response(result->response, text, sizeof(text)))
+			return false;
+		write_value(status, "iccid", text);
 	} else if (strcmp(label, "sim") == 0) {
 		if (sim_absent_response(result->response)) {
 			write_value(status, "sim_state_name", "NOT INSERTED");
@@ -1290,6 +1306,7 @@ static void parse_probe_result(FILE *status, const char *label, const struct at_
 	} else if (strcmp(label, "qpref_mode") == 0) {
 		write_response_value(status, "preferred_mode", result);
 	}
+	return true;
 }
 
 static void write_network_state(FILE *status, const struct modem_profile *profile)
@@ -1418,7 +1435,6 @@ static bool probe_modem(const struct modem_profile *profile, int fd)
 	write_value(status, "registered", "0");
 	write_value(status, "registration_status", "-1");
 	write_value(status, "imei", "");
-	write_value(status, "iccid", "");
 	write_value(status, "csq", "99");
 	write_value(status, "rssi_dbm", "-1");
 	write_value(status, "signal_percent", "0");
@@ -1434,7 +1450,8 @@ static bool probe_modem(const struct modem_profile *profile, int fd)
 
 		for (candidate = 0U; candidate < commands[index].command_count; ++candidate) {
 			used_command = commands[index].commands[candidate];
-			if (run_at_command(fd, used_command, commands[index].timeout_ms, &result)) {
+			if (run_at_command(fd, used_command, commands[index].timeout_ms, &result) &&
+				parse_probe_result(status, commands[index].label, &result)) {
 				command_ok = true;
 				break;
 			}
@@ -1448,6 +1465,8 @@ static bool probe_modem(const struct modem_profile *profile, int fd)
 				fprintf(raw, "[%s] %s\n<unsupported or timeout>\n\n", commands[index].label, used_command);
 			if (strcmp(commands[index].label, "sim") == 0 && result.response[0] != '\0')
 				parse_probe_result(status, commands[index].label, &result);
+			else if (strcmp(commands[index].label, "iccid") == 0)
+				write_value(status, "iccid", "");
 			else
 				write_value(status, commands[index].label, "unsupported");
 			if (commands[index].required)
@@ -1455,7 +1474,6 @@ static bool probe_modem(const struct modem_profile *profile, int fd)
 			continue;
 		}
 		fprintf(raw, "[%s] %s\n%s\n", commands[index].label, used_command, result.response);
-		parse_probe_result(status, commands[index].label, &result);
 	}
 	{
 		char value[32];

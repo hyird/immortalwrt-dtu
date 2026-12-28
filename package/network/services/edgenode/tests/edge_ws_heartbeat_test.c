@@ -214,8 +214,10 @@ static void check_report(edge_session *session, uint64_t epoch,
     assert(report->active_config_version == 42U && session->heartbeat.last_report_ms != 0U);
     if (stall_probe)
         assert(!report->modem_available && report->signal_csq == 99U);
-    else if (session->app->config.modem_status_path[0])
+    else if (session->app->config.modem_status_path[0]) {
         assert(report->modem_available && report->signal_csq == 17U);
+        assert(!strcmp(report->iccid, "898600123456D8901234"));
+    }
     edge_protocol_release(&incoming);
     free(packet);
     bridge->queue = (edge_ws_queue){0};
@@ -243,6 +245,7 @@ static void check_hello(edge_session *session, bool external_io, bool modem) {
     assert(incoming.payload.hello.supports_external_io_milliamps == external_io);
     assert(incoming.payload.hello.supports_node_io == external_io);
     assert(incoming.payload.hello.modem_available == modem);
+    assert(!strcmp(incoming.payload.hello.iccid, modem ? "898600123456D8901234" : ""));
     edge_protocol_release(&incoming);
     free(packet);
     bridge->queue = (edge_ws_queue){0};
@@ -285,7 +288,7 @@ static void verify_reconnect(edge_session *session, edge_ws_bridge *bridge) {
     char *path = session->app->config.modem_status_path;
     strcpy(path, "/tmp/edgenode-heartbeat-XXXXXX");
     const int fd = mkstemp(path);
-    static const char status[] = "available=1\ncsq=17\n";
+    static const char status[] = "available=1\ncsq=17\niccid=898600123456D8901234\n";
     assert(fd >= 0 && write(fd, status, sizeof(status) - 1U) == (ssize_t)(sizeof(status) - 1U));
     close(fd);
 
