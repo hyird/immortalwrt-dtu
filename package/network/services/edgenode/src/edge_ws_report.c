@@ -158,7 +158,7 @@ static bool send_capability_report(edge_session *session,
     }
     const edge_app_config *config = edge_ws_node_config(session);
     report->supports_serial_debug = config->serial_port[0] != '\0';
-    edge_protocol_capabilities(report);
+    edge_protocol_capabilities(report, session->identity.external_io);
     report->interfaces_count = network->interfaces_count;
     memcpy(report->interfaces, network->interfaces,
            network->interfaces_count * sizeof(network->interfaces[0]));

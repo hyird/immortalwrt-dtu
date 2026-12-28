@@ -95,8 +95,11 @@ bool edge_ws_transport_send(edge_ws_transport *transport, const void *data, size
         iot_edge_v1_Protocol_PROTOCOL_FINS, iot_edge_v1_Protocol_PROTOCOL_DLT645,
         iot_edge_v1_Protocol_PROTOCOL_EXTERNAL_IO,
     };
-    assert(report->supported_protocols_count == sizeof(supported) / sizeof(supported[0]));
-    assert(!memcmp(report->supported_protocols, supported, sizeof(supported)));
+    const size_t count = slot == 0 ? 7U : 6U;
+    assert(report->supported_protocols_count == count);
+    assert(!memcmp(report->supported_protocols, supported, count * sizeof(supported[0])));
+    assert(report->supports_external_io == (slot == 0));
+    assert(report->external_io_channels_count == (slot == 0 ? 1U : 0U));
     ++delivered[slot];
     seen_up[slot] = report->interfaces[0].up;
     seen_vpn[slot] = report->has_vpn;
@@ -122,7 +125,11 @@ bool edge_capability_collect_network(iot_edge_v1_CapabilityReport *report, const
 }
 const edge_external_io_snapshot *edge_acquisition_io_capability(const edge_acquisition *acquisition) {
     (void)acquisition;
-    return NULL;
+    static const edge_external_io_snapshot io = {
+        .supported = true, .count = 1,
+        .channels = {{.channel = "DI1", .kind = iot_edge_v1_ExternalIoKind_EXTERNAL_IO_DI}},
+    };
+    return &io;
 }
 bool edge_network_pending(void) { return transaction_pending; }
 bool edge_firmware_active(void) { return false; }
@@ -500,6 +507,8 @@ int main(void) {
         session->app = app;
         session->platform.config = &app->config.platforms[i];
         session->websocket_open = session->identity.enrolled = true;
+        /* The same hardware serves one IO-aware peer and one legacy peer. */
+        session->identity.external_io = i == 0;
         edge_ws_queue_capability_report(session, true);
     }
     expect_delivered(0, 0);

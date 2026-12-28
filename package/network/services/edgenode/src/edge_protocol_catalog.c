@@ -27,11 +27,16 @@ const char *edge_protocol_name(iot_edge_v1_Protocol protocol) {
     return info ? info->name : "unknown";
 }
 
-void edge_protocol_capabilities(iot_edge_v1_CapabilityReport *report) {
+void edge_protocol_capabilities(iot_edge_v1_CapabilityReport *report, bool external_io) {
     _Static_assert(PROTOCOL_COUNT <= sizeof(report->supported_protocols) /
                                      sizeof(report->supported_protocols[0]),
                    "capability protocol array is too small");
-    report->supported_protocols_count = PROTOCOL_COUNT;
-    for (size_t i = 0; i < PROTOCOL_COUNT; ++i)
-        report->supported_protocols[i] = protocols[i].wire_protocol;
+    report->supported_protocols_count = 0;
+    for (size_t i = 0; i < PROTOCOL_COUNT; ++i) {
+        const iot_edge_v1_Protocol protocol = protocols[i].wire_protocol;
+        /* Pre-IO v6 peers reject the entire envelope above six entries. */
+        if (protocol == iot_edge_v1_Protocol_PROTOCOL_EXTERNAL_IO && !external_io)
+            continue;
+        report->supported_protocols[report->supported_protocols_count++] = protocol;
+    }
 }

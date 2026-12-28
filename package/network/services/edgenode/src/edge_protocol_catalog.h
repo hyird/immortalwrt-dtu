@@ -17,4 +17,4 @@ typedef struct {
 bool edge_protocol_supported(iot_edge_v1_Protocol protocol);
 const char *edge_protocol_name(iot_edge_v1_Protocol protocol);
 const edge_acq_protocol_descriptor *edge_acq_protocol_info(iot_edge_v1_Protocol protocol);
-void edge_protocol_capabilities(iot_edge_v1_CapabilityReport *report);
+void edge_protocol_capabilities(iot_edge_v1_CapabilityReport *report, bool external_io);

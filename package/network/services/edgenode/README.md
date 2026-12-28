@@ -293,6 +293,7 @@ ENQ 查询与连续应答。确认须晚于本平台 tmpfs outbox 写入成功�
   and man-in-the-middle attacks. Application enrollment, platform isolation, firmware
   size/SHA-256 checks and `sysupgrade -T` remain mandatory, but do not replace TLS
   server authentication. System-wide and other services' certificate policies are unchanged.
+- `0.3.102-r2` 起按各平台的握手结果上报协议列表。未协商外部 IO 的旧平台只收到原有六项协议，避免超出旧版上限而断开；已协商的平台仍可使用第七项外部 IO。
 - every platform has isolated registration, config, reconnect, heartbeat, and outbox state;
   failed connections retry forever; a 30-second application handshake deadline, an
   enrolled-session watchdog, and a 60-second outbox ACK deadline break half-open sessions;
